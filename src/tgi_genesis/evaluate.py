@@ -133,6 +133,7 @@ def render_videos(
     cmd_vel: tuple[float, float, float] = (0.6, 0.0, 0.0),
     resolution: tuple[int, int] = (960, 720),
     device: str | None = None,
+    visual_mjcf: str | None = None,
 ) -> dict[str, dict[str, float | str | bool]]:
     """Render 50 FPS MP4 rollout videos on single-tile terrains using Genesis native camera."""
     config = load_config(config_path, restore_training_config=False)
@@ -170,6 +171,7 @@ def render_videos(
             evaluation=True,
             terrain_grid=grid,
             render_resolution=resolution,
+            visual_mjcf=visual_mjcf,
         )
         try:
             mdp = _build_mdp(sim, config, saved_cfg, dev)
@@ -228,6 +230,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--cmd-yaw", type=float, default=0.0, help="Yaw rate command (rad/s) for video.")
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--height", type=int, default=720)
+    parser.add_argument(
+        "--visual-mjcf",
+        default=None,
+        help="Optional G1 MJCF with visual STL meshes for realistic robot rendering (physics unchanged).",
+    )
     args = parser.parse_args(argv)
 
     if args.video_dir:
@@ -242,6 +249,7 @@ def main(argv: list[str] | None = None) -> None:
             cmd_vel=(args.cmd_vx, args.cmd_vy, args.cmd_yaw),
             resolution=(args.width, args.height),
             device=args.device,
+            visual_mjcf=args.visual_mjcf,
         )
     else:
         results = evaluate_checkpoint(

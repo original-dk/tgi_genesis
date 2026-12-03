@@ -58,6 +58,7 @@ class GenesisLocoSim:
         evaluation: bool = False,
         terrain_grid: TerrainGrid | None = None,
         render_resolution: tuple[int, int] | None = None,
+        visual_mjcf: str | None = None,
     ):
         import genesis as gs
 
@@ -109,11 +110,23 @@ class GenesisLocoSim:
 
         self.render_resolution = render_resolution
         vis = render_resolution is not None
+        terrain_surface = None
+        if vis:
+            from .render_genesis import build_terrain_texture
+
+            tex = build_terrain_texture(
+                self.terrain_grid.heights, self.terrain_grid.lava_mask, self.terrain_grid.res
+            )
+            terrain_surface = gs.surfaces.Rough(
+                diffuse_texture=gs.textures.ImageTexture(image_array=tex),
+                roughness=0.85,
+            )
         self.terrain_entity = self.scene.add_entity(
             gs.morphs.Terrain(
                 height_field=self.terrain_grid.heights,
                 horizontal_scale=self.terrain_grid.res,
                 vertical_scale=1.0,
+                uv_scale=1.0,
                 pos=(self.terrain_grid.origin_xy[0], self.terrain_grid.origin_xy[1], 0.0),
                 visualization=vis,
             ),
@@ -123,16 +136,23 @@ class GenesisLocoSim:
                 sdf_cell_size=10.0,
                 needs_coup=False,
             ),
-            surface=gs.surfaces.Default(color=(0.72, 0.74, 0.76, 1.0)) if vis else None,
+            surface=terrain_surface,
         )
         # Rigid-vs-terrain collision reads ``terrain_hf`` directly (func_contact_mpr_terrain) and never uses
         # the 3D volumetric SDF grid. Replace the terrain's multi-million-face ``sdf_mesh`` with its 12-face
         # bounding box so ``SDF(rigid_solver)`` skips the >10 min / >20 GB libigl SDF pre-processing.
         self._replace_terrain_sdf_mesh_with_bbox()
+
+        use_visual_robot = vis and visual_mjcf is not None
         self.robot = self.scene.add_entity(
-            gs.morphs.MJCF(file=G1_MJCF_PATH, align=False),
-            vis_mode="collision" if vis else None,
-            surface=gs.surfaces.Default(color=(0.22, 0.52, 0.88, 1.0)) if vis else None,
+            gs.morphs.MJCF(file=G1_MJCF_PATH, align=False, visualization=vis and not use_visual_robot),
+            vis_mode="collision" if (vis and not use_visual_robot) else None,
+            surface=gs.surfaces.Default(color=(0.22, 0.52, 0.88, 1.0)) if (vis and not use_visual_robot) else None,
+        )
+        self.visual_robot = (
+            self.scene.add_entity(gs.morphs.MJCF(file=str(visual_mjcf), align=False, collision=False))
+            if use_visual_robot
+            else None
         )
         self.camera = (
             self.scene.add_camera(
@@ -158,6 +178,16 @@ class GenesisLocoSim:
             raise ValueError("Expected one floating base joint in G1 MJCF.")
         self.base_dof_indices = free_joints[0].dofs_idx_local
         self.base_qpos_indices = free_joints[0].qs_idx_local
+
+        if self.visual_robot is not None:
+            vis_free = [joint for joint in self.visual_robot.joints if joint.type == gs.JOINT_TYPE.FREE]
+            if len(vis_free) != 1:
+                raise ValueError("Expected one floating base joint in visual MJCF.")
+            self.vis_base_qpos_indices = vis_free[0].qs_idx_local
+            self.vis_joint_qpos_indices = [
+                self.visual_robot.get_joint(name).qs_idx_local[0] for name in self.joint_names
+            ]
+            self.vis_qpos = self.visual_robot.get_qpos().clone()
 
         self.foot_link_indices = [self.robot.get_link(name).idx_local for name in CONTACT_BODIES]
         self.torso_link = self.robot.get_link("torso_link")
@@ -356,6 +386,12 @@ class GenesisLocoSim:
 
         if self.camera is None or self.render_resolution is None:
             raise RuntimeError("GenesisLocoSim was created without render_resolution.")
+        if self.visual_robot is not None:
+            self.vis_qpos[:, self.vis_base_qpos_indices] = torch.cat(
+                (self.robot.get_pos(), self.robot.get_quat()), dim=-1
+            )
+            self.vis_qpos[:, self.vis_joint_qpos_indices] = self.robot.get_dofs_position(self.joint_dof_indices)
+            self.visual_robot.set_qpos(self.vis_qpos, zero_velocity=True)
         lookat = self.robot.get_pos()[env_idx].detach().cpu().numpy()
         self.camera.set_pose(pos=lookat + np.array([-2.2, 2.2, 1.0]), lookat=lookat)
         rgb, _, _, _ = self.camera.render(rgb=True, force_render=True)
