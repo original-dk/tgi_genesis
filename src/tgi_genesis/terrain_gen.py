@@ -1,0 +1,382 @@
+"""Procedural 2.5D terrain grid generator shared identically by Genesis physics and TGI HeightMap."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+from .heightmap import HeightMap
+
+LAVA_DZ = 0.10
+
+
+@dataclass
+class TerrainGrid:
+    """Generated 2.5D terrain grid with heightfield array, tile origins, column types, and lava mask."""
+
+    heights: np.ndarray  # (NX, NY) float32 world z
+    lava_mask: np.ndarray  # (NX, NY) float32 in {0, 1}
+    origin_xy: tuple[float, float]
+    res: float
+    tile_size: tuple[float, float]
+    terrain_origins: np.ndarray  # (num_rows, num_cols, 3) world xyz of tile centers
+    col_type: np.ndarray  # (num_cols,) int64 terrain type index per column
+    terrain_names: tuple[str, ...]
+    proportions: np.ndarray  # (num_types,) float32
+
+    def to_heightmap(
+        self,
+        device: str | torch.device,
+        field_window: float = 0.5,
+        field_hole: float = 0.25,
+    ) -> HeightMap:
+        hm = HeightMap(
+            torch.from_numpy(self.heights).to(device=device, dtype=torch.float32),
+            self.origin_xy,
+            self.res,
+            lava=torch.from_numpy(self.lava_mask).to(device=device, dtype=torch.float32),
+        )
+        hm.build_support_field(window=field_window, hole_depth=field_hole)
+        hm.build_edge_field()
+        return hm
+
+
+def stone_rects(
+    difficulty: float,
+    size: tuple[float, float],
+    rng: np.random.Generator,
+    width_range: tuple[float, float] = (0.6, 0.2),
+    gap_range: tuple[float, float] = (0.02, 0.25),
+    height_limit: tuple[float, float] = (0.0, 0.05),
+    width_jitter: float = 0.05,
+    gap_jitter: float = 0.03,
+    transpose: bool = False,
+) -> list[tuple[float, float, float, float, float]]:
+    """Staggered stepping-stone rectangles (x0, x1, y0, y1, top_z) covering [0, size[0]] x [0, size[1]]."""
+    def lerp(bounds: tuple[float, float]) -> float:
+        return bounds[0] + difficulty * (bounds[1] - bounds[0])
+
+    width = max(lerp(width_range) + rng.uniform(-width_jitter, width_jitter), min(width_range))
+    gap = min(max(lerp(gap_range) + rng.uniform(-gap_jitter, gap_jitter), 0.0), max(gap_range))
+    hmax = max(lerp(height_limit), 0.0)
+    sx, sy = (size[1], size[0]) if transpose else size
+    rects: list[tuple[float, float, float, float, float]] = []
+    y = 0.0
+    while y < sy - 1e-6:
+        y1 = min(sy, y + width)
+        x = rng.uniform(0.0, width)
+        if x - gap > 1e-6:
+            rects.append((0.0, x - gap, y, y1, rng.uniform(-hmax, hmax)))
+        while x < sx - 1e-6:
+            rects.append((x, min(sx, x + width), y, y1, rng.uniform(-hmax, hmax)))
+            x += width + gap
+        y += width + gap
+    if transpose:
+        rects = [(y0, y1, x0, x1, z) for x0, x1, y0, y1, z in rects]
+    return rects
+
+
+def _tile_coords(nx: int, ny: int, res: float) -> tuple[np.ndarray, np.ndarray]:
+    xs = np.arange(nx, dtype=np.float32) * res
+    ys = np.arange(ny, dtype=np.float32) * res
+    return np.meshgrid(xs, ys, indexing="ij")
+
+
+def _pyramid_stairs_tile(
+    nx: int, ny: int, res: float, difficulty: float, inverted: bool = False
+) -> tuple[np.ndarray, float]:
+    xx, yy = _tile_coords(nx, ny, res)
+    sx, sy = (nx - 1) * res, (ny - 1) * res
+    cx, cy = sx / 2.0, sy / 2.0
+    step_height = 0.10 + difficulty * (0.25 - 0.10)
+    step_width = 0.25 + difficulty * (0.30 - 0.25)
+    platform_half = 1.0
+    border = 1.0
+    dist_edge = np.minimum(np.minimum(xx, sx - xx), np.minimum(yy, sy - yy))
+    dist_center = np.maximum(np.abs(xx - cx), np.abs(yy - cy))
+    max_steps = max(1, int((min(cx, cy) - border - platform_half) / step_width))
+    ring = np.floor(np.maximum(dist_edge - border, 0.0) / step_width)
+    ring = np.clip(ring, 0.0, float(max_steps))
+    ring = np.where(dist_center <= platform_half, float(max_steps), ring)
+    z = ring * step_height
+    if inverted:
+        z = -z
+    center_z = float(max_steps * step_height * (-1.0 if inverted else 1.0))
+    return z.astype(np.float32), center_z
+
+
+def _boxes_tile(
+    nx: int, ny: int, res: float, difficulty: float, rng: np.random.Generator
+) -> tuple[np.ndarray, float]:
+    xx, yy = _tile_coords(nx, ny, res)
+    sx, sy = (nx - 1) * res, (ny - 1) * res
+    cx, cy = sx / 2.0, sy / 2.0
+    grid_w = 0.45
+    max_h = 0.05 + difficulty * (0.30 - 0.05)
+    gx = int(np.ceil(sx / grid_w)) + 1
+    gy = int(np.ceil(sy / grid_w)) + 1
+    cell_h = rng.uniform(0.0, max_h, size=(gx, gy)).astype(np.float32)
+    ix = np.clip((xx / grid_w).astype(np.int32), 0, gx - 1)
+    iy = np.clip((yy / grid_w).astype(np.int32), 0, gy - 1)
+    z = cell_h[ix, iy]
+    platform = (np.abs(xx - cx) <= 1.0) & (np.abs(yy - cy) <= 1.0)
+    z = np.where(platform, 0.0, z)
+    return z.astype(np.float32), 0.0
+
+
+def _random_rough_tile(
+    nx: int, ny: int, res: float, difficulty: float, rng: np.random.Generator
+) -> tuple[np.ndarray, float]:
+    noise_max = 0.02 + difficulty * (0.10 - 0.02)
+    noise_step = 0.02
+    # Coarse 0.1 m noise grid upsampled smoothly
+    coarse_step = max(1, round(0.10 / res))
+    cx_n = (nx + coarse_step - 1) // coarse_step + 1
+    cy_n = (ny + coarse_step - 1) // coarse_step + 1
+    levels = max(1, round(2.0 * noise_max / noise_step))
+    coarse = rng.integers(-levels // 2, levels // 2 + 1, size=(cx_n, cy_n)).astype(np.float32) * noise_step
+    ix = np.arange(nx) // coarse_step
+    iy = np.arange(ny) // coarse_step
+    z = coarse[ix[:, None], iy[None, :]]
+    border_cells = max(1, round(0.25 / res))
+    z[:border_cells, :] = 0.0
+    z[-border_cells:, :] = 0.0
+    z[:, :border_cells] = 0.0
+    z[:, -border_cells:] = 0.0
+    return z.astype(np.float32), 0.0
+
+
+def _pyramid_slope_tile(
+    nx: int, ny: int, res: float, difficulty: float, inverted: bool = False
+) -> tuple[np.ndarray, float]:
+    xx, yy = _tile_coords(nx, ny, res)
+    sx, sy = (nx - 1) * res, (ny - 1) * res
+    cx, cy = sx / 2.0, sy / 2.0
+    slope = difficulty * 0.55
+    border = 0.25
+    platform_half = 1.0
+    dist_edge = np.minimum(np.minimum(xx, sx - xx), np.minimum(yy, sy - yy))
+    max_run = max(0.1, min(cx, cy) - border - platform_half)
+    run = np.clip(dist_edge - border, 0.0, max_run)
+    z = run * slope
+    if inverted:
+        z = -z
+    center_z = float(max_run * slope * (-1.0 if inverted else 1.0))
+    return z.astype(np.float32), center_z
+
+
+def _stepping_stones_tile(
+    nx: int,
+    ny: int,
+    res: float,
+    difficulty: float,
+    rng: np.random.Generator,
+    flat_tops: bool = False,
+) -> tuple[np.ndarray, float, np.ndarray]:
+    xx, yy = _tile_coords(nx, ny, res)
+    sx, sy = (nx - 1) * res, (ny - 1) * res
+    cx, cy = sx / 2.0, sy / 2.0
+    prog_diff = difficulty**1.5
+    depth = float(rng.uniform(0.15, 2.0))
+    z = np.full((nx, ny), -depth, dtype=np.float32)
+
+    height_limit = (0.0, 0.0) if flat_tops else (0.0, 0.05)
+    rects = stone_rects(
+        prog_diff,
+        (sx, sy),
+        rng,
+        width_range=(0.6, 0.2),
+        gap_range=(0.02, 0.25),
+        height_limit=height_limit,
+        width_jitter=0.05,
+        gap_jitter=0.03,
+        transpose=bool(rng.integers(2)),
+    )
+    a = 1.0  # half of 2.0 m start platform
+    for x0, x1, y0, y1, top in rects:
+        if x0 < cx + a and x1 > cx - a and y0 < cy + a and y1 > cy - a:
+            top = 0.0
+        i0 = max(0, int(np.floor(x0 / res)))
+        i1 = min(nx, int(np.ceil(x1 / res)) + 1)
+        j0 = max(0, int(np.floor(y0 / res)))
+        j1 = min(ny, int(np.ceil(y1 / res)) + 1)
+        z[i0:i1, j0:j1] = np.maximum(z[i0:i1, j0:j1], top)
+
+    platform = (np.abs(xx - cx) <= a) & (np.abs(yy - cy) <= a)
+    z = np.where(platform, 0.0, z)
+    lava = (z < -LAVA_DZ).astype(np.float32)
+    return z.astype(np.float32), 0.0, lava
+
+
+def _pit_tile(nx: int, ny: int, res: float, difficulty: float) -> tuple[np.ndarray, float]:
+    xx, yy = _tile_coords(nx, ny, res)
+    sx, sy = (nx - 1) * res, (ny - 1) * res
+    cx, cy = sx / 2.0, sy / 2.0
+    pit_depth = 0.10 + difficulty * (0.40 - 0.10)
+    gap_w = 0.10 + difficulty * (0.40 - 0.10)
+    pit_half = 3.5 / 2.0
+    ground_w = 0.6
+    d = np.maximum(np.abs(xx - cx), np.abs(yy - cy))
+    z = np.zeros((nx, ny), dtype=np.float32)
+    # Central platform at 0, surrounded by a gap of depth 1.0 m, then pit floor
+    in_gap = (d > pit_half - ground_w - gap_w) & (d <= pit_half - ground_w)
+    in_rim = (d > pit_half - ground_w) & (d <= pit_half)
+    z = np.where(in_gap, -1.0, z)
+    z = np.where(in_rim, pit_depth, z)
+    return z.astype(np.float32), 0.0
+
+
+def _pit_step_tile(nx: int, ny: int, res: float, difficulty: float) -> tuple[np.ndarray, float]:
+    xx, yy = _tile_coords(nx, ny, res)
+    sx, sy = (nx - 1) * res, (ny - 1) * res
+    cx, cy = sx / 2.0, sy / 2.0
+    depth = 0.05 + difficulty * (0.40 - 0.05)
+    inside = (np.abs(xx - cx) <= 1.0) & (np.abs(yy - cy) <= 1.0)
+    z = np.where(inside, -depth, 0.0).astype(np.float32)
+    return z, float(-depth)
+
+
+def _allocate_columns(num_cols: int, stones_share: float, pit_step: float) -> tuple[list[str], np.ndarray, np.ndarray]:
+    """Allocate columns across terrain types, matching upstream ``isaac_terrains_cfg``."""
+    base_weights = {
+        "pyramid_stairs": 0.15,
+        "pyramid_stairs_inv": 0.15,
+        "boxes": 0.15,
+        "random_rough": 0.05,
+        "hf_pyramid_slope": 0.075,
+        "hf_pyramid_slope_inv": 0.05,
+        "flat": 0.025,
+        "pit": 0.05,
+    }
+    names = list(base_weights.keys()) + ["stepping_stones", "stepping_stones_flat"]
+    if pit_step > 0:
+        names.append("pit_step")
+
+    n_stones = round(stones_share * num_cols)
+    total_cols = num_cols + (1 if pit_step > 0 else 0)
+    n_flat_stones = n_stones // 2
+    n_rough_stones = n_stones - n_flat_stones
+
+    others = list(base_weights.keys())
+    if pit_step > 0:
+        others.append("pit_step")
+    if total_cols < n_stones + len(others):
+        # Small test grids: distribute proportionally across available columns
+        col_types = np.arange(total_cols) % len(names)
+        counts = np.bincount(col_types, minlength=len(names)).astype(np.float32)
+        return names, col_types.astype(np.int64), counts / counts.sum()
+
+    weights = np.array([base_weights.get(k, pit_step) for k in others], dtype=np.float64)
+    free = total_cols - n_stones - len(others)
+    share = weights / weights.sum() * free
+    counts_other = 1 + np.floor(share).astype(int)
+    rem = free - int(np.floor(share).sum())
+    if rem > 0:
+        for idx in np.argsort(-(share - np.floor(share)))[:rem]:
+            counts_other[idx] += 1
+
+    col_list: list[int] = []
+    name_to_idx = {name: i for i, name in enumerate(names)}
+    for name, count in zip(others, counts_other):
+        col_list.extend([name_to_idx[name]] * int(count))
+    col_list.extend([name_to_idx["stepping_stones"]] * int(n_rough_stones))
+    col_list.extend([name_to_idx["stepping_stones_flat"]] * int(n_flat_stones))
+
+    col_type = np.array(col_list, dtype=np.int64)
+    proportions = np.bincount(col_type, minlength=len(names)).astype(np.float32) / len(col_type)
+    return names, col_type, proportions
+
+
+def generate_terrain_grid(
+    size: tuple[float, float] = (8.0, 8.0),
+    border_width: float = 8.0,
+    num_rows: int = 10,
+    num_cols: int = 20,
+    hm_res: float = 0.04,
+    stones_share: float = 0.6,
+    pit_step: float = 0.05,
+    seed: int = 0,
+    flat_only: bool = False,
+) -> TerrainGrid:
+    """Generate a curriculum grid of 2.5D terrains at resolution ``hm_res``."""
+    rng = np.random.default_rng(seed)
+    sx, sy = float(size[0]), float(size[1])
+    tile_nx = round(sx / hm_res)
+    tile_ny = round(sy / hm_res)
+    border_n = round(border_width / hm_res)
+
+    if flat_only:
+        terrain_names = ["flat"]
+        col_type = np.zeros(num_cols, dtype=np.int64)
+        proportions = np.ones(1, dtype=np.float32)
+    else:
+        terrain_names, col_type, proportions = _allocate_columns(num_cols, stones_share, pit_step)
+
+    actual_cols = len(col_type)
+    total_nx = num_rows * tile_nx + 2 * border_n + 1
+    total_ny = actual_cols * tile_ny + 2 * border_n + 1
+    heights = np.zeros((total_nx, total_ny), dtype=np.float32)
+    lava_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
+
+    origin_x = -(num_rows * sx) / 2.0 - border_n * hm_res
+    origin_y = -(actual_cols * sy) / 2.0 - border_n * hm_res
+    terrain_origins = np.zeros((num_rows, actual_cols, 3), dtype=np.float32)
+
+    for row in range(num_rows):
+        difficulty = (row + 0.5) / max(num_rows, 1)
+        for col in range(actual_cols):
+            t_name = terrain_names[int(col_type[col])]
+            lava = None
+            if t_name == "flat":
+                tile = np.zeros((tile_nx + 1, tile_ny + 1), dtype=np.float32)
+                center_z = 0.0
+            elif t_name == "pyramid_stairs":
+                tile, center_z = _pyramid_stairs_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, inverted=False)
+            elif t_name == "pyramid_stairs_inv":
+                tile, center_z = _pyramid_stairs_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, inverted=True)
+            elif t_name == "boxes":
+                tile, center_z = _boxes_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
+            elif t_name == "random_rough":
+                tile, center_z = _random_rough_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
+            elif t_name == "hf_pyramid_slope":
+                tile, center_z = _pyramid_slope_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, inverted=False)
+            elif t_name == "hf_pyramid_slope_inv":
+                tile, center_z = _pyramid_slope_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, inverted=True)
+            elif t_name == "stepping_stones":
+                tile, center_z, lava = _stepping_stones_tile(
+                    tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng, flat_tops=False
+                )
+            elif t_name == "stepping_stones_flat":
+                tile, center_z, lava = _stepping_stones_tile(
+                    tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng, flat_tops=True
+                )
+            elif t_name == "pit":
+                tile, center_z = _pit_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty)
+            elif t_name == "pit_step":
+                tile, center_z = _pit_step_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty)
+            else:
+                raise ValueError(f"Unknown terrain type: {t_name}")
+
+            x0 = border_n + row * tile_nx
+            y0 = border_n + col * tile_ny
+            heights[x0 : x0 + tile_nx + 1, y0 : y0 + tile_ny + 1] = tile
+            if lava is not None:
+                lava_mask[x0 : x0 + tile_nx + 1, y0 : y0 + tile_ny + 1] = lava
+
+            center_x = origin_x + (x0 + tile_nx / 2.0) * hm_res
+            center_y = origin_y + (y0 + tile_ny / 2.0) * hm_res
+            terrain_origins[row, col] = (center_x, center_y, center_z)
+
+    return TerrainGrid(
+        heights=heights,
+        lava_mask=lava_mask,
+        origin_xy=(origin_x, origin_y),
+        res=hm_res,
+        tile_size=(sx, sy),
+        terrain_origins=terrain_origins,
+        col_type=col_type,
+        terrain_names=tuple(terrain_names),
+        proportions=proportions,
+    )

@@ -1,0 +1,87 @@
+"""Fixed-size circular replay buffer of simulator transitions, laid out as (time, env)."""
+
+from __future__ import annotations
+
+import torch
+
+from .g1 import NUM_FEET, NUM_JOINTS, STATE_DIM, XI_DIM
+
+BUFFER_FIELDS = {
+    "s": (STATE_DIM, torch.float32),
+    "s1": (STATE_DIM, torch.float32),
+    "a": (NUM_JOINTS, torch.float32),
+    "a_prev": (NUM_JOINTS, torch.float32),
+    "c1": (NUM_FEET, torch.float32),
+    "cmd": (3, torch.float32),
+    "xi": (XI_DIM, torch.float32),
+    "ep_step": ((), torch.int32),
+    "done": ((), torch.bool),
+    "f1": ((NUM_FEET, 3), torch.float32),
+}
+
+
+class ReplayBuffer:
+    def __init__(self, capacity: int, num_envs: int, device: str | torch.device):
+        self.capacity = capacity
+        self.num_envs = num_envs
+        self.device = torch.device(device)
+        self.fields = dict(BUFFER_FIELDS)
+        self.data: dict[str, torch.Tensor] = {}
+        for name, (shape, dtype) in self.fields.items():
+            full_shape = (capacity, num_envs) + ((shape,) if isinstance(shape, int) else shape)
+            self.data[name] = torch.zeros(full_shape, dtype=dtype, device=self.device)
+        self.ptr = 0
+        self.size = 0
+        self.num_added = 0
+        self.row_stamp = torch.full((capacity,), -1, dtype=torch.long, device=self.device)
+
+    def add(self, transition: dict[str, torch.Tensor]) -> None:
+        for name in self.fields:
+            self.data[name][self.ptr] = transition[name]
+        self.row_stamp[self.ptr] = self.num_added
+        self.num_added += 1
+        self.ptr = (self.ptr + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def _row(self, ages: torch.Tensor) -> torch.Tensor:
+        """Map age-ordered time index (0 = oldest) to storage row."""
+        return (self.ptr - self.size + ages) % self.capacity
+
+    def sample_windows(
+        self,
+        batch_size: int,
+        window_length: int,
+        keys: tuple[str, ...] = ("s", "s1", "a", "a_prev", "xi", "c1", "done", "f1"),
+    ) -> dict[str, torch.Tensor]:
+        """Sample ``window_length``-step windows; returns dict of (B, k, ...) tensors and validity mask (B, k)."""
+        start_ages = torch.randint(0, self.size - window_length + 1, (batch_size,), device=self.device)
+        env_idx = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
+        rows = self._row(start_ages.unsqueeze(-1) + torch.arange(window_length, device=self.device))
+        envs = env_idx.unsqueeze(-1).expand_as(rows)
+        out = {key: self.data[key][rows, envs] for key in keys}
+
+        done_f = out["done"].float()
+        jump = ((out["s"][:, 1:, 7:13] - out["s1"][:, :-1, 7:13]).abs().amax(-1) > 1e-4).float()
+        brk = torch.clamp(done_f[:, :-1] + jump, max=1.0)
+        out["mask"] = torch.cumprod(torch.cat((torch.ones(batch_size, 1, device=self.device), 1.0 - brk), -1), -1)
+        return out
+
+    def sample_starts(
+        self,
+        batch_size: int,
+        history_length: int = 2,
+        keys: tuple[str, ...] = ("s", "a_prev", "xi", "cmd", "c1"),
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """Sample imagination start points plus their short history (oldest first)."""
+        ages = torch.randint(0, self.size, (batch_size,), device=self.device)
+        env_idx = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
+        row = self._row(ages)
+        ep_step = self.data["ep_step"][row, env_idx].long()
+        back = torch.arange(history_length - 1, -1, -1, device=self.device)
+        back = torch.minimum(back.unsqueeze(0), ep_step.unsqueeze(-1))
+        back = torch.minimum(back, ages.unsqueeze(-1))
+        hist_rows = self._row(ages.unsqueeze(-1) - back)
+        hist_envs = env_idx.unsqueeze(-1).expand_as(hist_rows)
+        start = {k: self.data[k][row, env_idx] for k in keys}
+        history = {k: self.data[k][hist_rows, hist_envs] for k in ("s", "a_prev", "xi", "cmd", "c1")}
+        return start, history

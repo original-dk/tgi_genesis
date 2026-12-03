@@ -1,0 +1,398 @@
+"""Terrain-Grounded Imagination training loop on Genesis.
+
+Each iteration collects simulator steps, updates the contact-impulse world model (with differentiable
+terrain lookups at every step) and the foothold prediction model (FPM), then trains the policy by
+backpropagating the imagined return through the world model and terrain lookups with a critic bootstrap
+and event-gated gradient cut at unsupported touchdowns.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import random
+import shutil
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from . import common
+from .buffer import ReplayBuffer
+from .foot_pred import FootholdPredictor, FPMTrainer
+from .g1 import CONTACT_BODIES, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, SOLE_HALF, XY_DRIFT, Z_DRIFT
+from .heightmap import TerrainFeatures
+from .kinematics import G1Kinematics
+from .mdp import MDP, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
+from .optimizers import MuonAdam, cosine_lr, make_optimizer, set_lr
+from .policy import Critic, Policy
+from .sim_genesis import GenesisLocoSim
+from .updates import TrainingUpdates
+from .world_model import ImpulseWorldModel
+
+
+class Trainer:
+    def __init__(self, config, *, sim=None):
+        self.config = config
+        self.device = torch.device(config.device)
+        if self.device.type == "cuda":
+            torch.set_float32_matmul_precision("high" if config.allow_tf32 else "highest")
+            torch.backends.cudnn.allow_tf32 = config.allow_tf32
+            if config.amp == "bf16" and torch.cuda.get_device_capability(self.device)[0] < 8:
+                print("GPU lacks native bf16; falling back to fp32.", flush=True)
+                common.AMP_DTYPE = None
+            else:
+                common.AMP_DTYPE = torch.bfloat16 if config.amp == "bf16" else None
+        else:
+            common.AMP_DTYPE = None
+
+        torch.set_num_threads(config.num_threads)
+        torch.manual_seed(config.seed)
+        np.random.seed(config.seed)
+        random.seed(config.seed)
+
+        self.sim = sim if sim is not None else self._create_sim()
+
+        terrain_cfg = config.terrain
+        hm = self.sim.heightmap(
+            self.device,
+            field_window=float(terrain_cfg["field_window"]),
+            field_hole=float(terrain_cfg["field_hole"]),
+        )
+        kin = G1Kinematics(self.sim.kin_model, self.sim.joint_names, self.device)
+        terrain_features = TerrainFeatures(hm, self.device)
+        lo, hi = self.sim.soft_limits
+        reward_cfg = RewardConfig(**config.reward)
+        self.mdp = MDP(
+            kin,
+            terrain_features,
+            self.sim.default_q,
+            self.sim.joint_names,
+            lo,
+            hi,
+            self.sim.action_scale,
+            reward_cfg,
+        )
+        self.sim.term_angle = reward_cfg.term_angle
+
+        def extra_termination(state):
+            out = torch.zeros(state[0].shape[0], dtype=torch.bool, device=self.device)
+            if reward_cfg.term_hole > 0:
+                out = out | (self.mdp.terrain.hole_margin(state[0], state[1]) < reward_cfg.term_hole)
+            ctx = self.mdp.context(state)
+            return out | self.mdp.lava_hit(ctx["fp"], ctx["clear"])
+
+        self.sim.extra_termination = extra_termination
+
+        wm_cfg = config.world_model
+        pi_cfg = config.policy
+        fpm_cfg = config.fpm
+
+        self.world_model = ImpulseWorldModel(
+            self.mdp.terrain.wm_dim,
+            tuple(wm_cfg["hidden"]),
+            kin.joint_mask(CONTACT_BODIES),
+            SOLE_HALF,
+        ).to(self.device)
+        self.policy = Policy(
+            obs_dim=PROPRIO_DIM,
+            history_length=1,
+            hidden_dims=tuple(pi_cfg["hidden"]),
+            extra_dim=FOOTHOLD_SCAN_DIM,
+        ).to(self.device)
+        self.policy_ema = copy.deepcopy(self.policy).requires_grad_(False)
+        self.critic = Critic(self.mdp.critic_dim, hidden_dims=tuple(pi_cfg["critic_hidden"])).to(self.device)
+        self.fpm = FootholdPredictor(hidden_dims=tuple(fpm_cfg["hidden"])).to(self.device)
+        self.fpm_trainer = FPMTrainer(self.fpm, lr=float(fpm_cfg["lr"]), huber_delta=float(fpm_cfg["huber_delta"]))
+
+        self.opt_wm = make_optimizer(
+            "muon",
+            self.world_model,
+            float(wm_cfg["lr"]),
+            muon_lr_mult=float(wm_cfg["muon_lr_mult"]),
+            muon_min_dim=int(wm_cfg["muon_min_dim"]),
+        )
+        self.opt_pi = make_optimizer(
+            "muon",
+            self.policy,
+            float(pi_cfg["lr"]),
+            betas=(0.9, 0.95),
+            muon_lr_mult=float(pi_cfg["muon_lr_mult"]),
+        )
+        self.opt_v = make_optimizer("adam", self.critic, float(wm_cfg["lr"]))
+
+        self.buffer = ReplayBuffer(config.buffer_steps, config.num_envs, self.device)
+        self.updates = TrainingUpdates(
+            config=config,
+            mdp=self.mdp,
+            world_model=self.world_model,
+            policy=self.policy,
+            policy_ema=self.policy_ema,
+            critic=self.critic,
+            fpm=self.fpm,
+            buffer=self.buffer,
+            opt_wm=self.opt_wm,
+            opt_pi=self.opt_pi,
+            opt_v=self.opt_v,
+            dt=self.sim.dt,
+        )
+
+        # Perception drift per environment (resampled at episode start)
+        self.xy_drift = torch.zeros(config.num_envs, 2, device=self.device)
+        self.z_drift = torch.zeros(config.num_envs, device=self.device)
+
+        self.iteration = 0
+        self.sim_steps = 0
+        self.wall_offset = 0.0
+        self.collection_remainder = 0.0
+
+    def _create_sim(self) -> GenesisLocoSim:
+        config = self.config
+        if self.device.type == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested but torch.cuda.is_available() is False.")
+        return GenesisLocoSim(
+            config.num_envs,
+            self.device,
+            config.terrain,
+            config.simulation,
+            config.genesis,
+            seed=config.seed,
+            episode_seconds=float(config.episode_seconds),
+        )
+
+    def fpm_active(self, iteration: int) -> bool:
+        return iteration >= int(self.config.fpm["bootstrap_iters"])
+
+    @torch.no_grad()
+    def observe_sim(self, use_fpm: bool) -> tuple[torch.Tensor, torch.Tensor]:
+        state = self.sim.state()
+        cmd = self.sim.command()
+        reset_mask = self.sim.ep_len == 0
+        self.xy_drift = torch.where(
+            reset_mask.unsqueeze(-1), (2.0 * torch.rand_like(self.xy_drift) - 1.0) * XY_DRIFT, self.xy_drift
+        )
+        self.z_drift = torch.where(
+            reset_mask, (2.0 * torch.rand_like(self.z_drift) - 1.0) * Z_DRIFT, self.z_drift
+        )
+        obs = self.mdp.proprio(state, self.sim.a_prev, cmd, self.sim.xi(), noise=True)
+        if use_fpm:
+            footholds = self.fpm(self.mdp.system_state(state, cmd))
+        else:
+            footholds = bootstrap_footholds(self.sim.N, self.device)
+        ctx = self.mdp.context(state)
+        extra = self.mdp.perceive(state, ctx, footholds, self.xy_drift, self.z_drift, noise=True)
+        return obs, extra
+
+    @torch.no_grad()
+    def collect(self, num_steps: int, use_fpm: bool) -> dict[str, float]:
+        ep_lengths: list[float] = []
+        term_count = 0
+        total_steps = 0
+        wm = self.world_model
+        for _ in range(num_steps):
+            obs, extra = self.observe_sim(use_fpm)
+            action_isaac = self.policy(obs.unsqueeze(1), extra)
+            action_mj = self.mdp.jmap.to_mj(action_isaac)
+            action_mj = (action_mj + self.config.action_noise * torch.randn_like(action_mj)).clamp(-10.0, 10.0)
+            self.updates.timer.record("collect_policy")
+
+            transition = self.sim.step(action_mj)
+            self.updates.timer.record("collect_physics")
+
+            self.policy.update_norms(obs, extra)
+            self.buffer.add(transition)
+            s0 = unflatten_state(transition["s"])
+            s1 = unflatten_state(transition["s1"])
+            if wm.input_normalizer.count < wm.input_normalizer.max_count:
+                wm.input_normalizer.update(
+                    wm.inputs(
+                        s0,
+                        self.mdp.wm_terrain(s0),
+                        self.mdp.joint_target(transition["a"]),
+                        self.mdp.joint_target(transition["a_prev"]),
+                        normalize_xi(transition["xi"]),
+                    )
+                )
+            if wm.output_normalizer.count < wm.output_normalizer.max_count:
+                wm.output_normalizer.update(wm.targets(s0, s1))
+
+            self.sim_steps += self.sim.N
+            total_steps += self.sim.N
+            term_count += int(transition["term"].sum())
+            if "ep_len" in transition:
+                ep_lengths.append(float(transition["ep_len"].mean()))
+            self.updates.timer.record("collect_buffer")
+
+        return {
+            "mean_ep_len": sum(ep_lengths) / max(len(ep_lengths), 1) if ep_lengths else 0.0,
+            "term_rate": term_count / max(total_steps, 1),
+            "mean_level": float(self.sim.terrain_levels.float().mean()),
+        }
+
+    def set_learning_rates(self, iteration: int) -> float:
+        wm_cfg = self.config.world_model
+        pi_cfg = self.config.policy
+        decay_iters = int(pi_cfg["lr_decay_iters"])
+        wm_lr = cosine_lr(float(wm_cfg["lr"]), iteration, decay_iters)
+        pi_lr = cosine_lr(float(pi_cfg["lr"]), iteration, decay_iters)
+        mult_decay = int(pi_cfg["mult_decay_iters"])
+        if mult_decay > 0 and isinstance(self.opt_pi, MuonAdam):
+            progress = min(1.0, iteration / mult_decay)
+            start_mult = float(pi_cfg["muon_lr_mult"])
+            self.opt_pi.muon_lr_mult = start_mult + (1.0 - start_mult) * progress
+        set_lr(self.opt_wm, wm_lr)
+        set_lr(self.opt_pi, pi_lr)
+        set_lr(self.opt_v, wm_lr)
+        return pi_lr
+
+    def run(self) -> None:
+        config = self.config
+        output_dir = Path(config.log_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "config.json").write_text(json.dumps(vars(config), indent=2), encoding="utf-8")
+
+        warmup = max(int(config.warmup_steps), int(config.world_model["window"]) + 1)
+        self.collect(warmup, self.fpm_active(self.iteration))
+
+        start_wall = time.monotonic()
+        last_log_wall = start_wall
+        last_log_iter = self.iteration
+        last_saved_iter: int | None = None
+
+        wm_cfg = config.world_model
+        pi_cfg = config.policy
+        fpm_cfg = config.fpm
+
+        for it in range(self.iteration, int(config.iterations)):
+            self.updates.timer.start_iteration()
+            current_lr = self.set_learning_rates(it)
+
+            self.collection_remainder += 1.0 / float(config.utd)
+            n_steps = int(self.collection_remainder)
+            self.collection_remainder -= n_steps
+
+            collect_stats = self.collect(n_steps, self.fpm_active(it)) if n_steps > 0 else {}
+
+            wm_dyn_loss = torch.zeros((), device=self.device)
+            wm_last_err = torch.zeros((), device=self.device)
+            wm_contact_acc = torch.zeros((), device=self.device)
+            for _ in range(int(wm_cfg["batches"])):
+                wm_dyn_loss, wm_last_err, wm_contact_acc = self.updates.update_world_model()
+
+            fpm_loss = torch.zeros((), device=self.device)
+            if self.buffer.size > max(10, int(wm_cfg["window"]) + 2):
+                if self.fpm_trainer.labels is None or it % int(fpm_cfg["label_every"]) == 0:
+                    self.fpm_trainer.refresh_labels(self.buffer, self.mdp.kin)
+                fpm_loss = self.fpm_trainer.update(
+                    self.buffer, self.mdp, int(fpm_cfg["batch_size"]), steps=int(fpm_cfg["steps"])
+                )
+            self.updates.timer.record("fpm")
+
+            metrics: dict[str, float | int] = {
+                "iteration": it + 1,
+                "sim_steps": self.sim_steps,
+                "lr": current_lr,
+                "wm_loss": float(wm_dyn_loss),
+                "wm_last_err": float(wm_last_err),
+                "wm_contact_acc": float(wm_contact_acc),
+                "fpm_loss": float(fpm_loss),
+            }
+            metrics.update(collect_stats)
+
+            if it >= int(pi_cfg["wm_only_iters"]):
+                pi_loss, v_loss, imag_r, grad_norm, survival = self.updates.update_policy(self.fpm_active(it))
+                metrics.update(
+                    pi_loss=float(pi_loss),
+                    v_loss=float(v_loss),
+                    imag_reward=float(imag_r),
+                    grad_norm=float(grad_norm),
+                    survival=float(survival),
+                    sym_loss=float(self.updates.last_sym_loss),
+                    pg_event_share=float(self.updates.last_event_share),
+                )
+
+            f_err, fz_err, imp_sim, imp_wm = self.updates.last_force_stats.tolist()
+            metrics.update(f_err_n=f_err, fz_err_n=fz_err, impact_sim=imp_sim, impact_wm=imp_wm)
+            self.iteration = it + 1
+            self.updates.timer.end_iteration()
+
+            if self.iteration % int(config.log_every) == 0:
+                now = time.monotonic()
+                metrics["it_per_sec"] = (self.iteration - last_log_iter) / max(now - last_log_wall, 1e-9)
+                metrics["hours"] = (self.wall_offset + (now - start_wall)) / 3600.0
+                last_log_wall = now
+                last_log_iter = self.iteration
+                metrics.update(self.sim.sgs_stats())
+                metrics.update(self.updates.timer.report())
+                formatted = ", ".join(
+                    f'"{k}": {v:.{4 if "loss" in k else 3}f}' if isinstance(v, float) else f'"{k}": {v}'
+                    for k, v in metrics.items()
+                )
+                print(f"{{{formatted}}}", flush=True)
+                with (output_dir / "metrics.jsonl").open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(metrics) + "\n")
+
+            if self.iteration % int(config.ckpt_every) == 0:
+                self.save_training_checkpoint(output_dir, wall_time=self.wall_offset + (time.monotonic() - start_wall))
+                last_saved_iter = self.iteration
+
+            if config.max_hours is not None and (time.monotonic() - start_wall) >= float(config.max_hours) * 3600.0:
+                break
+
+        if self.iteration != last_saved_iter:
+            self.save_training_checkpoint(output_dir, wall_time=self.wall_offset + (time.monotonic() - start_wall))
+
+    def save(self, path: str | Path, *, wall_time: float = 0.0) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for b_ema, b_pi in zip(self.policy_ema.buffers(), self.policy.buffers()):
+            b_ema.copy_(b_pi)
+        state = {
+            "world_model": self.world_model.state_dict(),
+            "policy": self.policy.state_dict(),
+            "policy_ema": self.policy_ema.state_dict(),
+            "critic": self.critic.state_dict(),
+            "fpm": self.fpm.state_dict(),
+            "fpm_active": self.fpm_active(self.iteration),
+            "opt_wm": self.opt_wm.state_dict(),
+            "opt_pi": self.opt_pi.state_dict(),
+            "opt_v": self.opt_v.state_dict(),
+            "config": vars(self.config),
+            "iteration": self.iteration,
+            "sim_steps": self.sim_steps,
+            "wall_time": wall_time,
+            "collection_remainder": self.collection_remainder,
+            "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        tmp = Path(str(path) + ".tmp")
+        torch.save(state, tmp)
+        tmp.replace(path)
+
+    def save_training_checkpoint(self, output_dir: Path, *, wall_time: float = 0.0) -> None:
+        ckpt_path = output_dir / "checkpoints" / f"iteration_{self.iteration:06d}.pt"
+        self.save(ckpt_path, wall_time=wall_time)
+        tmp_last = output_dir / "last.pt.tmp"
+        shutil.copyfile(ckpt_path, tmp_last)
+        tmp_last.replace(output_dir / "last.pt")
+        print(f"Saved checkpoint: {ckpt_path}", flush=True)
+
+    def load(self, path: str | Path) -> None:
+        state = torch.load(path, map_location=self.device, weights_only=False)
+        if state["iteration"] >= int(self.config.iterations):
+            raise ValueError(
+                f"Checkpoint is at iteration {state['iteration']}; increase config.iterations to resume."
+            )
+        self.world_model.load_state_dict(state["world_model"])
+        self.policy.load_state_dict(state["policy"])
+        self.policy_ema.load_state_dict(state.get("policy_ema") or state["policy"])
+        self.critic.load_state_dict(state["critic"])
+        self.fpm.load_state_dict(state["fpm"])
+        for key, opt in (("opt_wm", self.opt_wm), ("opt_pi", self.opt_pi), ("opt_v", self.opt_v)):
+            if key in state:
+                opt.load_state_dict(state[key])
+        self.iteration = int(state["iteration"])
+        self.sim_steps = int(state.get("sim_steps", 0))
+        self.wall_offset = float(state.get("wall_time", 0.0))
+        self.collection_remainder = float(state.get("collection_remainder", 0.0))
+        print(f"Resumed iteration {self.iteration} from {path}", flush=True)
