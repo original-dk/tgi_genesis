@@ -289,6 +289,83 @@ def _allocate_columns(num_cols: int, stones_share: float, pit_step: float) -> tu
     return names, col_type, proportions
 
 
+def _build_tile(
+    terrain_name: str,
+    nx: int,
+    ny: int,
+    res: float,
+    difficulty: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, float, np.ndarray | None]:
+    lava: np.ndarray | None = None
+    if terrain_name == "flat":
+        tile = np.zeros((nx, ny), dtype=np.float32)
+        center_z = 0.0
+    elif terrain_name == "pyramid_stairs":
+        tile, center_z = _pyramid_stairs_tile(nx, ny, res, difficulty, inverted=False)
+    elif terrain_name == "pyramid_stairs_inv":
+        tile, center_z = _pyramid_stairs_tile(nx, ny, res, difficulty, inverted=True)
+    elif terrain_name == "boxes":
+        tile, center_z = _boxes_tile(nx, ny, res, difficulty, rng)
+    elif terrain_name == "random_rough":
+        tile, center_z = _random_rough_tile(nx, ny, res, difficulty, rng)
+    elif terrain_name == "hf_pyramid_slope":
+        tile, center_z = _pyramid_slope_tile(nx, ny, res, difficulty, inverted=False)
+    elif terrain_name == "hf_pyramid_slope_inv":
+        tile, center_z = _pyramid_slope_tile(nx, ny, res, difficulty, inverted=True)
+    elif terrain_name == "stepping_stones":
+        tile, center_z, lava = _stepping_stones_tile(nx, ny, res, difficulty, rng, flat_tops=False)
+    elif terrain_name == "stepping_stones_flat":
+        tile, center_z, lava = _stepping_stones_tile(nx, ny, res, difficulty, rng, flat_tops=True)
+    elif terrain_name == "pit":
+        tile, center_z = _pit_tile(nx, ny, res, difficulty)
+    elif terrain_name == "pit_step":
+        tile, center_z = _pit_step_tile(nx, ny, res, difficulty)
+    else:
+        raise ValueError(f"Unknown terrain type: {terrain_name}")
+    return tile, center_z, lava
+
+
+def generate_single_terrain(
+    terrain_name: str,
+    difficulty: float = 0.25,
+    size: tuple[float, float] = (8.0, 8.0),
+    border_width: float = 2.0,
+    hm_res: float = 0.04,
+    seed: int = 0,
+) -> TerrainGrid:
+    """Generate a lightweight single-tile TerrainGrid for fast visualization or focused evaluation."""
+    rng = np.random.default_rng(seed)
+    sx, sy = float(size[0]), float(size[1])
+    tile_nx = round(sx / hm_res)
+    tile_ny = round(sy / hm_res)
+    border_n = round(border_width / hm_res)
+    total_nx = tile_nx + 2 * border_n + 1
+    total_ny = tile_ny + 2 * border_n + 1
+    heights = np.zeros((total_nx, total_ny), dtype=np.float32)
+    lava_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
+
+    tile, center_z, lava = _build_tile(terrain_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
+    heights[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = tile
+    if lava is not None:
+        lava_mask[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = lava
+
+    origin_x = -sx / 2.0 - border_n * hm_res
+    origin_y = -sy / 2.0 - border_n * hm_res
+    terrain_origins = np.array([[[0.0, 0.0, center_z]]], dtype=np.float32)
+    return TerrainGrid(
+        heights=heights,
+        lava_mask=lava_mask,
+        origin_xy=(origin_x, origin_y),
+        res=hm_res,
+        tile_size=(sx, sy),
+        terrain_origins=terrain_origins,
+        col_type=np.array([0], dtype=np.int64),
+        terrain_names=(terrain_name,),
+        proportions=np.array([1.0], dtype=np.float32),
+    )
+
+
 def generate_terrain_grid(
     size: tuple[float, float] = (8.0, 8.0),
     border_width: float = 8.0,
@@ -328,36 +405,7 @@ def generate_terrain_grid(
         difficulty = (row + 0.5) / max(num_rows, 1)
         for col in range(actual_cols):
             t_name = terrain_names[int(col_type[col])]
-            lava = None
-            if t_name == "flat":
-                tile = np.zeros((tile_nx + 1, tile_ny + 1), dtype=np.float32)
-                center_z = 0.0
-            elif t_name == "pyramid_stairs":
-                tile, center_z = _pyramid_stairs_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, inverted=False)
-            elif t_name == "pyramid_stairs_inv":
-                tile, center_z = _pyramid_stairs_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, inverted=True)
-            elif t_name == "boxes":
-                tile, center_z = _boxes_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
-            elif t_name == "random_rough":
-                tile, center_z = _random_rough_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
-            elif t_name == "hf_pyramid_slope":
-                tile, center_z = _pyramid_slope_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, inverted=False)
-            elif t_name == "hf_pyramid_slope_inv":
-                tile, center_z = _pyramid_slope_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty, inverted=True)
-            elif t_name == "stepping_stones":
-                tile, center_z, lava = _stepping_stones_tile(
-                    tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng, flat_tops=False
-                )
-            elif t_name == "stepping_stones_flat":
-                tile, center_z, lava = _stepping_stones_tile(
-                    tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng, flat_tops=True
-                )
-            elif t_name == "pit":
-                tile, center_z = _pit_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty)
-            elif t_name == "pit_step":
-                tile, center_z = _pit_step_tile(tile_nx + 1, tile_ny + 1, hm_res, difficulty)
-            else:
-                raise ValueError(f"Unknown terrain type: {t_name}")
+            tile, center_z, lava = _build_tile(t_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
 
             x0 = border_n + row * tile_nx
             y0 = border_n + col * tile_ny

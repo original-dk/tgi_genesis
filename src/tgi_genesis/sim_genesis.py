@@ -57,6 +57,7 @@ class GenesisLocoSim:
         episode_seconds: float = 20.0,
         evaluation: bool = False,
         terrain_grid: TerrainGrid | None = None,
+        render_resolution: tuple[int, int] | None = None,
     ):
         import genesis as gs
 
@@ -106,16 +107,44 @@ class GenesisLocoSim:
             show_viewer=False,
         )
 
+        self.render_resolution = render_resolution
+        vis = render_resolution is not None
         self.terrain_entity = self.scene.add_entity(
             gs.morphs.Terrain(
                 height_field=self.terrain_grid.heights,
                 horizontal_scale=self.terrain_grid.res,
                 vertical_scale=1.0,
                 pos=(self.terrain_grid.origin_xy[0], self.terrain_grid.origin_xy[1], 0.0),
-                visualization=False,
-            )
+                visualization=vis,
+            ),
+            material=gs.materials.Rigid(
+                sdf_min_res=16,
+                sdf_max_res=16,
+                sdf_cell_size=10.0,
+                needs_coup=False,
+            ),
+            surface=gs.surfaces.Default(color=(0.72, 0.74, 0.76, 1.0)) if vis else None,
         )
-        self.robot = self.scene.add_entity(gs.morphs.MJCF(file=G1_MJCF_PATH, align=False))
+        # Rigid-vs-terrain collision reads ``terrain_hf`` directly (func_contact_mpr_terrain) and never uses
+        # the 3D volumetric SDF grid. Replace the terrain's multi-million-face ``sdf_mesh`` with its 12-face
+        # bounding box so ``SDF(rigid_solver)`` skips the >10 min / >20 GB libigl SDF pre-processing.
+        self._replace_terrain_sdf_mesh_with_bbox()
+        self.robot = self.scene.add_entity(
+            gs.morphs.MJCF(file=G1_MJCF_PATH, align=False),
+            vis_mode="collision" if vis else None,
+            surface=gs.surfaces.Default(color=(0.22, 0.52, 0.88, 1.0)) if vis else None,
+        )
+        self.camera = (
+            self.scene.add_camera(
+                res=render_resolution,
+                pos=(-2.2, 2.2, 1.8),
+                lookat=(0.0, 0.0, 0.7),
+                fov=45,
+                GUI=False,
+            )
+            if vis
+            else None
+        )
         self.scene.build(n_envs=num_envs, env_spacing=(0.0, 0.0))
 
         # Kinematics model and joint mapping
@@ -224,6 +253,24 @@ class GenesisLocoSim:
         all_ids = torch.arange(num_envs, device=self.device, dtype=torch.long)
         self.reset_envs(all_ids, record_sgs=False)
 
+    def _replace_terrain_sdf_mesh_with_bbox(self) -> None:
+        import numpy as np
+        import trimesh
+
+        for geom in self.terrain_entity.geoms:
+            mesh = geom.desc.mesh
+            if "sdf_mesh" not in mesh._metadata:
+                continue
+            verts = mesh.verts.view(np.ndarray)
+            lo, hi = verts.min(axis=0), verts.max(axis=0)
+            extents = np.maximum(hi - lo, 1e-2)
+            center = 0.5 * (lo + hi)
+            bbox = trimesh.creation.box(
+                extents=extents,
+                transform=trimesh.transformations.translation_matrix(center),
+            )
+            mesh._metadata["sdf_mesh"] = bbox
+
     def _randomize(self, randomize: bool = True) -> None:
         n, dev = self.N, self.device
 
@@ -303,6 +350,20 @@ class GenesisLocoSim:
     def heightmap(self, device: str | torch.device, field_window: float = 0.5, field_hole: float = 0.25):
         return self.terrain_grid.to_heightmap(device, field_window=field_window, field_hole=field_hole)
 
+    def render_frame(self, env_idx: int = 0):
+        """Render an RGB frame (H, W, 3) uint8 from the tracking camera."""
+        import numpy as np
+
+        if self.camera is None or self.render_resolution is None:
+            raise RuntimeError("GenesisLocoSim was created without render_resolution.")
+        lookat = self.robot.get_pos()[env_idx].detach().cpu().numpy()
+        self.camera.set_pose(pos=lookat + np.array([-2.2, 2.2, 1.0]), lookat=lookat)
+        rgb, _, _, _ = self.camera.render(rgb=True, force_render=True)
+        return np.asarray(rgb, dtype=np.uint8).reshape(self.render_resolution[1], self.render_resolution[0], 3)
+
+    def destroy(self) -> None:
+        self.scene.destroy()
+
     def _sample_push_time(self, count: int) -> torch.Tensor:
         lo, hi = self.push_interval
         return torch.empty(count, device=self.device).uniform_(lo, hi)
@@ -362,7 +423,18 @@ class GenesisLocoSim:
         rows, cols = self.terrain_origins.shape[:2]
         k = self.sgs_spawns * self.sgs_dirs
         if self.evaluation:
-            cfg_ids = torch.arange(n, device=dev, dtype=torch.long) % (rows * cols * k)
+            # Spread evaluation envs across all terrain types and difficulty levels.
+            idx = torch.arange(n, device=dev, dtype=torch.long)
+            unique_types = torch.unique(self.col_type, sorted=True)
+            type_first_col = torch.tensor(
+                [int((self.col_type == t).nonzero(as_tuple=False)[0]) for t in unique_types],
+                device=dev,
+                dtype=torch.long,
+            )
+            num_types = len(type_first_col)
+            col_idx = type_first_col[idx % num_types]
+            row_idx = (idx // num_types) % rows
+            cfg_ids = (row_idx * cols + col_idx) * k
         else:
             cfg_ids = self._sgs.sample(n)
         self.cfg_id[env_ids] = cfg_ids

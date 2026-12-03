@@ -146,6 +146,12 @@ class Trainer:
         self.sim_steps = 0
         self.wall_offset = 0.0
         self.collection_remainder = 0.0
+        self.sim_reward_sum = torch.zeros((), device=self.device)
+        self.sim_reward_count = 0
+        self.ep_return_window: list[float] = []
+        self.ep_len_window: list[float] = []
+        self.term_count_window = 0
+        self.step_count_window = 0
 
     def _create_sim(self) -> GenesisLocoSim:
         config = self.config
@@ -185,10 +191,7 @@ class Trainer:
         return obs, extra
 
     @torch.no_grad()
-    def collect(self, num_steps: int, use_fpm: bool) -> dict[str, float]:
-        ep_lengths: list[float] = []
-        term_count = 0
-        total_steps = 0
+    def collect(self, num_steps: int, use_fpm: bool) -> None:
         wm = self.world_model
         for _ in range(num_steps):
             obs, extra = self.observe_sim(use_fpm)
@@ -204,6 +207,16 @@ class Trainer:
             self.buffer.add(transition)
             s0 = unflatten_state(transition["s"])
             s1 = unflatten_state(transition["s1"])
+
+            ctx1 = self.mdp.context(s1)
+            ctx1["ff"] = transition["f1"].norm(dim=-1)
+            sim_r = self.mdp.reward(
+                s1, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
+            )
+            self.sim_reward_sum.add_(sim_r.sum())
+            self.sim_reward_count += sim_r.numel()
+            self.sim.ep_ret.add_(sim_r)
+
             if wm.input_normalizer.count < wm.input_normalizer.max_count:
                 wm.input_normalizer.update(
                     wm.inputs(
@@ -218,17 +231,14 @@ class Trainer:
                 wm.output_normalizer.update(wm.targets(s0, s1))
 
             self.sim_steps += self.sim.N
-            total_steps += self.sim.N
-            term_count += int(transition["term"].sum())
-            if "ep_len" in transition:
-                ep_lengths.append(float(transition["ep_len"].mean()))
+            self.step_count_window += self.sim.N
+            self.term_count_window += int(transition["term"].sum())
+            if "ep_ids" in transition:
+                done_ids = transition["ep_ids"]
+                self.ep_len_window.append(float(transition["ep_len"].mean()))
+                self.ep_return_window.append(float(self.sim.ep_ret[done_ids].mean()))
+                self.sim.ep_ret[done_ids] = 0.0
             self.updates.timer.record("collect_buffer")
-
-        return {
-            "mean_ep_len": sum(ep_lengths) / max(len(ep_lengths), 1) if ep_lengths else 0.0,
-            "term_rate": term_count / max(total_steps, 1),
-            "mean_level": float(self.sim.terrain_levels.float().mean()),
-        }
 
     def set_learning_rates(self, iteration: int) -> float:
         wm_cfg = self.config.world_model
@@ -254,6 +264,12 @@ class Trainer:
 
         warmup = max(int(config.warmup_steps), int(config.world_model["window"]) + 1)
         self.collect(warmup, self.fpm_active(self.iteration))
+        self.sim_reward_sum.zero_()
+        self.sim_reward_count = 0
+        self.ep_return_window.clear()
+        self.ep_len_window.clear()
+        self.term_count_window = 0
+        self.step_count_window = 0
 
         start_wall = time.monotonic()
         last_log_wall = start_wall
@@ -272,7 +288,8 @@ class Trainer:
             n_steps = int(self.collection_remainder)
             self.collection_remainder -= n_steps
 
-            collect_stats = self.collect(n_steps, self.fpm_active(it)) if n_steps > 0 else {}
+            if n_steps > 0:
+                self.collect(n_steps, self.fpm_active(it))
 
             wm_dyn_loss = torch.zeros((), device=self.device)
             wm_last_err = torch.zeros((), device=self.device)
@@ -298,7 +315,6 @@ class Trainer:
                 "wm_contact_acc": float(wm_contact_acc),
                 "fpm_loss": float(fpm_loss),
             }
-            metrics.update(collect_stats)
 
             if it >= int(pi_cfg["wm_only_iters"]):
                 pi_loss, v_loss, imag_r, grad_norm, survival = self.updates.update_policy(self.fpm_active(it))
@@ -319,6 +335,21 @@ class Trainer:
 
             if self.iteration % int(config.log_every) == 0:
                 now = time.monotonic()
+                metrics["sim_r"] = float(self.sim_reward_sum) / max(self.sim_reward_count, 1) / self.sim.dt
+                metrics["episode_return"] = (
+                    sum(self.ep_return_window) / len(self.ep_return_window) if self.ep_return_window else 0.0
+                )
+                metrics["mean_ep_len"] = (
+                    sum(self.ep_len_window) / len(self.ep_len_window) if self.ep_len_window else 0.0
+                )
+                metrics["term_rate"] = self.term_count_window / max(self.step_count_window, 1)
+                metrics["mean_level"] = float(self.sim.terrain_levels.float().mean())
+                self.sim_reward_sum.zero_()
+                self.sim_reward_count = 0
+                self.ep_return_window.clear()
+                self.ep_len_window.clear()
+                self.term_count_window = 0
+                self.step_count_window = 0
                 metrics["it_per_sec"] = (self.iteration - last_log_iter) / max(now - last_log_wall, 1e-9)
                 metrics["hours"] = (self.wall_offset + (now - start_wall)) / 3600.0
                 last_log_wall = now

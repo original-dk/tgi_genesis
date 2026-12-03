@@ -43,6 +43,7 @@ class FakeLocoSim:
         )
         self.terrain_levels = torch.zeros(num_envs, dtype=torch.long, device=self.device)
         self.ep_len = torch.zeros(num_envs, dtype=torch.int32, device=self.device)
+        self.ep_ret = torch.zeros(num_envs, device=self.device)
         self.a_prev = torch.zeros(num_envs, NUM_JOINTS, device=self.device)
         self.extra_termination = None
         self.term_angle = 0.7
@@ -107,10 +108,12 @@ class FakeLocoSim:
         }
         self.a_prev = action_mj.clone()
         if done.any():
-            out["ep_len"] = self.ep_len[done].float()
-            self.ep_len[done] = 0
-            self.a_prev[done] = 0.0
-            self._p[done, 0] = 0.0
+            done_ids = done.nonzero(as_tuple=False).squeeze(-1)
+            out["ep_len"] = self.ep_len[done_ids].float()
+            out["ep_ids"] = done_ids
+            self.ep_len[done_ids] = 0
+            self.a_prev[done_ids] = 0.0
+            self._p[done_ids, 0] = 0.0
         return out
 
 
