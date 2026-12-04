@@ -20,9 +20,9 @@ from .g1 import CONTROL_DT, G1_JOINT_NAMES, NUM_JOINTS
 
 AMP_OBS_DIM = NUM_JOINTS + NUM_JOINTS + 3 + 2 + 3  # 66
 
-# Curated clean locomotion clips from BONES-SEED (each automatically paired with *_M.csv mirror)
+# Curated clean moving locomotion clips from BONES-SEED (each paired with *_M.csv mirror).
+# Standing (idle_loop) is intentionally excluded so AMP never rewards standing still under walking commands.
 DEFAULT_BONES_SEED_CLIPS: tuple[str, ...] = (
-    "220713/idle_loop_001__A021.csv",
     "220713/walk_forward_start_001__A021.csv",
     "220713/walk_forward_loop_001__A021.csv",
     "220713/walk_forward_loop_002__A021.csv",

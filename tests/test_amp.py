@@ -99,7 +99,7 @@ def test_config_amp_loads_cleanly():
     cfg = load_config(REPO_ROOT / "config_amp.json", restore_training_config=False)
     assert cfg.amp_prior["enabled"] is True
     assert Path(cfg.amp_prior["dataset_path"]).exists()
-    assert cfg.reward["w_gait"] == 0.0
+    assert cfg.reward["w_gait"] == 0.25
     assert cfg.reward["w_dev_arms"] == 0.0
     assert cfg.reward["w_foothold"] == -3.0
 

@@ -225,11 +225,12 @@ class Trainer:
             task_r, reg_r = self.mdp.reward_components(
                 s1, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
             )
-            style_r = (
-                self.amp_trainer.style_reward(amp_obs(s0), amp_obs(s1)) * self.sim.dt
-                if self.amp_active(self.iteration)
-                else torch.zeros_like(task_r)
-            )
+            if self.amp_active(self.iteration):
+                cmd_t = transition["cmd"]
+                moving = ((cmd_t[..., :2].norm(dim=-1) + cmd_t[..., 2].abs()) > 0.2).float()
+                style_r = self.amp_trainer.style_reward(amp_obs(s0), amp_obs(s1)) * moving * self.sim.dt
+            else:
+                style_r = torch.zeros_like(task_r)
             sim_r = task_r + reg_r + style_r
             self.sim_reward_sum.add_(sim_r.sum())
             self.sim_task_sum.add_(task_r.sum())

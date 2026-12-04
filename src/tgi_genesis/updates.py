@@ -206,12 +206,14 @@ class TrainingUpdates:
         return self.mdp.critic_features(state, self.mdp.context(state) if ctx is None else ctx, contact, cmd, xi_n)
 
     def update_amp(self) -> dict[str, float]:
-        """Update AMP discriminator on real simulator transitions from the replay buffer."""
+        """Update AMP discriminator on real moving simulator transitions from the replay buffer."""
         if self.amp_trainer is None or self.buffer.size < 4:
             return {}
         bs = max(int(self.amp_trainer.cfg.batch_size) * 2, 1024)
-        windows = self.buffer.sample_windows(bs, 1)
-        valid = windows["mask"][:, 0] > 0.5
+        windows = self.buffer.sample_windows(bs, 1, keys=("s", "s1", "cmd", "done"))
+        cmd = windows["cmd"][:, 0]
+        moving = (cmd[..., :2].norm(dim=-1) + cmd[..., 2].abs()) > 0.2
+        valid = (windows["mask"][:, 0] > 0.5) & moving
         if int(valid.sum()) < 8:
             return {}
         with torch.no_grad():
@@ -292,7 +294,8 @@ class TrainingUpdates:
         if self.amp_trainer is not None and amp_active:
             prev_states = [state0, *states[:-1]]
             s_prev_all = tuple(flat([st[i] for st in prev_states]) for i in range(6))
-            r_style = self.amp_trainer.style_reward(amp_obs(s_prev_all), amp_obs(s_all))
+            moving = ((cmd_all[..., :2].norm(dim=-1) + cmd_all[..., 2].abs()) > 0.2).float()
+            r_style = self.amp_trainer.style_reward(amp_obs(s_prev_all), amp_obs(s_all)) * moving
             rewards = rewards + r_style * self.dt
             self.last_amp_r_style = r_style.detach().mean()
         else:
