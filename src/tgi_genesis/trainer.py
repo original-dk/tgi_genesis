@@ -209,6 +209,7 @@ class Trainer:
             obs, extra = self.observe_sim(use_fpm)
             action_isaac = self.policy(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
+            action_mj = torch.nan_to_num(action_mj, nan=0.0, posinf=0.0, neginf=0.0)
             action_mj = (action_mj + self.config.action_noise * torch.randn_like(action_mj)).clamp(-10.0, 10.0)
             self.updates.timer.record("collect_policy")
 
