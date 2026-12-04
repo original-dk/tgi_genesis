@@ -110,15 +110,17 @@ class AMPTrainer:
         self.opt = torch.optim.AdamW(self.disc.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
     def style_reward(self, o_t: torch.Tensor, o_next: torch.Tensor) -> torch.Tensor:
-        """Compute bounded smooth style reward ``w_style * sigmoid(style_r_scale * D(o_t, o_{t+1}))``."""
+        """Compute classic AMP quadratic style reward ``w_style * clamp(1 - 0.25 * (s * D - 1)^2, min=0)``."""
         scale = float(self.cfg.style_r_scale)
         if self.cfg.grad_through_disc:
             with _freeze_params(self.disc):
                 logits = self.disc(o_t, o_next)
-                return self.cfg.w_style * torch.sigmoid(scale * logits)
+                r = torch.clamp(1.0 - 0.25 * (scale * logits - 1.0) ** 2, min=0.0)
+                return self.cfg.w_style * r
         with torch.no_grad():
             logits = self.disc(o_t, o_next)
-            return self.cfg.w_style * torch.sigmoid(scale * logits)
+            r = torch.clamp(1.0 - 0.25 * (scale * logits - 1.0) ** 2, min=0.0)
+            return self.cfg.w_style * r
 
     def update(self, fake_o_t: torch.Tensor, fake_o_next: torch.Tensor) -> dict[str, float]:
         """Update LSGAN discriminator on real expert transitions vs simulator buffer transitions with R1 GP."""

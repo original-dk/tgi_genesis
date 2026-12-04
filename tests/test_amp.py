@@ -72,7 +72,7 @@ def test_amp_trainer_grad_flow_and_r1_update():
     on = torch.randn(32, AMP_OBS_DIM, requires_grad=True)
     r = trainer.style_reward(ot, on)
     assert r.shape == (32,)
-    assert (r > 0).all() and (r < cfg.w_style).all()
+    assert (r >= 0).all() and (r <= cfg.w_style).all()
     r.mean().backward()
     assert ot.grad is not None and ot.grad.abs().sum() > 0
     assert on.grad is not None and on.grad.abs().sum() > 0
