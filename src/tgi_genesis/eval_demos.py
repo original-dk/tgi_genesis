@@ -84,6 +84,33 @@ def _make_rough_boxes(
     return boxes, 0.0, (-2.0, 8.0)
 
 
+def _make_stones_boxes(
+    gap_w: float = 0.15,
+    stone_size: float = 0.35,
+    top_z: float = 0.5,
+    seed: int = 42,
+) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float]]], float, tuple[float, float]]:
+    """Start platform -> grid of stepping-stone pillars (梅花桩) over a pit -> landing platform."""
+    rng = np.random.default_rng(seed)
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = [
+        ((4.0, 0.0, -0.5), (16.0, 6.0, 1.0)),  # pit floor at z=0
+        ((-0.25, 0.0, top_z * 0.5), (2.5, 4.0, top_z)),  # start platform [-1.5, 1.0]
+    ]
+    pitch = stone_size + gap_w
+    ys = np.arange(-3, 4, dtype=np.float32) * pitch
+    x = 1.0 + gap_w + stone_size * 0.5
+    while x < 5.2:
+        for y in ys:
+            dz = float(rng.uniform(-0.025, 0.025))
+            dx = float(rng.uniform(-0.02, 0.02))
+            h = top_z + dz
+            boxes.append(((float(x + dx), float(y), h * 0.5), (stone_size, stone_size, h)))
+        x += pitch
+    land_x0 = x - stone_size * 0.5 + gap_w
+    boxes.append(((land_x0 + 2.5, 0.0, top_z * 0.5), (5.0, 4.0, top_z)))
+    return boxes, top_z, (-2.0, land_x0 + 6.0)
+
+
 def _build_demo_course(
     demo_spec: str,
     seed: int = 42,
@@ -95,6 +122,16 @@ def _build_demo_course(
     if name.startswith("gaps:"):
         gap_cm = float(name.split(":", 1)[1])
         return (*_make_gaps_boxes(gap_w=gap_cm / 100.0), "box")
+    if name in ("stones", "stones_15cm"):
+        return (*_make_stones_boxes(gap_w=0.15, stone_size=0.35, seed=seed), "box")
+    if name == "stones_20cm":
+        return (*_make_stones_boxes(gap_w=0.20, stone_size=0.35, seed=seed), "box")
+    if name.startswith("stones:"):
+        spec = name.split(":", 1)[1]
+        if "x" in spec:
+            gap_cm, size_cm = (float(x) for x in spec.split("x", 1))
+            return (*_make_stones_boxes(gap_w=gap_cm / 100.0, stone_size=size_cm / 100.0, seed=seed), "box")
+        return (*_make_stones_boxes(gap_w=float(spec) / 100.0, stone_size=0.35, seed=seed), "box")
     if name == "rough_10cm":
         return (*_make_rough_boxes(max_h=0.10, seed=seed), "heightfield")
     if name.startswith("rough:"):
@@ -111,8 +148,8 @@ def _build_demo_course(
         boxes, sz, xmax = _straight_stairs_boxes(rise_cm / 100.0, run_cm / 100.0, num_steps=8, descending=False)
         return boxes, sz, (-2.0, xmax + 1.0), "box"
     raise ValueError(
-        f"Unknown demo '{demo_spec}'. Supported: gaps_35cm, gaps:<cm>, rough_10cm, rough:<cm>, "
-        "stairs_20x35, stairs_15x35, stairs:<rise_cm>x<run_cm>."
+        f"Unknown demo '{demo_spec}'. Supported: gaps_35cm, gaps:<cm>, stones, stones_15cm, stones_20cm, "
+        "stones:<gap_cm>[x<size_cm>], rough_10cm, rough:<cm>, stairs_20x35, stairs_15x35, stairs:<rise_cm>x<run_cm>."
     )
 
 
@@ -382,8 +419,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument(
         "--demos",
-        default="gaps_35cm,rough_10cm,stairs_20x35",
-        help="Comma-separated demos: gaps_35cm, gaps:<cm>, rough_10cm, rough:<cm>, stairs_20x35, stairs_15x35.",
+        default="gaps_35cm,stones_15cm,rough_10cm,stairs_20x35",
+        help="Comma-separated demos: gaps_35cm, stones_15cm, stones:<gap>[x<size>], rough_10cm, stairs_20x35.",
     )
     parser.add_argument("--duration", type=float, default=10.0)
     parser.add_argument("--cmd-vx", type=float, default=0.6)
