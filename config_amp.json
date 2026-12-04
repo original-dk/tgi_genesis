@@ -101,7 +101,7 @@
     "enabled": true,
     "dataset_path": "data/amp_g1_locomotion.npz",
     "hidden": [256, 256],
-    "w_style": 2.5,
+    "w_style": 8.0,
     "style_r_scale": 1.0,
     "lr": 0.00005,
     "weight_decay": 0.0001,

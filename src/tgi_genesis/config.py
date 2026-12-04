@@ -60,6 +60,7 @@ def load_config(path: str | Path = "config.json", resume: str | None = None, *, 
             "compile_world_model",
             "compile_policy",
             "genesis",
+            "amp_prior",
         )
         runtime_config = {name: values[name] for name in runtime_fields}
         values = {**values, **saved_config, **runtime_config}
