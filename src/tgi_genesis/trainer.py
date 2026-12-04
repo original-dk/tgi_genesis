@@ -20,12 +20,13 @@ import torch
 
 from . import common
 from .amp import AMPConfig, AMPTrainer
+from .amp_data import AMP_FRAME_DIM
 from .buffer import ReplayBuffer
 from .foot_pred import FootholdPredictor, FPMTrainer
 from .g1 import CONTACT_BODIES, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, SOLE_HALF, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
-from .mdp import MDP, RewardConfig, amp_obs, bootstrap_footholds, normalize_xi, unflatten_state
+from .mdp import MDP, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
 from .optimizers import MuonAdam, cosine_lr, make_optimizer, set_lr
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
@@ -147,6 +148,11 @@ class Trainer:
         # Perception drift per environment (resampled at episode start)
         self.xy_drift = torch.zeros(config.num_envs, 2, device=self.device)
         self.z_drift = torch.zeros(config.num_envs, device=self.device)
+        self.amp_frame_hist = (
+            torch.zeros(config.num_envs, int(self.amp_trainer.cfg.frames), AMP_FRAME_DIM, device=self.device)
+            if self.amp_trainer is not None
+            else None
+        )
 
         self.iteration = 0
         self.sim_steps = 0
@@ -179,8 +185,8 @@ class Trainer:
     def fpm_active(self, iteration: int) -> bool:
         return iteration >= int(self.config.fpm["bootstrap_iters"])
 
-    def amp_active(self, iteration: int) -> bool:
-        return self.amp_trainer is not None and iteration >= int(self.amp_trainer.cfg.warmup_iters)
+    def amp_ramp(self, iteration: int) -> float:
+        return self.amp_trainer.ramp(iteration) if self.amp_trainer is not None else 0.0
 
     @torch.no_grad()
     def observe_sim(self, use_fpm: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -226,10 +232,37 @@ class Trainer:
             task_r, reg_r = self.mdp.reward_components(
                 s1, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
             )
-            if self.amp_active(self.iteration):
-                cmd_t = transition["cmd"]
-                moving = ((cmd_t[..., :2].norm(dim=-1) + cmd_t[..., 2].abs()) > 0.2).float()
-                style_r = self.amp_trainer.style_reward(amp_obs(s0), amp_obs(s1)) * moving * self.sim.dt
+            ramp = self.amp_ramp(self.iteration)
+            if self.amp_trainer is not None and self.amp_frame_hist is not None:
+                f1 = self.mdp.amp_frame(s1)
+                ep_first = transition["ep_step"] == 0
+                if ep_first.any():
+                    self.amp_frame_hist[ep_first] = f1[ep_first].unsqueeze(1)
+                self.amp_frame_hist = torch.roll(self.amp_frame_hist, shifts=-1, dims=1)
+                self.amp_frame_hist[:, -1] = f1
+                if ramp > 0.0:
+                    acfg = self.amp_trainer.cfg
+                    style = self.amp_trainer.style_reward(self.amp_frame_hist)
+                    cmd_t = transition["cmd"]
+                    moving = ((cmd_t[..., :2].norm(dim=-1) + cmd_t[..., 2].abs()) > 0.05).float()
+                    if acfg.gate == "track_shift":
+                        gate = moving * (float(acfg.track_lo) + self.mdp.track_lin(s1, cmd_t))
+                    elif acfg.gate == "track":
+                        gate = moving * self.mdp.track_lin(s1, cmd_t)
+                    elif acfg.gate == "moving":
+                        gate = moving
+                    else:
+                        gate = torch.ones_like(moving)
+                    styled = ramp * gate * style
+                    if float(acfg.lerp) > 0.0:
+                        lerp = float(acfg.lerp)
+                        task_r = (1.0 - lerp) * task_r
+                        reg_r = (1.0 - lerp) * reg_r
+                        style_r = lerp * self.sim.dt * styled
+                    else:
+                        style_r = float(acfg.w_style) * self.sim.dt * styled
+                else:
+                    style_r = torch.zeros_like(task_r)
             else:
                 style_r = torch.zeros_like(task_r)
             sim_r = task_r + reg_r + style_r
@@ -331,7 +364,8 @@ class Trainer:
                     self.buffer, self.mdp, int(fpm_cfg["batch_size"]), steps=int(fpm_cfg["steps"])
                 )
             self.updates.timer.record("fpm")
-            amp_metrics = self.updates.update_amp() if self.amp_active(it) else {}
+            amp_ramp = self.amp_ramp(it)
+            amp_metrics = self.updates.update_amp() if self.amp_trainer is not None else {}
 
             metrics: dict[str, float | int] = {
                 "iteration": it + 1,
@@ -344,10 +378,11 @@ class Trainer:
             }
             if amp_metrics:
                 metrics.update(amp_metrics)
+                metrics["amp_ramp"] = amp_ramp
 
             if it >= int(pi_cfg["wm_only_iters"]):
                 pi_loss, v_loss, imag_r, grad_norm, survival = self.updates.update_policy(
-                    self.fpm_active(it), amp_active=self.amp_active(it)
+                    self.fpm_active(it), amp_ramp=amp_ramp
                 )
                 metrics.update(
                     pi_loss=float(pi_loss),

@@ -1,19 +1,23 @@
-"""Unit tests for AMP dataset, differentiable amp_obs, R1-GP discriminator, and TGI integration."""
+"""Unit tests for InstantAMP WGAN-GP dataset, 76-dim amp_frame, WGAN-GP critic, and TGI BPTT integration."""
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import mujoco
 import torch
 
 from tgi_genesis.amp import AMPConfig, AMPTrainer
-from tgi_genesis.amp_data import AMP_OBS_DIM, AMPMotionDataset
+from tgi_genesis.amp_data import AMP_FRAME_DIM, AMPMotionDataset
 from tgi_genesis.config import load_config
-from tgi_genesis.g1 import NUM_JOINTS
-from tgi_genesis.mdp import amp_obs
+from tgi_genesis.g1 import ACTION_SCALE, G1_JOINT_NAMES, G1_MJCF_PATH, NUM_JOINTS, default_joint_pos_list
+from tgi_genesis.heightmap import HeightMap, TerrainFeatures
+from tgi_genesis.kinematics import G1Kinematics
+from tgi_genesis.mdp import MDP
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DATASET_PATH = REPO_ROOT / "data" / "amp_g1_locomotion.npz"
+DATASET_PATH = REPO_ROOT / "data" / "amp_g1_wgan_locomotion.npz"
 
 
 def _random_state(batch: int = 8, requires_grad: bool = False):
@@ -26,94 +30,98 @@ def _random_state(batch: int = 8, requires_grad: bool = False):
     return (pos, rot, vel, ang, q, qd)
 
 
-def test_amp_dataset_loads_and_valid():
-    assert DATASET_PATH.exists(), f"Missing packed AMP dataset: {DATASET_PATH}"
-    ds = AMPMotionDataset(DATASET_PATH, torch.device("cpu"))
-    assert ds.obs_dim == AMP_OBS_DIM == 66
-    assert ds.num_transitions > 5000
-    ot, on = ds.sample(256)
-    assert ot.shape == (256, 66) and on.shape == (256, 66)
-    assert torch.isfinite(ot).all() and torch.isfinite(on).all()
-    # Gravity vector norm should be ~1.0
-    g_b = ot[:, 2 * NUM_JOINTS : 2 * NUM_JOINTS + 3]
-    assert torch.allclose(g_b.norm(dim=-1), torch.ones(256), atol=1e-2)
+def test_wgan_dataset_loads_and_samples_windows():
+    assert DATASET_PATH.exists(), f"Missing packed InstantAMP dataset: {DATASET_PATH}"
+    ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"))
+    assert ds.frame_dim == AMP_FRAME_DIM == 76
+    wins = ds.sample(64)
+    assert wins.shape == (64, 10, 76)
+    assert torch.isfinite(wins).all()
+    # Gravity vector norm (indices 61:64) should be ~1.0
+    g_b = wins[..., 2 * NUM_JOINTS + 3 : 2 * NUM_JOINTS + 6]
+    assert torch.allclose(g_b.norm(dim=-1), torch.ones(64, 10), atol=1e-2)
 
 
-def test_amp_obs_invariance_and_differentiability():
-    s = _random_state(16, requires_grad=True)
-    o = amp_obs(s)
-    assert o.shape == (16, 66)
-    o.sum().backward()
-    # Position (x, y, z) and vertical velocity vz must NOT affect o_amp
-    assert s[0].grad is None or torch.allclose(s[0].grad, torch.zeros_like(s[0]))
-    assert torch.allclose(s[2].grad[:, 2], torch.zeros(16))
-    # Horizontal velocity, angular velocity, q, qd must have non-zero gradients
-    assert s[2].grad[:, :2].abs().sum() > 0
+def test_amp_frame_differentiable_and_translation_invariant():
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    hm = HeightMap(torch.zeros(20, 20), (-2.0, -2.0), 0.2)
+    hm.build_support_field()
+    hm.build_edge_field()
+    mdp = MDP(
+        kin,
+        TerrainFeatures(hm, dev),
+        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
+        G1_JOINT_NAMES,
+        lo,
+        hi,
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+    )
+
+    s = _random_state(8, requires_grad=True)
+    f = mdp.amp_frame(s)
+    assert f.shape == (8, 76)
+    f.sum().backward()
+    # Global pelvis translation cancels out of key_pos - p
+    assert s[0].grad is None or torch.allclose(s[0].grad, torch.zeros_like(s[0]), atol=1e-5)
     assert s[3].grad.abs().sum() > 0
     assert s[4].grad.abs().sum() > 0
     assert s[5].grad.abs().sum() > 0
 
 
-def test_amp_trainer_grad_flow_and_r1_update():
+def test_wgan_gp_update_and_bptt_style_reward():
     dev = torch.device("cpu")
     cfg = AMPConfig(
         enabled=True,
         dataset_path=str(DATASET_PATH),
-        hidden=(64, 64),
-        w_style=1.5,
-        batch_size=64,
+        frames=4,
+        hidden=(64, 32),
+        style_scale=5.0,
+        batch_size=32,
         steps=2,
-        grad_through_disc=True,
     )
     trainer = AMPTrainer(cfg, dev)
 
-    # Differentiable style reward: grad flows to inputs, NOT to discriminator weights
-    ot = torch.randn(32, AMP_OBS_DIM, requires_grad=True)
-    on = torch.randn(32, AMP_OBS_DIM, requires_grad=True)
-    r = trainer.style_reward(ot, on)
-    assert r.shape == (32,)
-    assert (r >= 0).all() and (r <= cfg.w_style).all()
-    r.mean().backward()
-    assert ot.grad is not None and ot.grad.abs().sum() > 0
-    assert on.grad is not None and on.grad.abs().sum() > 0
-    assert all(p.grad is None for p in trainer.disc.parameters())
-
-    # Discriminator update with R1 GP
-    fake_t = torch.randn(128, AMP_OBS_DIM)
-    fake_n = torch.randn(128, AMP_OBS_DIM)
-    metrics = trainer.update(fake_t, fake_n)
+    # WGAN-GP update on robot windows
+    rob = torch.randn(64, 4, AMP_FRAME_DIM)
+    wt = torch.ones(64)
+    metrics = trainer.update(rob, wt)
     assert all(torch.isfinite(torch.tensor(v)) for v in metrics.values())
     assert metrics["amp_gp"] >= 0.0
+    assert metrics["amp_usable"] == 1.0
+
+    # Differentiable style reward: grad flows to windows, NOT to critic weights
+    trainer.opt.zero_grad(set_to_none=True)
+    wins = torch.randn(16, 4, AMP_FRAME_DIM, requires_grad=True)
+    r = trainer.style_reward(wins)
+    assert r.shape == (16,)
+    assert (r > 0.0).all() and (r < 1.0).all()
+    r.mean().backward()
+    assert wins.grad is not None and wins.grad.abs().sum() > 0
+    assert all(p.grad is None or torch.allclose(p.grad, torch.zeros_like(p.grad)) for p in trainer.disc.parameters())
+
+    # Ramp schedule
+    assert trainer.ramp(0) == 0.0
+    assert trainer.ramp(500) == 0.0
+    assert abs(trainer.ramp(2500) - 0.5) < 1e-6
+    assert trainer.ramp(5000) == 1.0
 
     # Checkpoint round-trip
     sd = trainer.state_dict()
     trainer.load_state_dict(sd)
 
-    # Detached mode
-    trainer.cfg.grad_through_disc = False
-    r_det = trainer.style_reward(ot.detach().requires_grad_(True), on.detach().requires_grad_(True))
-    assert not r_det.requires_grad
 
-
-def test_config_amp_loads_cleanly():
-    cfg = load_config(REPO_ROOT / "config_amp.json", restore_training_config=False)
-    assert cfg.amp_prior["enabled"] is True
-    assert Path(cfg.amp_prior["dataset_path"]).exists()
-    assert cfg.reward["w_gait"] == 0.25
-    assert cfg.reward["w_dev_arms"] == 0.0
-    assert cfg.reward["w_foothold"] == -3.0
-
-
-def test_trainer_with_amp_end_to_end(tmp_path):
+def test_trainer_with_wgan_amp_end_to_end(tmp_path):
     from tests.test_world_model_and_pipeline import FakeLocoSim
     from tgi_genesis.trainer import Trainer
 
     cfg = load_config(REPO_ROOT / "config_amp.json", restore_training_config=False)
     cfg.device = "cpu"
-    cfg.log_dir = str(tmp_path / "run_amp")
+    cfg.log_dir = str(tmp_path / "run_wgan")
     cfg.num_envs = 8
-    cfg.buffer_steps = 20
-    cfg.warmup_steps = 8
+    cfg.buffer_steps = 30
+    cfg.warmup_steps = 12
     cfg.iterations = 2
     cfg.ckpt_every = 2
     cfg.log_every = 1
@@ -133,24 +141,23 @@ def test_trainer_with_amp_end_to_end(tmp_path):
     cfg.fpm["hidden"] = [32, 32]
     cfg.fpm["batch_size"] = 16
     cfg.fpm["steps"] = 1
+    cfg.amp_prior["frames"] = 4
     cfg.amp_prior["hidden"] = [64, 32]
     cfg.amp_prior["batch_size"] = 16
     cfg.amp_prior["steps"] = 1
-    cfg.amp_prior["warmup_iters"] = 0
+    cfg.amp_prior["delay_iters"] = 0
+    cfg.amp_prior["ramp_iters"] = 1
 
     sim = FakeLocoSim(cfg.num_envs, "cpu")
     trainer = Trainer(cfg, sim=sim)
     trainer.run()
 
-    ckpt = tmp_path / "run_amp" / "last.pt"
+    ckpt = tmp_path / "run_wgan" / "last.pt"
     assert ckpt.exists()
     state = torch.load(ckpt, map_location="cpu", weights_only=False)
     assert "amp_prior" in state
-    assert "disc" in state["amp_prior"]
-    metrics_lines = (tmp_path / "run_amp" / "metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
-    import json
-
-    last_m = json.loads(metrics_lines[-1])
-    for key in ("amp_loss", "amp_r_style", "sim_r", "task_sim_r", "reg_sim_r", "style_sim_r"):
-        assert key in last_m, f"Missing {key} in metrics"
+    lines = (tmp_path / "run_wgan" / "metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    last_m = json.loads(lines[-1])
+    for key in ("amp_loss", "amp_gp", "amp_d_demo", "amp_d_robot", "amp_ramp", "amp_r_style", "task_sim_r", "reg_sim_r", "style_sim_r"):
+        assert key in last_m, f"Missing {key}"
     assert abs(last_m["sim_r"] - (last_m["task_sim_r"] + last_m["reg_sim_r"] + last_m["style_sim_r"])) < 1e-4

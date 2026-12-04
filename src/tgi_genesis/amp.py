@@ -1,4 +1,13 @@
-"""Differentiable Adversarial Motion Priors (AMP) discriminator and trainer for TGI."""
+"""Exact InstantAMP WGAN-GP motion prior for differentiable world-model imagination (PyTorch port).
+
+Follows RoboticsResearchHubVN/InstantAMP verbatim:
+- Multi-frame window (``frames`` consecutive 50 Hz frames) of 76-dim features:
+  ``[q(29), qd(29), w_b(3), g_b(3), key_pos_rel_heading(12)]``
+- ELU MLP critic ``[frames * 76, 1024, 512, 1]`` with running normalizer updated only on valid robot frames
+- WGAN-GP loss: ``mean D(robot) - mean D(demo) + 1e-3 * mean D(demo)^2 + 10 * mean((||∇D(x_hat)||_2 - 1)^2)``
+- Style reward centered at the robot's EMA mean score ``mu_robot``:
+  ``0.5 * (1 + tanh((d - mu_robot) / scale))``, differentiable through the critic for BPTT.
+"""
 
 from __future__ import annotations
 
@@ -7,31 +16,39 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from .amp_data import AMP_OBS_DIM, AMPMotionDataset
+from .amp_data import AMP_FRAME_DIM, AMPMotionDataset
+
+EMA = 0.99
+SCORE_FLOOR = 0.5
+NORM_CLIP = 10.0
 
 
 @dataclass
 class AMPConfig:
     enabled: bool = False
-    dataset_path: str = "data/amp_g1_locomotion.npz"
-    hidden: tuple[int, ...] = (256, 256)
-    w_style: float = 3.0
-    style_r_scale: float = 1.0
-    lr: float = 5e-5
-    weight_decay: float = 1e-4
-    gp_weight: float = 5.0
-    batch_size: int = 2048
-    steps: int = 1
-    grad_through_disc: bool = False
-    warmup_iters: int = 300
+    dataset_path: str = "data/amp_g1_wgan_locomotion.npz"
+    frames: int = 10
+    hidden: tuple[int, ...] = (1024, 512)
+    w_style: float = 2.0
+    lerp: float = 0.0
+    style_scale: float = 5.0
+    gate: str = "track_shift"
+    track_lo: float = 0.25
+    lr: float = 1e-4
+    gp_weight: float = 10.0
+    drift: float = 1e-3
+    batch_size: int = 4096
+    steps: int = 2
+    recent: int = 100
+    delay_iters: int = 500
+    ramp_iters: int = 4000
 
 
 class RunningObsNorm(nn.Module):
-    """Exponential / Welford running normalizer for AMP observations (clamped for OOD safety)."""
+    """Weighted Welford running normalizer matching InstantAMP's ``rn_update`` / ``normalize``."""
 
-    def __init__(self, dim: int, clip: float = 5.0, eps: float = 1e-5):
+    def __init__(self, dim: int, clip: float = NORM_CLIP, eps: float = 1e-2):
         super().__init__()
         self.clip = float(clip)
         self.eps = float(eps)
@@ -40,48 +57,60 @@ class RunningObsNorm(nn.Module):
         self.register_buffer("count", torch.tensor(1e-4))
 
     @torch.no_grad()
-    def update(self, x: torch.Tensor) -> None:
+    def update(self, x: torch.Tensor, weights: torch.Tensor | None = None) -> None:
         flat = x.detach().reshape(-1, self.mean.shape[0]).float()
-        if flat.shape[0] < 2:
+        if weights is None:
+            w = torch.ones(flat.shape[0], device=flat.device, dtype=torch.float32)
+        else:
+            w = weights.detach().reshape(-1).float()
+        b_count = float(w.sum())
+        if b_count < 1.0:
             return
-        b_mean = flat.mean(dim=0)
-        b_var = flat.var(dim=0, unbiased=False)
-        b_count = float(flat.shape[0])
+        w_n = w / b_count
+        b_mean = (flat * w_n.unsqueeze(-1)).sum(dim=0)
+        b_var = (((flat - b_mean) ** 2) * w_n.unsqueeze(-1)).sum(dim=0)
         delta = b_mean - self.mean
         tot = self.count + b_count
         new_mean = self.mean + delta * (b_count / tot)
-        m_a = self.var * self.count
-        m_b = b_var * b_count
-        m2 = m_a + m_b + (delta**2) * self.count * b_count / tot
+        m2 = self.var * self.count + b_var * b_count + (delta**2) * self.count * b_count / tot
         self.mean.copy_(new_mean)
-        self.var.copy_((m2 / tot).clamp(min=self.eps))
+        self.var.copy_((m2 / tot).clamp(min=1e-6))
         self.count.copy_(tot)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return ((x - self.mean) / torch.sqrt(self.var + self.eps)).clamp(-self.clip, self.clip)
 
 
-class AMPDiscriminator(nn.Module):
-    """Smooth SiLU discriminator taking normalized transition pairs ``(o_t, o_{t+1})``."""
+class WGANCritic(nn.Module):
+    """ELU MLP WGAN-GP critic on flattened ``(frames, frame_dim)`` windows."""
 
-    def __init__(self, obs_dim: int = AMP_OBS_DIM, hidden_dims: tuple[int, ...] = (512, 256)):
+    def __init__(
+        self,
+        frames: int,
+        frame_dim: int = AMP_FRAME_DIM,
+        hidden_dims: tuple[int, ...] = (1024, 512),
+    ):
         super().__init__()
-        self.obs_dim = int(obs_dim)
-        self.norm = RunningObsNorm(obs_dim)
+        self.frames = int(frames)
+        self.frame_dim = int(frame_dim)
+        self.norm = RunningObsNorm(frame_dim)
         layers: list[nn.Module] = []
-        in_dim = 2 * obs_dim
+        in_dim = self.frames * self.frame_dim
         for h in hidden_dims:
             layers.append(nn.Linear(in_dim, h))
-            layers.append(nn.SiLU())
+            layers.append(nn.ELU())
             in_dim = h
         layers.append(nn.Linear(in_dim, 1))
         self.net = nn.Sequential(*layers)
+        # Running EMA of [mu_demo, mu_robot]
+        self.register_buffer("mu", torch.zeros(2))
 
-    def forward_normalized(self, x_norm: torch.Tensor) -> torch.Tensor:
-        return self.net(x_norm).squeeze(-1)
+    def forward_normalized(self, x_norm_flat: torch.Tensor) -> torch.Tensor:
+        return self.net(x_norm_flat).squeeze(-1)
 
-    def forward(self, o_t: torch.Tensor, o_next: torch.Tensor) -> torch.Tensor:
-        x = torch.cat((self.norm(o_t), self.norm(o_next)), dim=-1)
+    def forward(self, windows: torch.Tensor) -> torch.Tensor:
+        """windows: (..., frames, frame_dim) -> scalar critic scores (...,)."""
+        x = self.norm(windows).reshape(*windows.shape[:-2], -1)
         return self.forward_normalized(x)
 
 
@@ -98,87 +127,104 @@ def _freeze_params(module: nn.Module):
 
 
 class AMPTrainer:
-    """Manages AMP expert dataset, discriminator updates with R1 GP, and differentiable style rewards."""
+    """InstantAMP WGAN-GP critic trainer and differentiable style reward for world-model BPTT."""
 
     def __init__(self, cfg: AMPConfig, device: torch.device):
         self.cfg = cfg
         self.device = device
-        self.dataset = AMPMotionDataset(cfg.dataset_path, device)
-        self.disc = AMPDiscriminator(AMP_OBS_DIM, tuple(cfg.hidden)).to(device)
-        # Seed normalizer with expert dataset statistics right away so early iterations are well-scaled
-        self.disc.norm.update(self.dataset.obs_t)
-        self.opt = torch.optim.AdamW(self.disc.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+        self.dataset = AMPMotionDataset(cfg.dataset_path, cfg.frames, device)
+        self.disc = WGANCritic(cfg.frames, AMP_FRAME_DIM, tuple(cfg.hidden)).to(device)
+        self.opt = torch.optim.Adam(self.disc.parameters(), lr=cfg.lr, betas=(0.5, 0.9))
 
-    def style_reward(self, o_t: torch.Tensor, o_next: torch.Tensor) -> torch.Tensor:
-        """Compute classic AMP quadratic style reward ``w_style * clamp(1 - 0.25 * (s * D - 1)^2, min=0)``."""
-        scale = float(self.cfg.style_r_scale)
-        if self.cfg.grad_through_disc:
-            with _freeze_params(self.disc):
-                logits = self.disc(o_t, o_next)
-                r = torch.clamp(1.0 - 0.25 * (scale * logits - 1.0) ** 2, min=0.0)
-                return self.cfg.w_style * r
-        with torch.no_grad():
-            logits = self.disc(o_t, o_next)
-            r = torch.clamp(1.0 - 0.25 * (scale * logits - 1.0) ** 2, min=0.0)
-            return self.cfg.w_style * r
+    def ramp(self, iteration: int) -> float:
+        if self.cfg.ramp_iters <= 0:
+            return 1.0 if iteration >= self.cfg.delay_iters else 0.0
+        return float(max(0.0, min(1.0, (iteration - self.cfg.delay_iters) / float(self.cfg.ramp_iters))))
 
-    def update(self, fake_o_t: torch.Tensor, fake_o_next: torch.Tensor) -> dict[str, float]:
-        """Update LSGAN discriminator on real expert transitions vs simulator buffer transitions with R1 GP."""
-        n_fake = fake_o_t.shape[0]
-        if n_fake < 8:
-            return {"amp_loss": 0.0, "amp_gp": 0.0, "amp_acc_real": 0.5, "amp_acc_fake": 0.5}
+    def style_from_scores(self, d: torch.Tensor) -> torch.Tensor:
+        """InstantAMP ``style(st, d, scale)`` in ``(0, 1)``, centered at ``mu_robot``."""
+        mu_d, mu_r = self.disc.mu[0], self.disc.mu[1]
+        scale = float(self.cfg.style_scale)
+        if scale > 0.0:
+            return 0.5 * (1.0 + torch.tanh((d - mu_r) / scale))
+        mid = 0.5 * (mu_d + mu_r)
+        half_gap = torch.clamp(0.5 * (mu_d - mu_r), min=SCORE_FLOOR)
+        return 0.5 * (1.0 + torch.tanh((d - mid) / half_gap))
 
-        bs = min(self.cfg.batch_size, n_fake)
+    def style_reward(self, windows: torch.Tensor) -> torch.Tensor:
+        """Differentiable style reward in ``(0, 1)`` for imagined windows ``(..., frames, 76)``."""
+        with _freeze_params(self.disc):
+            d = self.disc(windows)
+            return self.style_from_scores(d)
+
+    def update(self, robot_windows: torch.Tensor, weights: torch.Tensor) -> dict[str, float]:
+        """Run ``cfg.steps`` WGAN-GP critic updates on ``(B, frames, 76)`` robot windows with mask ``weights``."""
+        n_total = robot_windows.shape[0]
+        if n_total < 8 or float(weights.sum()) < 1.0:
+            return {"amp_loss": 0.0, "amp_gp": 0.0, "amp_d_demo": 0.0, "amp_d_robot": 0.0, "amp_usable": 0.0}
+
+        bs = min(self.cfg.batch_size, n_total)
         self.disc.train()
-        tot_loss = tot_gp = tot_acc_r = tot_acc_f = tot_d_r = tot_d_f = 0.0
+        tot_loss = tot_gp = tot_dd = tot_dr = tot_use = 0.0
 
         for _ in range(self.cfg.steps):
-            real_t, real_n = self.dataset.sample(bs)
-            idx = torch.randint(0, n_fake, (bs,), device=self.device)
-            pol_t, pol_n = fake_o_t[idx].detach(), fake_o_next[idx].detach()
+            demo = self.dataset.sample(bs)  # (bs, F, 76)
+            idx = torch.randint(0, n_total, (bs,), device=self.device)
+            rob = robot_windows[idx].detach()
+            wt = weights[idx].detach().float()
+            w_sum = wt.sum().clamp(min=1.0)
 
-            self.disc.norm.update(torch.cat((real_t, pol_t), dim=0))
+            xd = self.disc.norm(demo).detach()
+            xr = self.disc.norm(rob).detach()
 
-            real_x = torch.cat((self.disc.norm(real_t), self.disc.norm(real_n)), dim=-1).detach().requires_grad_(True)
-            fake_x = torch.cat((self.disc.norm(pol_t), self.disc.norm(pol_n)), dim=-1).detach()
+            d_demo = self.disc.forward_normalized(xd.reshape(bs, -1))
+            d_robot_all = self.disc.forward_normalized(xr.reshape(bs, -1))
+            d_robot = (wt * d_robot_all).sum() / w_sum
 
-            d_real = self.disc.forward_normalized(real_x)
-            d_fake = self.disc.forward_normalized(fake_x)
-
-            # LSGAN loss anchors d_real near +1 and d_fake near -1 (prevents unbounded logit saturation)
-            ls_real = F.mse_loss(d_real, torch.ones_like(d_real))
-            ls_fake = F.mse_loss(d_fake, -torch.ones_like(d_fake))
-
-            # R1 gradient penalty on real expert manifold -> keeps D Lipschitz-smooth for BPTT
-            grad_real = torch.autograd.grad(
-                outputs=d_real.sum(),
-                inputs=real_x,
+            eps = torch.rand(bs, 1, 1, device=self.device)
+            xh = (eps * xd + (1.0 - eps) * xr).reshape(bs, -1).detach().requires_grad_(True)
+            d_hat = self.disc.forward_normalized(xh)
+            grad = torch.autograd.grad(
+                outputs=d_hat.sum(),
+                inputs=xh,
                 create_graph=True,
                 retain_graph=True,
             )[0]
-            r1_gp = 0.5 * grad_real.pow(2).sum(dim=-1).mean()
-            loss = 0.5 * (ls_real + ls_fake) + self.cfg.gp_weight * r1_gp
+            grad_norm = torch.sqrt(grad.pow(2).sum(dim=-1) + 1e-12)
+            gp = self.cfg.gp_weight * (wt * (grad_norm - 1.0).pow(2)).sum() / w_sum
+
+            loss = d_robot - d_demo.mean() + self.cfg.drift * d_demo.pow(2).mean() + gp
 
             self.opt.zero_grad(set_to_none=True)
             loss.backward()
-            nn.utils.clip_grad_norm_(self.disc.parameters(), 10.0)
+            nn.utils.clip_grad_norm_(self.disc.parameters(), 1.0)
             self.opt.step()
 
+            # InstantAMP updates normalizer ONLY on valid robot frames
+            self.disc.norm.update(rob, weights=wt.unsqueeze(-1).expand(-1, rob.shape[1]))
+
+            # Update EMA of [mu_demo, mu_robot]
+            with torch.no_grad():
+                if float(wt.sum()) > 0.0:
+                    now = torch.stack((d_demo.mean(), d_robot))
+                    if float(self.disc.mu[0]) == 0.0 and float(self.disc.mu[1]) == 0.0:
+                        self.disc.mu.copy_(now)
+                    else:
+                        self.disc.mu.mul_(EMA).add_(now * (1.0 - EMA))
+
             tot_loss += float(loss.detach())
-            tot_gp += float(r1_gp.detach())
-            tot_acc_r += float((d_real.detach() > 0.0).float().mean())
-            tot_acc_f += float((d_fake.detach() < 0.0).float().mean())
-            tot_d_r += float(d_real.detach().mean())
-            tot_d_f += float(d_fake.detach().mean())
+            tot_gp += float(gp.detach())
+            tot_dd += float(d_demo.detach().mean())
+            tot_dr += float(d_robot.detach())
+            tot_use += float(wt.mean())
 
         s = float(self.cfg.steps)
         return {
             "amp_loss": tot_loss / s,
             "amp_gp": tot_gp / s,
-            "amp_acc_real": tot_acc_r / s,
-            "amp_acc_fake": tot_acc_f / s,
-            "amp_d_real": tot_d_r / s,
-            "amp_d_fake": tot_d_f / s,
+            "amp_d_demo": tot_dd / s,
+            "amp_d_robot": tot_dr / s,
+            "amp_usable": tot_use / s,
         }
 
     def state_dict(self) -> dict:

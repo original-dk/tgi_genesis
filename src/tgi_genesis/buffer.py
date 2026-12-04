@@ -52,9 +52,13 @@ class ReplayBuffer:
         batch_size: int,
         window_length: int,
         keys: tuple[str, ...] = ("s", "s1", "a", "a_prev", "xi", "c1", "done", "f1"),
+        recent: int | None = None,
     ) -> dict[str, torch.Tensor]:
         """Sample ``window_length``-step windows; returns dict of (B, k, ...) tensors and validity mask (B, k)."""
-        start_ages = torch.randint(0, self.size - window_length + 1, (batch_size,), device=self.device)
+        max_start = self.size - window_length + 1
+        lo = max(0, self.size - recent) if recent is not None else 0
+        lo = min(lo, max_start - 1)
+        start_ages = torch.randint(lo, max_start, (batch_size,), device=self.device)
         env_idx = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
         rows = self._row(start_ages.unsqueeze(-1) + torch.arange(window_length, device=self.device))
         envs = env_idx.unsqueeze(-1).expand_as(rows)

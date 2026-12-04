@@ -115,6 +115,49 @@ class G1Kinematics:
         self.joint_pos_lower_limit = torch.tensor(lower_limits, dtype=torch.float32, device=device)
         self.joint_pos_upper_limit = torch.tensor(upper_limits, dtype=torch.float32, device=device)
 
+        key_body_names = (
+            "left_ankle_roll_link",
+            "right_ankle_roll_link",
+            "left_wrist_yaw_link",
+            "right_wrist_yaw_link",
+        )
+        self.key_chains: list[list[int]] = []
+        for kname in key_body_names:
+            kb = body_id(kname)
+            chain = []
+            cursor = kb
+            while cursor != self.root:
+                chain.append(cursor)
+                cursor = int(model.body_parentid[cursor])
+            self.key_chains.append(chain[::-1])
+            for b in chain:
+                if b not in self.body_pos:
+                    self.body_pos[b] = torch.tensor(model.body_pos[b], dtype=torch.float32, device=device)
+                    self.body_rot[b] = quat_to_mat(
+                        torch.tensor(model.body_quat[b], dtype=torch.float32, device=device)
+                    )
+
+    def key_positions(
+        self, base_pos_w: torch.Tensor, base_rot_mat_w: torch.Tensor, joint_pos: torch.Tensor
+    ) -> torch.Tensor:
+        """World positions ``(..., 4, 3)`` of (L/R ankle_roll_link, L/R wrist_yaw_link) for InstantAMP."""
+        cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        out: list[torch.Tensor] = []
+        for chain in self.key_chains:
+            rot_b, pos_b = base_rot_mat_w, base_pos_w
+            for b in chain:
+                if b in cache:
+                    rot_b, pos_b = cache[b]
+                    continue
+                pos_b = pos_b + mv3(rot_b, self.body_pos[b])
+                rot_b = mm3(rot_b, self.body_rot[b])
+                if b in self.body_joint:
+                    k, axis = self.body_joint[b]
+                    rot_b = mm3(rot_b, axis_angle_to_mat(axis, joint_pos[..., k]))
+                cache[b] = (rot_b, pos_b)
+            out.append(pos_b)
+        return torch.stack(out, dim=-2)
+
     def soft_joint_limits(self, factor: float = 0.9) -> tuple[torch.Tensor, torch.Tensor]:
         center = 0.5 * (self.joint_pos_lower_limit + self.joint_pos_upper_limit)
         half_span = 0.5 * (self.joint_pos_upper_limit - self.joint_pos_lower_limit) * factor

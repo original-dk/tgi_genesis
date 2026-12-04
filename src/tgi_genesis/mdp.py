@@ -394,6 +394,22 @@ class MDP:
     def joint_target(self, action_mj: torch.Tensor) -> torch.Tensor:
         return self.default_q + self.action_scale * action_mj
 
+    def amp_frame(self, state: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        """76-dim differentiable InstantAMP frame: [q(29), qd(29), w_b(3), g_b(3), key_pos_rel_heading(12)]."""
+        p, R, _, w, q, qd = state
+        w_b = mv3(R.transpose(-1, -2), w)
+        g_b = -R[..., 2, :]
+        kp = self.kin.key_positions(p, R, q)
+        yaw_inv = yaw_mat(R).transpose(-1, -2).unsqueeze(-3)
+        kp_rel = mv3(yaw_inv, kp - p.unsqueeze(-2)).reshape(*p.shape[:-1], 12)
+        return torch.cat((q, qd, w_b, g_b, kp_rel), dim=-1)
+
+    def track_lin(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
+        """Unweighted linear-velocity tracking term in (0, 1] used by InstantAMP's ``track_shift`` gate."""
+        _, base_rot_mat_w, base_lin_vel_w, _, _, _ = state
+        v_b = mv3(base_rot_mat_w.transpose(-1, -2), base_lin_vel_w)
+        return torch.exp(-((command[..., :2] - v_b[..., :2]) ** 2).sum(-1) / self.cfg.std_lin**2)
+
     def reward_components(
         self,
         state: tuple[torch.Tensor, ...],

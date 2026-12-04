@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/tgi_g1_25d_amp",
+  "log_dir": "runs/tgi_g1_25d_amp_wgan",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -99,17 +99,22 @@
 
   "amp_prior": {
     "enabled": true,
-    "dataset_path": "data/amp_g1_locomotion.npz",
-    "hidden": [256, 256],
-    "w_style": 5.0,
-    "style_r_scale": 1.0,
-    "lr": 0.00005,
-    "weight_decay": 0.0001,
-    "gp_weight": 5.0,
-    "batch_size": 2048,
-    "steps": 1,
-    "grad_through_disc": false,
-    "warmup_iters": 300
+    "dataset_path": "data/amp_g1_wgan_locomotion.npz",
+    "frames": 10,
+    "hidden": [1024, 512],
+    "w_style": 2.0,
+    "lerp": 0.0,
+    "style_scale": 5.0,
+    "gate": "track_shift",
+    "track_lo": 0.25,
+    "lr": 0.0001,
+    "gp_weight": 10.0,
+    "drift": 0.001,
+    "batch_size": 4096,
+    "steps": 2,
+    "recent": 100,
+    "delay_iters": 500,
+    "ramp_iters": 4000
   },
 
   "reward": {

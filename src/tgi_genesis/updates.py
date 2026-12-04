@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from .g1 import NUM_JOINTS, XY_DRIFT, Z_DRIFT, mirror_joints, mirror_proprio, mirror_scan
-from .mdp import MDP, amp_obs, bootstrap_footholds, normalize_xi, unflatten_state
+from .mdp import MDP, bootstrap_footholds, normalize_xi, unflatten_state
 from .optimizers import skip_if_nonfinite
 from .timing import TrainingTimer
 
@@ -206,25 +206,26 @@ class TrainingUpdates:
         return self.mdp.critic_features(state, self.mdp.context(state) if ctx is None else ctx, contact, cmd, xi_n)
 
     def update_amp(self) -> dict[str, float]:
-        """Update AMP discriminator on real moving simulator transitions from the replay buffer."""
-        if self.amp_trainer is None or self.buffer.size < 4:
+        """Update InstantAMP WGAN-GP critic on recent F-frame windows from the replay buffer."""
+        if self.amp_trainer is None:
             return {}
-        bs = max(int(self.amp_trainer.cfg.batch_size) * 2, 1024)
-        windows = self.buffer.sample_windows(bs, 1, keys=("s", "s1", "cmd", "done"))
-        cmd = windows["cmd"][:, 0]
-        moving = (cmd[..., :2].norm(dim=-1) + cmd[..., 2].abs()) > 0.2
-        valid = (windows["mask"][:, 0] > 0.5) & moving
-        if int(valid.sum()) < 8:
+        cfg = self.amp_trainer.cfg
+        F = int(cfg.frames)
+        if self.buffer.size < F + 1:
             return {}
+        bs = max(int(cfg.batch_size), 1024)
+        windows = self.buffer.sample_windows(bs, F, keys=("s", "s1", "cmd", "done"), recent=int(cfg.recent))
+        cmd_last = windows["cmd"][:, -1]
+        moving = (cmd_last[..., :2].norm(dim=-1) + cmd_last[..., 2].abs()) > 0.05
+        wt = ((windows["mask"][:, -1] > 0.5) & moving).float()
         with torch.no_grad():
-            o_t = amp_obs(unflatten_state(windows["s"][valid, 0]))
-            o_next = amp_obs(unflatten_state(windows["s1"][valid, 0]))
-        out = self.amp_trainer.update(o_t, o_next)
+            feats = self.mdp.amp_frame(unflatten_state(windows["s1"]))  # (bs, F, 76)
+        out = self.amp_trainer.update(feats, wt)
         self.timer.record("amp")
         return out
 
     def update_policy(
-        self, use_fpm: bool, *, amp_active: bool = False
+        self, use_fpm: bool, *, amp_ramp: float = 0.0
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         pi_cfg = self.config.policy
         batch_size = int(pi_cfg["batch_size"])
@@ -233,7 +234,9 @@ class TrainingUpdates:
         lam_td = float(pi_cfg["lam"])
         dev = self.device
 
-        start, hist = self.buffer.sample_starts(batch_size, history_length=2)
+        use_amp = self.amp_trainer is not None
+        hist_len = max(2, int(self.amp_trainer.cfg.frames)) if use_amp else 2
+        start, hist = self.buffer.sample_starts(batch_size, history_length=hist_len)
         state = unflatten_state(start["s"])
         xi, cmd, a_prev = start["xi"], start["cmd"], start["a_prev"]
         if pi_cfg["imag_stand"] > 0:
@@ -246,9 +249,10 @@ class TrainingUpdates:
 
         with torch.no_grad():
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
-            c0 = hist["c1"][:, 0]
+            c0 = hist["c1"][:, -2]
             fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(batch_size, dev)
             extra = self.mdp.perceive(state, ctx, fh, xy_d, z_d)
+            win0 = self.mdp.amp_frame(unflatten_state(hist["s"][:, -int(self.amp_trainer.cfg.frames) :])) if use_amp else None
 
         set_requires_grad(self.wm, self.critic, self.fpm, enabled=False)
         state0, ctx0 = state, ctx
@@ -291,16 +295,37 @@ class TrainingUpdates:
         rewards, dones = self.reward_and_termination(
             s_all, ctx_all, flat(contacts), flat(actions), flat(prev_actions), cmd_all
         )
-        if self.amp_trainer is not None and amp_active:
-            prev_states = [state0, *states[:-1]]
-            s_prev_all = tuple(flat([st[i] for st in prev_states]) for i in range(6))
-            moving = ((cmd_all[..., :2].norm(dim=-1) + cmd_all[..., 2].abs()) > 0.2).float()
-            r_style = self.amp_trainer.style_reward(amp_obs(s_prev_all), amp_obs(s_all)) * moving
-            rewards = rewards + r_style * self.dt
-            self.last_amp_r_style = r_style.detach().mean()
+        rewards = rewards.view(horizon, batch_size)
+        if use_amp and amp_ramp > 0.0:
+            acfg = self.amp_trainer.cfg
+            F = int(acfg.frames)
+            imag_frames = self.mdp.amp_frame(s_all).view(horizon, batch_size, -1).transpose(0, 1)  # (B, H, 76)
+            seq = torch.cat((win0, imag_frames), dim=1)  # (B, F + H, 76)
+            idx = torch.arange(1, horizon + 1, device=dev)[:, None] + torch.arange(F, device=dev)[None, :]
+            wins = seq[:, idx]  # (B, H, F, 76)
+            style = self.amp_trainer.style_reward(wins).transpose(0, 1)  # (H, B) in (0, 1), BPTT through D!
+            moving = ((cmd_all[..., :2].norm(dim=-1) + cmd_all[..., 2].abs()) > 0.05).float().view(horizon, batch_size)
+            if acfg.gate == "track_shift":
+                r_lin = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
+                gate = moving * (float(acfg.track_lo) + r_lin)
+            elif acfg.gate == "track":
+                r_lin = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
+                gate = moving * r_lin
+            elif acfg.gate == "moving":
+                gate = moving
+            else:
+                gate = torch.ones_like(moving)
+            styled = amp_ramp * gate * style
+            if float(acfg.lerp) > 0.0:
+                lerp = float(acfg.lerp)
+                r_amp = lerp * self.dt * styled
+                rewards = (1.0 - lerp) * rewards + r_amp
+            else:
+                r_amp = float(acfg.w_style) * self.dt * styled
+                rewards = rewards + r_amp
+            self.last_amp_r_style = (r_amp.detach() / self.dt).mean()
         else:
             self.last_amp_r_style = torch.zeros((), device=dev)
-        rewards = rewards.view(horizon, batch_size)
         dones = dones.view(horizon, batch_size)
         alive = torch.cumprod(1.0 - dones, dim=0)
         survival_weights = torch.cat((torch.ones(1, batch_size, device=dev), alive[:-1]), dim=0)
