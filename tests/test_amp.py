@@ -147,5 +147,10 @@ def test_trainer_with_amp_end_to_end(tmp_path):
     state = torch.load(ckpt, map_location="cpu", weights_only=False)
     assert "amp_prior" in state
     assert "disc" in state["amp_prior"]
-    metrics_text = (tmp_path / "run_amp" / "metrics.jsonl").read_text(encoding="utf-8")
-    assert "amp_loss" in metrics_text and "amp_r_style" in metrics_text
+    metrics_lines = (tmp_path / "run_amp" / "metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    import json
+
+    last_m = json.loads(metrics_lines[-1])
+    for key in ("amp_loss", "amp_r_style", "sim_r", "task_sim_r", "reg_sim_r", "style_sim_r"):
+        assert key in last_m, f"Missing {key} in metrics"
+    assert abs(last_m["sim_r"] - (last_m["task_sim_r"] + last_m["reg_sim_r"] + last_m["style_sim_r"])) < 1e-4

@@ -153,6 +153,9 @@ class Trainer:
         self.wall_offset = 0.0
         self.collection_remainder = 0.0
         self.sim_reward_sum = torch.zeros((), device=self.device)
+        self.sim_task_sum = torch.zeros((), device=self.device)
+        self.sim_reg_sum = torch.zeros((), device=self.device)
+        self.sim_style_sum = torch.zeros((), device=self.device)
         self.sim_reward_count = 0
         self.ep_return_window: list[float] = []
         self.ep_len_window: list[float] = []
@@ -219,12 +222,19 @@ class Trainer:
 
             ctx1 = self.mdp.context(s1)
             ctx1["ff"] = transition["f1"].norm(dim=-1)
-            sim_r = self.mdp.reward(
+            task_r, reg_r = self.mdp.reward_components(
                 s1, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
             )
-            if self.amp_active(self.iteration):
-                sim_r = sim_r + self.amp_trainer.style_reward(amp_obs(s0), amp_obs(s1)) * self.sim.dt
+            style_r = (
+                self.amp_trainer.style_reward(amp_obs(s0), amp_obs(s1)) * self.sim.dt
+                if self.amp_active(self.iteration)
+                else torch.zeros_like(task_r)
+            )
+            sim_r = task_r + reg_r + style_r
             self.sim_reward_sum.add_(sim_r.sum())
+            self.sim_task_sum.add_(task_r.sum())
+            self.sim_reg_sum.add_(reg_r.sum())
+            self.sim_style_sum.add_(style_r.sum())
             self.sim_reward_count += sim_r.numel()
             self.sim.ep_ret.add_(sim_r)
 
@@ -276,6 +286,9 @@ class Trainer:
         warmup = max(int(config.warmup_steps), int(config.world_model["window"]) + 1)
         self.collect(warmup, self.fpm_active(self.iteration))
         self.sim_reward_sum.zero_()
+        self.sim_task_sum.zero_()
+        self.sim_reg_sum.zero_()
+        self.sim_style_sum.zero_()
         self.sim_reward_count = 0
         self.ep_return_window.clear()
         self.ep_len_window.clear()
@@ -353,7 +366,11 @@ class Trainer:
 
             if self.iteration % int(config.log_every) == 0:
                 now = time.monotonic()
-                metrics["sim_r"] = float(self.sim_reward_sum) / max(self.sim_reward_count, 1) / self.sim.dt
+                denom = max(self.sim_reward_count, 1) * self.sim.dt
+                metrics["sim_r"] = float(self.sim_reward_sum) / denom
+                metrics["task_sim_r"] = float(self.sim_task_sum) / denom
+                metrics["reg_sim_r"] = float(self.sim_reg_sum) / denom
+                metrics["style_sim_r"] = float(self.sim_style_sum) / denom
                 metrics["episode_return"] = (
                     sum(self.ep_return_window) / len(self.ep_return_window) if self.ep_return_window else 0.0
                 )
@@ -363,6 +380,9 @@ class Trainer:
                 metrics["term_rate"] = self.term_count_window / max(self.step_count_window, 1)
                 metrics["mean_level"] = float(self.sim.terrain_levels.float().mean())
                 self.sim_reward_sum.zero_()
+                self.sim_task_sum.zero_()
+                self.sim_reg_sum.zero_()
+                self.sim_style_sum.zero_()
                 self.sim_reward_count = 0
                 self.ep_return_window.clear()
                 self.ep_len_window.clear()

@@ -394,7 +394,7 @@ class MDP:
     def joint_target(self, action_mj: torch.Tensor) -> torch.Tensor:
         return self.default_q + self.action_scale * action_mj
 
-    def reward(
+    def reward_components(
         self,
         state: tuple[torch.Tensor, ...],
         ctx: dict,
@@ -403,7 +403,8 @@ class MDP:
         last_action: torch.Tensor,
         command: torch.Tensor,
         dt: float,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(task_reward, reg_reward)`` scaled by ``dt`` whose sum equals ``reward(...)``."""
         cf = self.cfg
         _, base_rot_mat_w, base_lin_vel_w, base_ang_vel_w, joint_pos, joint_vel = state
         world_to_base = base_rot_mat_w.transpose(-1, -2)
@@ -446,7 +447,7 @@ class MDP:
         r_still = stand.squeeze(-1) * (1.0 - contact).sum(-1)
 
         dev_abs = (joint_pos - self.default_q).abs()
-        r_dev = (
+        r_dev_joints = (
             cf.w_dev_waist * (dev_abs * self.m_waist).sum(-1)
             + cf.w_dev_hip * (dev_abs * self.m_hip).sum(-1)
             + cf.w_dev_arms * (dev_abs * self.m_arms).sum(-1)
@@ -458,35 +459,46 @@ class MDP:
         r_overspeed = torch.relu(speed_b - command[..., :2].detach().norm(dim=-1) - 0.1) ** 2
         r_torso_roll = g_torso[..., 1] ** 2
         r_torso_roll_rate = (w_b[..., 0] + (joint_vel * self.m_waist_roll).sum(-1)) ** 2
-
-        r_dev = (
-            r_dev
-            + cf.w_edge * r_edge
-            + cf.w_flat * r_flat
-            + cf.w_overspeed * r_overspeed
-            + cf.w_torso_roll * r_torso_roll
-            + cf.w_torso_roll_rate * r_torso_roll_rate
-        )
         r_impact = (torch.relu(ctx["ff"] - cf.impact_n) / 100.0).sum(-1)
 
-        total = (
-            cf.w_impact * r_impact
-            + cf.w_lin * r_lin
+        task = (
+            cf.w_lin * r_lin
             + cf.w_ang * r_ang
+            + cf.w_overspeed * r_overspeed
+            + cf.w_foothold * r_foothold
+            + cf.w_edge * r_edge
+            + cf.w_flat * r_flat
+            + cf.w_clearance * r_clearance
+        )
+        reg = (
+            cf.w_impact * r_impact
             + cf.w_upright * r_upright
             + cf.w_pose * r_pose
             + cf.w_limits * r_limits
             + cf.w_action_rate * r_action_rate
-            + cf.w_clearance * r_clearance
             + cf.w_slip * r_slip
             + cf.w_body_ang_vel * r_bav
             + cf.w_gait * r_gait
-            + cf.w_foothold * r_foothold
             + cf.w_still * r_still
-            + r_dev
+            + r_dev_joints
+            + cf.w_torso_roll * r_torso_roll
+            + cf.w_torso_roll_rate * r_torso_roll_rate
             + r_extra
         )
-        return total * dt
+        return task * dt, reg * dt
+
+    def reward(
+        self,
+        state: tuple[torch.Tensor, ...],
+        ctx: dict,
+        contact: torch.Tensor,
+        action: torch.Tensor,
+        last_action: torch.Tensor,
+        command: torch.Tensor,
+        dt: float,
+    ) -> torch.Tensor:
+        task, reg = self.reward_components(state, ctx, contact, action, last_action, command, dt)
+        return task + reg
 
     def lava_hit(self, foot_pos_w: torch.Tensor, clear: torch.Tensor) -> torch.Tensor:
         lava = self.terrain.hm.query_lava(foot_pos_w[..., :2])
