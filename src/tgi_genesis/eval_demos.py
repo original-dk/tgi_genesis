@@ -111,6 +111,20 @@ def _make_stones_boxes(
     return boxes, top_z, (-2.0, land_x0 + 6.0)
 
 
+def _make_obstacle_box(
+    height: float = 0.20,
+    length: float = 1.20,
+    width_y: float = 3.0,
+) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float]]], float, tuple[float, float]]:
+    """Flat ground with a single raised obstacle box to climb up onto and step back down from."""
+    x0 = 1.2
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = [
+        ((3.0, 0.0, -0.5), (14.0, 6.0, 1.0)),  # ground plane at z=0
+        ((x0 + length * 0.5, 0.0, height * 0.5), (length, width_y, height)),  # single obstacle box
+    ]
+    return boxes, 0.0, (-2.0, x0 + length + 4.5)
+
+
 def _build_demo_course(
     demo_spec: str,
     seed: int = 42,
@@ -132,6 +146,18 @@ def _build_demo_course(
             gap_cm, size_cm = (float(x) for x in spec.split("x", 1))
             return (*_make_stones_boxes(gap_w=gap_cm / 100.0, stone_size=size_cm / 100.0, seed=seed), "box")
         return (*_make_stones_boxes(gap_w=float(spec) / 100.0, stone_size=0.35, seed=seed), "box")
+    if name in ("box", "box_20cm"):
+        return (*_make_obstacle_box(height=0.20), "box")
+    if name == "box_15cm":
+        return (*_make_obstacle_box(height=0.15), "box")
+    if name == "box_25cm":
+        return (*_make_obstacle_box(height=0.25), "box")
+    if name.startswith("box:"):
+        spec = name.split(":", 1)[1]
+        if "x" in spec:
+            h_cm, len_cm = (float(x) for x in spec.split("x", 1))
+            return (*_make_obstacle_box(height=h_cm / 100.0, length=len_cm / 100.0), "box")
+        return (*_make_obstacle_box(height=float(spec) / 100.0), "box")
     if name == "rough_10cm":
         return (*_make_rough_boxes(max_h=0.10, seed=seed), "heightfield")
     if name.startswith("rough:"):
@@ -149,7 +175,8 @@ def _build_demo_course(
         return boxes, sz, (-2.0, xmax + 1.0), "box"
     raise ValueError(
         f"Unknown demo '{demo_spec}'. Supported: gaps_35cm, gaps:<cm>, stones, stones_15cm, stones_20cm, "
-        "stones:<gap_cm>[x<size_cm>], rough_10cm, rough:<cm>, stairs_20x35, stairs_15x35, stairs:<rise_cm>x<run_cm>."
+        "stones:<gap_cm>[x<size_cm>], box, box_15cm, box_20cm, box_25cm, box:<h_cm>[x<len_cm>], "
+        "rough_10cm, rough:<cm>, stairs_20x35, stairs_15x35, stairs:<rise_cm>x<run_cm>."
     )
 
 
@@ -419,8 +446,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument(
         "--demos",
-        default="gaps_35cm,stones_15cm,rough_10cm,stairs_20x35",
-        help="Comma-separated demos: gaps_35cm, stones_15cm, stones:<gap>[x<size>], rough_10cm, stairs_20x35.",
+        default="gaps_35cm,stones_20cm,box_20cm,rough_10cm,stairs_20x35",
+        help="Comma-separated demos: gaps_35cm, stones_20cm, box_20cm, rough_10cm, stairs_20x35.",
     )
     parser.add_argument("--duration", type=float, default=10.0)
     parser.add_argument("--cmd-vx", type=float, default=0.6)
