@@ -17,13 +17,14 @@ class AMPConfig:
     enabled: bool = False
     dataset_path: str = "data/amp_g1_locomotion.npz"
     hidden: tuple[int, ...] = (256, 256)
-    w_style: float = 1.5
+    w_style: float = 3.0
+    style_r_scale: float = 1.0
     lr: float = 5e-5
     weight_decay: float = 1e-4
     gp_weight: float = 5.0
     batch_size: int = 2048
     steps: int = 1
-    grad_through_disc: bool = True
+    grad_through_disc: bool = False
     warmup_iters: int = 300
 
 
@@ -109,14 +110,15 @@ class AMPTrainer:
         self.opt = torch.optim.AdamW(self.disc.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
     def style_reward(self, o_t: torch.Tensor, o_next: torch.Tensor) -> torch.Tensor:
-        """Compute bounded smooth style reward ``w_style * sigmoid(2 * D(o_t, o_{t+1}))``."""
+        """Compute bounded smooth style reward ``w_style * sigmoid(style_r_scale * D(o_t, o_{t+1}))``."""
+        scale = float(self.cfg.style_r_scale)
         if self.cfg.grad_through_disc:
             with _freeze_params(self.disc):
                 logits = self.disc(o_t, o_next)
-                return self.cfg.w_style * torch.sigmoid(2.0 * logits)
+                return self.cfg.w_style * torch.sigmoid(scale * logits)
         with torch.no_grad():
             logits = self.disc(o_t, o_next)
-            return self.cfg.w_style * torch.sigmoid(2.0 * logits)
+            return self.cfg.w_style * torch.sigmoid(scale * logits)
 
     def update(self, fake_o_t: torch.Tensor, fake_o_next: torch.Tensor) -> dict[str, float]:
         """Update LSGAN discriminator on real expert transitions vs simulator buffer transitions with R1 GP."""
