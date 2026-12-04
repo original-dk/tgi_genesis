@@ -115,6 +115,9 @@ def run_stair_trial(
     level: int,
     duration: float,
     cmd_vx: float,
+    step_height_override: float | None = None,
+    step_width_override: float | None = None,
+    num_steps_stair: int = 10,
     blind: bool = False,
     video_path: Path | None = None,
     visual_mjcf: str | None = None,
@@ -129,7 +132,13 @@ def run_stair_trial(
     num_rows = int(config.terrain.get("num_rows", 10))
     res = float(config.terrain.get("hm_res", 0.04))
     step_h, step_w = _stair_params(level, num_rows=num_rows)
-    boxes, start_z, x_max = _straight_stairs_boxes(step_h, step_w, descending=descending)
+    if step_height_override is not None:
+        step_h = float(step_height_override)
+    if step_width_override is not None:
+        step_w = float(step_width_override)
+    boxes, start_z, x_max = _straight_stairs_boxes(
+        step_h, step_w, num_steps=num_steps_stair, descending=descending
+    )
     x_range = (-2.0, x_max + 1.0)
     y_range = (-2.5, 2.5)
     heights_np, origin_xy = _rasterize_boxes_to_heightfield(boxes, x_range=x_range, y_range=y_range, res=res)
@@ -392,6 +401,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--levels", default="2,4,6", help="Comma-separated difficulty levels (0..9).")
+    parser.add_argument("--step-height", type=float, default=None, help="Override step rise in meters (e.g. 0.20).")
+    parser.add_argument("--step-width", type=float, default=None, help="Override step tread width in meters (e.g. 0.35).")
+    parser.add_argument("--num-steps", type=int, default=10, help="Number of stairs in the staircase.")
     parser.add_argument("--directions", default="up,down", help="Comma-separated directions: up,down.")
     parser.add_argument("--modes", default="heightfield,box,box_blind", help="Modes: heightfield,box,box_blind.")
     parser.add_argument("--duration", type=float, default=10.0)
@@ -407,6 +419,8 @@ def main(argv: list[str] | None = None) -> None:
     policy, fpm, use_fpm = _load_models(ckpt, dev)
 
     levels = [int(x.strip()) for x in args.levels.split(",") if x.strip()]
+    if args.step_height is not None or args.step_width is not None:
+        levels = levels[:1]
     directions = [x.strip() for x in args.directions.split(",") if x.strip()]
     modes = [x.strip() for x in args.modes.split(",") if x.strip()]
     video_dir = Path(args.video_dir) if args.video_dir else None
@@ -418,7 +432,13 @@ def main(argv: list[str] | None = None) -> None:
             for raw_mode in modes:
                 blind = raw_mode.endswith("_blind")
                 mode = raw_mode.removesuffix("_blind")
-                vpath = (video_dir / f"stairs_{direction}_lvl{level}_{raw_mode}.mp4") if video_dir else None
+                if args.step_height is not None or args.step_width is not None:
+                    h_cm = round((args.step_height or _stair_params(level)[0]) * 100)
+                    w_cm = round((args.step_width or _stair_params(level)[1]) * 100)
+                    tag = f"h{h_cm}cm_w{w_cm}cm"
+                else:
+                    tag = f"lvl{level}"
+                vpath = (video_dir / f"stairs_{direction}_{tag}_{raw_mode}.mp4") if video_dir else None
                 res = run_stair_trial(
                     config=config,
                     saved_cfg=ckpt["config"],
@@ -431,6 +451,9 @@ def main(argv: list[str] | None = None) -> None:
                     level=level,
                     duration=args.duration,
                     cmd_vx=args.cmd_vx,
+                    step_height_override=args.step_height,
+                    step_width_override=args.step_width,
+                    num_steps_stair=args.num_steps,
                     blind=blind,
                     video_path=vpath,
                     visual_mjcf=args.visual_mjcf,
