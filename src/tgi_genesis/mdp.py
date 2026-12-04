@@ -143,6 +143,12 @@ def base_quantities(state: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torc
     return lin_vel_b, ang_vel_b, projected_gravity
 
 
+def amp_obs(state: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """66-dim differentiable, terrain-invariant AMP observation: [q(29), qd(29), g_b(3), v_b_xy(2), w_b(3)]."""
+    lin_vel_b, ang_vel_b, projected_gravity = base_quantities(state)
+    return torch.cat((state[4], state[5], projected_gravity, lin_vel_b[..., :2], ang_vel_b), dim=-1)
+
+
 def policy_proprio(
     state: tuple[torch.Tensor, ...],
     last_action_isaac: torch.Tensor,

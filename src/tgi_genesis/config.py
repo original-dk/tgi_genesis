@@ -28,6 +28,7 @@ def load_config(path: str | Path = "config.json", resume: str | None = None, *, 
         "enable_mujoco_compatibility": True,
         "use_hibernation": False,
     })
+    values.setdefault("amp_prior", {"enabled": False})
 
     if resume is not None:
         values["resume"] = str(Path(resume).resolve())
@@ -35,6 +36,9 @@ def load_config(path: str | Path = "config.json", resume: str | None = None, *, 
     for key in ("log_dir", "resume"):
         if values[key] is not None:
             values[key] = str((path.parent / values[key]).resolve())
+    if values["amp_prior"].get("enabled") and values["amp_prior"].get("dataset_path"):
+        values["amp_prior"] = dict(values["amp_prior"])
+        values["amp_prior"]["dataset_path"] = str((path.parent / values["amp_prior"]["dataset_path"]).resolve())
 
     if restore_training_config and values["resume"] is not None:
         import torch

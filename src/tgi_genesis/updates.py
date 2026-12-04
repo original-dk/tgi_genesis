@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from .g1 import NUM_JOINTS, XY_DRIFT, Z_DRIFT, mirror_joints, mirror_proprio, mirror_scan
-from .mdp import MDP, bootstrap_footholds, normalize_xi, unflatten_state
+from .mdp import MDP, amp_obs, bootstrap_footholds, normalize_xi, unflatten_state
 from .optimizers import skip_if_nonfinite
 from .timing import TrainingTimer
 
@@ -36,6 +36,7 @@ class TrainingUpdates:
         opt_pi,
         opt_v,
         dt: float,
+        amp_trainer=None,
     ):
         self.config = config
         self.mdp = mdp
@@ -44,6 +45,7 @@ class TrainingUpdates:
         self.pi_ema = policy_ema
         self.critic = critic
         self.fpm = fpm
+        self.amp_trainer = amp_trainer
         self.buffer = buffer
         self.opt_wm = opt_wm
         self.opt_pi = opt_pi
@@ -56,6 +58,7 @@ class TrainingUpdates:
         self.last_force_stats = torch.zeros(4, device=self.device)
         self.last_sym_loss = torch.zeros((), device=self.device)
         self.last_event_share = torch.zeros((), device=self.device)
+        self.last_amp_r_style = torch.zeros((), device=self.device)
 
         if self.device.type == "cuda":
             if config.compile_world_model:
@@ -202,7 +205,25 @@ class TrainingUpdates:
     def critic_features(self, state, contact, cmd, xi_n, ctx=None):
         return self.mdp.critic_features(state, self.mdp.context(state) if ctx is None else ctx, contact, cmd, xi_n)
 
-    def update_policy(self, use_fpm: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def update_amp(self) -> dict[str, float]:
+        """Update AMP discriminator on real simulator transitions from the replay buffer."""
+        if self.amp_trainer is None or self.buffer.size < 4:
+            return {}
+        bs = max(int(self.amp_trainer.cfg.batch_size) * 2, 1024)
+        windows = self.buffer.sample_windows(bs, 1)
+        valid = windows["mask"][:, 0] > 0.5
+        if int(valid.sum()) < 8:
+            return {}
+        with torch.no_grad():
+            o_t = amp_obs(unflatten_state(windows["s"][valid, 0]))
+            o_next = amp_obs(unflatten_state(windows["s1"][valid, 0]))
+        out = self.amp_trainer.update(o_t, o_next)
+        self.timer.record("amp")
+        return out
+
+    def update_policy(
+        self, use_fpm: bool, *, amp_active: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         pi_cfg = self.config.policy
         batch_size = int(pi_cfg["batch_size"])
         horizon = int(pi_cfg["horizon"])
@@ -268,6 +289,14 @@ class TrainingUpdates:
         rewards, dones = self.reward_and_termination(
             s_all, ctx_all, flat(contacts), flat(actions), flat(prev_actions), cmd_all
         )
+        if self.amp_trainer is not None and amp_active:
+            prev_states = [state0, *states[:-1]]
+            s_prev_all = tuple(flat([st[i] for st in prev_states]) for i in range(6))
+            r_style = self.amp_trainer.style_reward(amp_obs(s_prev_all), amp_obs(s_all))
+            rewards = rewards + r_style * self.dt
+            self.last_amp_r_style = r_style.detach().mean()
+        else:
+            self.last_amp_r_style = torch.zeros((), device=dev)
         rewards = rewards.view(horizon, batch_size)
         dones = dones.view(horizon, batch_size)
         alive = torch.cumprod(1.0 - dones, dim=0)

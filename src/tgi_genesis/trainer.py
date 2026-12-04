@@ -19,12 +19,13 @@ import numpy as np
 import torch
 
 from . import common
+from .amp import AMPConfig, AMPTrainer
 from .buffer import ReplayBuffer
 from .foot_pred import FootholdPredictor, FPMTrainer
 from .g1 import CONTACT_BODIES, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, SOLE_HALF, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
-from .mdp import MDP, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
+from .mdp import MDP, RewardConfig, amp_obs, bootstrap_footholds, normalize_xi, unflatten_state
 from .optimizers import MuonAdam, cosine_lr, make_optimizer, set_lr
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
@@ -123,6 +124,10 @@ class Trainer:
         self.opt_v = make_optimizer("adam", self.critic, float(wm_cfg["lr"]))
 
         self.buffer = ReplayBuffer(config.buffer_steps, config.num_envs, self.device)
+        amp_prior_cfg = getattr(config, "amp_prior", {"enabled": False})
+        self.amp_trainer = (
+            AMPTrainer(AMPConfig(**amp_prior_cfg), self.device) if amp_prior_cfg.get("enabled", False) else None
+        )
         self.updates = TrainingUpdates(
             config=config,
             mdp=self.mdp,
@@ -136,6 +141,7 @@ class Trainer:
             opt_pi=self.opt_pi,
             opt_v=self.opt_v,
             dt=self.sim.dt,
+            amp_trainer=self.amp_trainer,
         )
 
         # Perception drift per environment (resampled at episode start)
@@ -169,6 +175,9 @@ class Trainer:
 
     def fpm_active(self, iteration: int) -> bool:
         return iteration >= int(self.config.fpm["bootstrap_iters"])
+
+    def amp_active(self, iteration: int) -> bool:
+        return self.amp_trainer is not None and iteration >= int(self.amp_trainer.cfg.warmup_iters)
 
     @torch.no_grad()
     def observe_sim(self, use_fpm: bool) -> tuple[torch.Tensor, torch.Tensor]:
@@ -213,6 +222,8 @@ class Trainer:
             sim_r = self.mdp.reward(
                 s1, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
             )
+            if self.amp_active(self.iteration):
+                sim_r = sim_r + self.amp_trainer.style_reward(amp_obs(s0), amp_obs(s1)) * self.sim.dt
             self.sim_reward_sum.add_(sim_r.sum())
             self.sim_reward_count += sim_r.numel()
             self.sim.ep_ret.add_(sim_r)
@@ -305,6 +316,7 @@ class Trainer:
                     self.buffer, self.mdp, int(fpm_cfg["batch_size"]), steps=int(fpm_cfg["steps"])
                 )
             self.updates.timer.record("fpm")
+            amp_metrics = self.updates.update_amp() if self.amp_trainer is not None else {}
 
             metrics: dict[str, float | int] = {
                 "iteration": it + 1,
@@ -315,9 +327,13 @@ class Trainer:
                 "wm_contact_acc": float(wm_contact_acc),
                 "fpm_loss": float(fpm_loss),
             }
+            if amp_metrics:
+                metrics.update(amp_metrics)
 
             if it >= int(pi_cfg["wm_only_iters"]):
-                pi_loss, v_loss, imag_r, grad_norm, survival = self.updates.update_policy(self.fpm_active(it))
+                pi_loss, v_loss, imag_r, grad_norm, survival = self.updates.update_policy(
+                    self.fpm_active(it), amp_active=self.amp_active(it)
+                )
                 metrics.update(
                     pi_loss=float(pi_loss),
                     v_loss=float(v_loss),
@@ -327,6 +343,8 @@ class Trainer:
                     sym_loss=float(self.updates.last_sym_loss),
                     pg_event_share=float(self.updates.last_event_share),
                 )
+                if self.amp_trainer is not None:
+                    metrics["amp_r_style"] = float(self.updates.last_amp_r_style)
 
             f_err, fz_err, imp_sim, imp_wm = self.updates.last_force_stats.tolist()
             metrics.update(f_err_n=f_err, fz_err_n=fz_err, impact_sim=imp_sim, impact_wm=imp_wm)
@@ -396,6 +414,8 @@ class Trainer:
             "collection_remainder": self.collection_remainder,
             "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        if self.amp_trainer is not None:
+            state["amp_prior"] = self.amp_trainer.state_dict()
         tmp = Path(str(path) + ".tmp")
         torch.save(state, tmp)
         tmp.replace(path)
@@ -422,6 +442,8 @@ class Trainer:
         for key, opt in (("opt_wm", self.opt_wm), ("opt_pi", self.opt_pi), ("opt_v", self.opt_v)):
             if key in state:
                 opt.load_state_dict(state[key])
+        if self.amp_trainer is not None and "amp_prior" in state:
+            self.amp_trainer.load_state_dict(state["amp_prior"])
         self.iteration = int(state["iteration"])
         self.sim_steps = int(state.get("sim_steps", 0))
         self.wall_offset = float(state.get("wall_time", 0.0))
