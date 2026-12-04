@@ -108,7 +108,7 @@
     "batch_size": 2048,
     "steps": 1,
     "grad_through_disc": false,
-    "warmup_iters": 3000
+    "warmup_iters": 300
   },
 
   "reward": {
