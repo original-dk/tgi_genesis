@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import tempfile
 from pathlib import Path
 
 import mujoco
@@ -125,6 +126,61 @@ def _make_obstacle_box(
     return boxes, 0.0, (-2.0, x0 + length + 4.5)
 
 
+def _make_mattress_course(
+    height: float = 0.16,
+    num_pads: int = 4,
+    pad_len: float = 0.90,
+    width_y: float = 2.6,
+) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float]]], float, tuple[float, float]]:
+    """Flat start/end ground + 4 spring-mounted soft mattress pads over a recessed base so pads can sink freely."""
+    x0 = 1.0
+    x_end = x0 + num_pads * pad_len
+    # First 3 boxes are static ground (start floor, end floor, recessed sub-floor under mattress)
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = [
+        ((-0.5, 0.0, -0.5), (3.0, 6.0, 1.0)),  # start ground [-2.0, 1.0] at z=0
+        ((x_end + 2.5, 0.0, -0.5), (5.0, 6.0, 1.0)),  # end ground [x_end, x_end+5] at z=0
+        (((x0 + x_end) * 0.5, 0.0, -0.65), (x_end - x0, 6.0, 1.0)),  # recessed base at z=-0.15
+    ]
+    for i in range(num_pads):
+        cx = x0 + (i + 0.5) * pad_len
+        boxes.append(((cx, 0.0, height * 0.5), (pad_len - 0.02, width_y, height)))
+    return boxes, 0.0, (-2.0, x_end + 4.5)
+
+
+def _write_mattress_mjcf(
+    pads: list[tuple[tuple[float, float, float], tuple[float, float, float]]],
+    *,
+    stiffness: float = 5500.0,
+    damping: float = 350.0,
+    max_sink: float = 0.10,
+) -> Path:
+    """Write a temporary MJCF defining spring-damper vertical-slide soft mattress cushions."""
+    bodies = []
+    colors = ("0.24 0.54 0.72 1", "0.29 0.60 0.78 1")
+    for i, ((cx, cy, cz), (sx, sy, sz)) in enumerate(pads):
+        rgba = colors[i % 2]
+        bodies.append(
+            f'    <body name="pad_{i}" pos="{cx:.4f} {cy:.4f} {cz:.4f}">\n'
+            f'      <inertial pos="0 0 0" mass="14.0" diaginertia="2.0 2.0 2.0"/>\n'
+            f'      <joint name="pad_z_{i}" type="slide" axis="0 0 1" limited="true" '
+            f'range="{-max_sink:.4f} 0.0" stiffness="{stiffness:.1f}" damping="{damping:.1f}"/>\n'
+            f'      <geom name="pad_geom_{i}" type="box" size="{sx*0.5:.4f} {sy*0.5:.4f} {sz*0.5:.4f}" '
+            f'rgba="{rgba}" friction="1.0 0.005 0.0001"/>\n'
+            f"    </body>"
+        )
+    xml = (
+        '<mujoco model="soft_mattress">\n'
+        "  <worldbody>\n"
+        + "\n".join(bodies)
+        + "\n  </worldbody>\n"
+        "</mujoco>\n"
+    )
+    tmp = tempfile.NamedTemporaryFile(mode="w", suffix="_mattress.xml", delete=False, encoding="utf-8")
+    tmp.write(xml)
+    tmp.close()
+    return Path(tmp.name)
+
+
 def _build_demo_course(
     demo_spec: str,
     seed: int = 42,
@@ -158,6 +214,8 @@ def _build_demo_course(
             h_cm, len_cm = (float(x) for x in spec.split("x", 1))
             return (*_make_obstacle_box(height=h_cm / 100.0, length=len_cm / 100.0), "box")
         return (*_make_obstacle_box(height=float(spec) / 100.0), "box")
+    if name in ("mattress", "soft_mattress"):
+        return (*_make_mattress_course(height=0.16), "mattress")
     if name == "rough_10cm":
         return (*_make_rough_boxes(max_h=0.10, seed=seed), "heightfield")
     if name.startswith("rough:"):
@@ -176,7 +234,7 @@ def _build_demo_course(
     raise ValueError(
         f"Unknown demo '{demo_spec}'. Supported: gaps_35cm, gaps:<cm>, stones, stones_15cm, stones_20cm, "
         "stones:<gap_cm>[x<size_cm>], box, box_15cm, box_20cm, box_25cm, box:<h_cm>[x<len_cm>], "
-        "rough_10cm, rough:<cm>, stairs_20x35, stairs_15x35, stairs:<rise_cm>x<run_cm>."
+        "mattress, rough_10cm, rough:<cm>, stairs_20x35, stairs_15x35, stairs:<rise_cm>x<run_cm>."
     )
 
 
@@ -229,6 +287,8 @@ def run_demo(
         show_viewer=False,
     )
 
+    mattress_xml: Path | None = None
+    mattress_entity = None
     try:
         if phys_mode == "box":
             for i, (pos, size) in enumerate(boxes):
@@ -243,6 +303,19 @@ def run_demo(
                     ),
                     surface=demo_box_surface(i, is_pit_floor=is_pit) if vis else None,
                 )
+        elif phys_mode == "mattress":
+            # Static start, end, and recessed base floor
+            for g_pos, g_size in boxes[:3]:
+                scene.add_entity(
+                    gs.morphs.Box(pos=g_pos, size=g_size, fixed=True, batch_fixed_verts=False, visualization=vis),
+                    surface=demo_box_surface(0, is_pit_floor=True) if vis else None,
+                )
+            # Spring-mounted compliant soft mattress pads
+            mattress_xml = _write_mattress_mjcf(boxes[3:])
+            mattress_entity = scene.add_entity(
+                gs.morphs.MJCF(file=str(mattress_xml), align=False, visualization=vis),
+                surface=gs.surfaces.Rough(color=(0.24, 0.56, 0.74, 1.0), roughness=0.88) if vis else None,
+            )
         else:
             import trimesh
 
@@ -303,6 +376,13 @@ def run_demo(
         follow_cam = SmoothFollowCamera(camera) if camera is not None else None
         scene.build(n_envs=1, env_spacing=(0.0, 0.0))
 
+        if mattress_entity is not None:
+            pad_dofs = [j.dofs_idx_local[0] for j in mattress_entity.joints if j.dofs_idx_local]
+            mattress_entity.set_dofs_kp([5500.0] * len(pad_dofs), pad_dofs)
+            mattress_entity.set_dofs_kv([350.0] * len(pad_dofs), pad_dofs)
+            mattress_entity.control_dofs_position(torch.zeros((1, len(pad_dofs)), device=device), pad_dofs)
+            mattress_entity.set_friction(1.0)
+
         joint_names = list(G1_JOINT_NAMES)
         joints = [robot.get_joint(n) for n in joint_names]
         dof_idx = [j.dofs_idx_local[0] for j in joints]
@@ -358,6 +438,7 @@ def run_demo(
         fall_step = num_steps
         last_alive_pos = torch.tensor([0.0, 0.0, start_z + 0.78], device=device)
         max_force = 0.0
+        max_sink = 0.0
 
         writer = GenesisVideoWriter(video_path, fps=fps, resolution=resolution) if video_path is not None else None
         if writer is not None:
@@ -388,6 +469,8 @@ def run_demo(
                     force_acc += robot.get_links_net_contact_force()[:, foot_link_idx, :]
                 a_prev = action_mj.clone()
                 max_force = max(max_force, float((force_acc / float(DECIMATION)).norm(dim=-1).max()))
+                if mattress_entity is not None:
+                    max_sink = max(max_sink, float(-mattress_entity.get_dofs_position(pad_dofs).min()))
 
                 pos = robot.get_pos()[0]
                 rot = unflatten_state(
@@ -435,19 +518,127 @@ def run_demo(
         }
         if video_path is not None:
             out["video"] = str(video_path)
+        if mattress_entity is not None:
+            out["max_mattress_sink_cm"] = round(max_sink * 100.0, 2)
         return out
     finally:
         scene.destroy()
+        if mattress_xml is not None and mattress_xml.exists():
+            mattress_xml.unlink(missing_ok=True)
+
+
+_DEMO_TITLES = {
+    "gaps_35cm": "35cm Gaps",
+    "stones_15cm": "Stepping Stones (15cm)",
+    "stones_20cm": "Stepping Stones (20cm)",
+    "box_20cm": "20cm Obstacle Box",
+    "box_25cm": "25cm Obstacle Box",
+    "mattress": "Soft Mattress",
+    "rough_10cm": "10cm Rough Terrain",
+    "stairs_20x35": "20x35cm Stairs",
+    "stairs_15x35": "15x35cm Stairs",
+}
+
+
+def _annotate_frame(frame: np.ndarray, title: str) -> np.ndarray:
+    """Draw a clean semi-transparent title badge in the top-left corner of an RGB frame."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        img = Image.fromarray(frame)
+        draw = ImageDraw.Draw(img, "RGBA")
+        font = ImageFont.load_default()
+        bbox = draw.textbbox((0, 0), title, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        pad_x, pad_y = 14, 8
+        draw.rounded_rectangle(
+            (14, 14, 14 + tw + 2 * pad_x, 14 + th + 2 * pad_y),
+            radius=6,
+            fill=(15, 23, 35, 185),
+        )
+        draw.text((14 + pad_x, 14 + pad_y - 1), title, fill=(245, 248, 252, 255), font=font)
+        return np.asarray(img, dtype=np.uint8)
+    except Exception:
+        return frame
+
+
+def _read_video_frames(path: Path) -> list[np.ndarray]:
+    import av
+
+    with av.open(str(path)) as container:
+        return [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
+
+
+def merge_demo_videos(
+    video_items: list[tuple[str, Path]],
+    out_dir: Path,
+    *,
+    fps: int = 50,
+    mode: str = "grid",
+) -> list[Path]:
+    """Stitch multiple demo MP4s into a single showcase video (2x3 grid and/or sequential concat)."""
+    if len(video_items) < 2 or mode == "none":
+        return []
+
+    clips: list[tuple[str, list[np.ndarray]]] = []
+    for demo_spec, vpath in video_items:
+        title = _DEMO_TITLES.get(demo_spec, demo_spec)
+        frames = [_annotate_frame(f, title) for f in _read_video_frames(vpath)]
+        if frames:
+            clips.append((title, frames))
+    if not clips:
+        return []
+
+    h, w = clips[0][1][0].shape[:2]
+    written: list[Path] = []
+
+    if mode in ("grid", "both"):
+        n = len(clips)
+        cols = 3 if n >= 5 else (2 if n >= 2 else 1)
+        rows = math.ceil(n / cols)
+        # Scale tiles so the combined grid stays crisp 1080p-class (e.g. 3x640=1920 x 2x480=960)
+        tile_w = 640 if cols == 3 else w // 2
+        tile_h = round(tile_w * h / w)
+        tile_h -= tile_h % 2
+        grid_w, grid_h = cols * tile_w, rows * tile_h
+        max_frames = max(len(frames) for _, frames in clips)
+
+        from PIL import Image
+
+        grid_path = out_dir / "all_demos_grid.mp4"
+        with GenesisVideoWriter(grid_path, fps=fps, resolution=(grid_w, grid_h)) as writer:
+            for t in range(max_frames):
+                canvas = np.full((grid_h, grid_w, 3), 24, dtype=np.uint8)
+                for idx, (_, frames) in enumerate(clips):
+                    r, c = divmod(idx, cols)
+                    fr = frames[min(t, len(frames) - 1)]
+                    resized = np.asarray(
+                        Image.fromarray(fr).resize((tile_w, tile_h), Image.Resampling.BILINEAR),
+                        dtype=np.uint8,
+                    )
+                    canvas[r * tile_h : (r + 1) * tile_h, c * tile_w : (c + 1) * tile_w] = resized
+                writer.append_data(canvas)
+        written.append(grid_path)
+
+    if mode in ("concat", "both"):
+        concat_path = out_dir / "all_demos_concat.mp4"
+        with GenesisVideoWriter(concat_path, fps=fps, resolution=(w, h)) as writer:
+            for _, frames in clips:
+                for fr in frames:
+                    writer.append_data(fr)
+        written.append(concat_path)
+
+    return written
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Evaluate & render 2.5D demo courses (gaps, rough, stairs).")
+    parser = argparse.ArgumentParser(description="Evaluate & render 2.5D demo courses (gaps, stones, box, mattress, rough, stairs).")
     parser.add_argument("--config", default="config.json")
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument(
         "--demos",
-        default="gaps_35cm,stones_20cm,box_20cm,rough_10cm,stairs_20x35",
-        help="Comma-separated demos: gaps_35cm, stones_20cm, box_20cm, rough_10cm, stairs_20x35.",
+        default="gaps_35cm,stones_20cm,box_20cm,mattress,rough_10cm,stairs_20x35",
+        help="Comma-separated demos: gaps_35cm, stones_20cm, box_20cm, mattress, rough_10cm, stairs_20x35.",
     )
     parser.add_argument("--duration", type=float, default=10.0)
     parser.add_argument("--cmd-vx", type=float, default=0.6)
@@ -456,6 +647,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None)
     parser.add_argument("--video-dir", default=None, help="Directory to save 50 FPS MP4 videos.")
+    parser.add_argument(
+        "--merge-mode",
+        choices=("grid", "concat", "both", "none"),
+        default="grid",
+        help="How to stitch multiple demo videos into one combined MP4 (default: grid 2x3).",
+    )
     parser.add_argument("--visual-mjcf", default=None, help="Optional visual G1 MJCF for realistic video rendering.")
     parser.add_argument(
         "--no-perception",
@@ -471,6 +668,7 @@ def main(argv: list[str] | None = None) -> None:
 
     video_dir = Path(args.video_dir) if args.video_dir else None
     demos = [d.strip() for d in args.demos.split(",") if d.strip()]
+    rendered: list[tuple[str, Path]] = []
     for demo in demos:
         safe_name = demo.replace(":", "_")
         vpath = (video_dir / f"{safe_name}.mp4") if video_dir else None
@@ -490,7 +688,15 @@ def main(argv: list[str] | None = None) -> None:
             show_perception=not args.no_perception,
             seed=args.seed,
         )
+        if vpath is not None:
+            rendered.append((demo, vpath))
         print(json.dumps(res), flush=True)
+
+    if video_dir is not None and len(rendered) >= 2 and args.merge_mode != "none":
+        fps = round(1.0 / CONTROL_DT)
+        merged = merge_demo_videos(rendered, video_dir, fps=fps, mode=args.merge_mode)
+        for mp in merged:
+            print(json.dumps({"merged_video": str(mp)}), flush=True)
 
 
 if __name__ == "__main__":
