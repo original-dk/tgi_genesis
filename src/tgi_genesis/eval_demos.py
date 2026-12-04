@@ -1,0 +1,413 @@
+"""Demo course evaluation & MP4 rendering: 35cm gaps, 10cm rough terrain, and demo stairs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import torch
+
+from .config import load_config
+from .eval_stairs import _rasterize_boxes_to_heightfield, _straight_stairs_boxes
+from .evaluate import _load_models
+from .g1 import (
+    ACTION_SCALE,
+    CONTACT_BODIES,
+    CONTROL_DT,
+    DECIMATION,
+    G1_JOINT_NAMES,
+    G1_MJCF_PATH,
+    NUM_JOINTS,
+    PHYSICS_DT,
+    XI_DIM,
+    default_joint_pos_list,
+    joint_armature,
+    joint_damping,
+    joint_effort_limit,
+    joint_stiffness,
+)
+from .heightmap import HeightMap, TerrainFeatures
+from .kinematics import G1Kinematics
+from .mdp import MDP, RewardConfig, bootstrap_footholds, unflatten_state
+from .render_genesis import GenesisVideoWriter, build_terrain_texture
+from .rotations import mat_to_quat
+
+
+def _make_gaps_boxes(
+    gap_w: float = 0.35,
+    bridge_w: float = 0.45,
+    num_gaps: int = 3,
+    top_z: float = 0.5,
+) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float]]], float, tuple[float, float]]:
+    """Start platform -> num_gaps x (gap + bridge) -> end platform over a pit at z=0."""
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = [
+        ((4.0, 0.0, -0.5), (16.0, 6.0, 1.0)),  # pit floor at z=0
+        ((-0.25, 0.0, top_z * 0.5), (2.5, 4.0, top_z)),  # start platform [-1.5, 1.0]
+    ]
+    x = 1.0
+    for i in range(num_gaps):
+        x += gap_w
+        if i < num_gaps - 1:
+            boxes.append(((x + bridge_w * 0.5, 0.0, top_z * 0.5), (bridge_w, 4.0, top_z)))
+            x += bridge_w
+        else:
+            boxes.append(((x + 2.5, 0.0, top_z * 0.5), (5.0, 4.0, top_z)))
+            x += 5.0
+    return boxes, top_z, (-2.0, x + 1.0)
+
+
+def _make_rough_boxes(
+    max_h: float = 0.10,
+    cell: float = 0.12,
+    seed: int = 42,
+) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float]]], float, tuple[float, float]]:
+    """Flat start [-1.5, 0.8], then random discrete blocks up to ``max_h`` over x in [0.8, 7.0]."""
+    rng = np.random.default_rng(seed)
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = [
+        ((3.5, 0.0, -0.5), (15.0, 6.0, 1.0)),
+    ]
+    for x in np.arange(0.8, 7.0, cell):
+        for y in np.arange(-1.4, 1.4, cell):
+            hz = max(round(float(rng.uniform(0.0, max_h)) / 0.02) * 0.02, 0.005)
+            boxes.append(((float(x + cell * 0.5), float(y + cell * 0.5), hz * 0.5), (cell, cell, hz)))
+    return boxes, 0.0, (-2.0, 8.0)
+
+
+def _build_demo_course(
+    demo_spec: str,
+    seed: int = 42,
+) -> tuple[list[tuple[tuple[float, float, float], tuple[float, float, float]]], float, tuple[float, float], str]:
+    """Parse demo spec into (boxes, start_z, x_range, physics_mode)."""
+    name = demo_spec.strip().lower()
+    if name == "gaps_35cm":
+        return (*_make_gaps_boxes(gap_w=0.35), "box")
+    if name.startswith("gaps:"):
+        gap_cm = float(name.split(":", 1)[1])
+        return (*_make_gaps_boxes(gap_w=gap_cm / 100.0), "box")
+    if name == "rough_10cm":
+        return (*_make_rough_boxes(max_h=0.10, seed=seed), "heightfield")
+    if name.startswith("rough:"):
+        h_cm = float(name.split(":", 1)[1])
+        return (*_make_rough_boxes(max_h=h_cm / 100.0, seed=seed), "heightfield")
+    if name == "stairs_20x35":
+        boxes, sz, xmax = _straight_stairs_boxes(0.20, 0.35, num_steps=8, descending=False)
+        return boxes, sz, (-2.0, xmax + 1.0), "box"
+    if name == "stairs_15x35":
+        boxes, sz, xmax = _straight_stairs_boxes(0.15, 0.35, num_steps=8, descending=False)
+        return boxes, sz, (-2.0, xmax + 1.0), "box"
+    if name.startswith("stairs:"):
+        rise_cm, run_cm = (float(x) for x in name.split(":", 1)[1].split("x"))
+        boxes, sz, xmax = _straight_stairs_boxes(rise_cm / 100.0, run_cm / 100.0, num_steps=8, descending=False)
+        return boxes, sz, (-2.0, xmax + 1.0), "box"
+    raise ValueError(
+        f"Unknown demo '{demo_spec}'. Supported: gaps_35cm, gaps:<cm>, rough_10cm, rough:<cm>, "
+        "stairs_20x35, stairs_15x35, stairs:<rise_cm>x<run_cm>."
+    )
+
+
+@torch.no_grad()
+def run_demo(
+    *,
+    demo_spec: str,
+    config,
+    saved_cfg: dict,
+    policy,
+    fpm,
+    use_fpm: bool,
+    device: torch.device,
+    duration: float,
+    cmd_vx: float,
+    video_path: Path | None = None,
+    visual_mjcf: str | None = None,
+    resolution: tuple[int, int] = (960, 720),
+    seed: int = 42,
+) -> dict[str, float | bool | str]:
+    """Run one demo course rollout and optionally record a 50 FPS MP4 video."""
+    import genesis as gs
+
+    if not gs._initialized:
+        gs.init(backend=gs.cuda if device.type == "cuda" else gs.cpu, logging_level="warning")
+
+    boxes, start_z, x_range, phys_mode = _build_demo_course(demo_spec, seed=seed)
+    res = float(config.terrain.get("hm_res", 0.04))
+    heights_np, origin_xy = _rasterize_boxes_to_heightfield(boxes, x_range=x_range, y_range=(-2.5, 2.5), res=res)
+
+    sim_cfg = config.simulation
+    vis = video_path is not None
+    scene = gs.Scene(
+        sim_options=gs.options.SimOptions(dt=PHYSICS_DT, substeps=1),
+        rigid_options=gs.options.RigidOptions(
+            constraint_solver=gs.constraint_solver.Newton,
+            integrator=gs.integrator.approximate_implicitfast,
+            friction_cone=gs.friction_cone.pyramidal,
+            iterations=int(sim_cfg.get("iterations", 100)),
+            tolerance=float(sim_cfg.get("tolerance", 1e-6)),
+            ls_iterations=int(sim_cfg.get("ls_iterations", 50)),
+            max_contacts=int(sim_cfg.get("nconmax", 128)),
+            batch_links_info=True,
+            batch_dofs_info=True,
+            **config.genesis,
+        ),
+        profiling_options=gs.options.ProfilingOptions(show_FPS=False),
+        show_viewer=False,
+    )
+
+    try:
+        if phys_mode == "box":
+            for i, (pos, size) in enumerate(boxes):
+                if i == 0 and pos[2] < 0.0:
+                    color = (0.28, 0.30, 0.34, 1.0)
+                else:
+                    shade = 0.62 + 0.06 * (i % 2)
+                    color = (shade, shade + 0.02, shade + 0.05, 1.0)
+                scene.add_entity(
+                    gs.morphs.Box(
+                        pos=pos,
+                        size=size,
+                        fixed=True,
+                        batch_fixed_verts=False,
+                        visualization=vis,
+                    ),
+                    surface=gs.surfaces.Rough(color=color, roughness=0.85) if vis else None,
+                )
+        else:
+            import trimesh
+
+            terrain_surface = None
+            if vis:
+                tex = build_terrain_texture(heights_np, np.zeros_like(heights_np), res)
+                terrain_surface = gs.surfaces.Rough(
+                    diffuse_texture=gs.textures.ImageTexture(image_array=tex),
+                    roughness=0.85,
+                )
+            terrain_entity = scene.add_entity(
+                gs.morphs.Terrain(
+                    height_field=heights_np,
+                    horizontal_scale=res,
+                    vertical_scale=1.0,
+                    uv_scale=1.0,
+                    pos=(origin_xy[0], origin_xy[1], 0.0),
+                    visualization=vis,
+                ),
+                material=gs.materials.Rigid(
+                    sdf_min_res=16, sdf_max_res=16, sdf_cell_size=10.0, needs_coup=False
+                ),
+                surface=terrain_surface,
+            )
+            for geom in terrain_entity.geoms:
+                mesh = geom.desc.mesh
+                if "sdf_mesh" in mesh._metadata:
+                    verts = mesh.verts.view(np.ndarray)
+                    lo, hi = verts.min(axis=0), verts.max(axis=0)
+                    mesh._metadata["sdf_mesh"] = trimesh.creation.box(
+                        extents=np.maximum(hi - lo, 1e-2),
+                        transform=trimesh.transformations.translation_matrix(0.5 * (lo + hi)),
+                    )
+
+        use_visual = vis and visual_mjcf is not None
+        robot = scene.add_entity(
+            gs.morphs.MJCF(file=G1_MJCF_PATH, align=False, visualization=vis and not use_visual),
+            vis_mode="collision" if (vis and not use_visual) else None,
+            surface=gs.surfaces.Default(color=(0.22, 0.52, 0.88, 1.0)) if (vis and not use_visual) else None,
+        )
+        visual_robot = (
+            scene.add_entity(gs.morphs.MJCF(file=str(Path(visual_mjcf).expanduser()), align=False, collision=False))
+            if use_visual
+            else None
+        )
+        camera = (
+            scene.add_camera(res=resolution, pos=(-2.2, 2.2, start_z + 1.8), lookat=(0.0, 0.0, start_z + 0.7), fov=45, GUI=False)
+            if vis
+            else None
+        )
+        scene.build(n_envs=1, env_spacing=(0.0, 0.0))
+
+        joint_names = list(G1_JOINT_NAMES)
+        joints = [robot.get_joint(n) for n in joint_names]
+        dof_idx = [j.dofs_idx_local[0] for j in joints]
+        qpos_idx = [j.qs_idx_local[0] for j in joints]
+        free_joint = next(j for j in robot.joints if j.type == gs.JOINT_TYPE.FREE)
+        base_qpos_idx = free_joint.qs_idx_local
+        foot_link_idx = [robot.get_link(n).idx_local for n in CONTACT_BODIES]
+
+        robot.set_dofs_kp([joint_stiffness(n) for n in joint_names], dof_idx)
+        robot.set_dofs_kv([joint_damping(n) for n in joint_names], dof_idx)
+        effort = torch.tensor([joint_effort_limit(n) for n in joint_names], device=device)
+        robot.set_dofs_force_range(-effort, effort, dof_idx)
+        robot.set_dofs_armature([joint_armature(n) for n in joint_names], dof_idx)
+        robot.set_friction(1.0)
+
+        default_q = torch.tensor(default_joint_pos_list(joint_names), device=device)
+        qpos = robot.get_qpos().clone()
+        qpos[:, base_qpos_idx] = torch.cat(
+            (torch.tensor([[0.0, 0.0, start_z + 0.78]], device=device), mat_to_quat(torch.eye(3, device=device).unsqueeze(0))),
+            dim=-1,
+        )
+        qpos[:, qpos_idx] = default_q.unsqueeze(0)
+        robot.set_qpos(qpos, zero_velocity=True)
+        robot.control_dofs_position(default_q.unsqueeze(0), dof_idx)
+
+        if visual_robot is not None:
+            vis_free = next(j for j in visual_robot.joints if j.type == gs.JOINT_TYPE.FREE)
+            vis_base_qpos_idx = vis_free.qs_idx_local
+            vis_joint_qpos_idx = [visual_robot.get_joint(n).qs_idx_local[0] for n in joint_names]
+            vis_qpos = visual_robot.get_qpos().clone()
+
+        hm = HeightMap(torch.from_numpy(heights_np).to(device), origin_xy, res)
+        hm.build_support_field(
+            window=float(config.terrain["field_window"]), hole_depth=float(config.terrain["field_hole"])
+        )
+        hm.build_edge_field()
+
+        kin_model = mujoco.MjModel.from_xml_path(G1_MJCF_PATH)
+        kin = G1Kinematics(kin_model, joint_names, device)
+        lo, hi = kin.soft_joint_limits(0.9)
+        action_scale = torch.full((NUM_JOINTS,), ACTION_SCALE, device=device)
+        reward_cfg = RewardConfig(**saved_cfg["reward"])
+        mdp = MDP(kin, TerrainFeatures(hm, device), default_q, joint_names, lo, hi, action_scale, reward_cfg)
+
+        xi = torch.zeros(1, XI_DIM, device=device)
+        xi[:, 0] = 1.0
+        a_prev = torch.zeros(1, NUM_JOINTS, device=device)
+        cmd = torch.tensor([[cmd_vx, 0.0, 0.0]], dtype=torch.float32, device=device)
+
+        fps = round(1.0 / CONTROL_DT)
+        num_steps = max(1, round(duration * fps))
+        fell = False
+        fall_step = num_steps
+        last_alive_pos = torch.tensor([0.0, 0.0, start_z + 0.78], device=device)
+        max_force = 0.0
+
+        writer = GenesisVideoWriter(video_path, fps=fps, resolution=resolution) if video_path is not None else None
+        if writer is not None:
+            writer.__enter__()
+        try:
+            for step in range(num_steps):
+                flat_s = torch.cat(
+                    (
+                        robot.get_pos().clone(),
+                        robot.get_quat().clone(),
+                        robot.get_vel().clone(),
+                        robot.get_ang().clone(),
+                        robot.get_dofs_position(dof_idx).clone(),
+                        robot.get_dofs_velocity(dof_idx).clone(),
+                    ),
+                    dim=-1,
+                )
+                state = unflatten_state(flat_s)
+                obs = mdp.proprio(state, a_prev, cmd, xi, noise=False)
+                fh = fpm(mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(1, device)
+                extra = mdp.perceive(state, mdp.context(state), fh, noise=False)
+                action_mj = mdp.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
+
+                robot.control_dofs_position(default_q + action_scale * action_mj, dof_idx)
+                force_acc = torch.zeros(1, 2, 3, device=device)
+                for _ in range(DECIMATION):
+                    scene.step()
+                    force_acc += robot.get_links_net_contact_force()[:, foot_link_idx, :]
+                a_prev = action_mj.clone()
+                max_force = max(max_force, float((force_acc / float(DECIMATION)).norm(dim=-1).max()))
+
+                pos = robot.get_pos()[0]
+                rot = unflatten_state(
+                    torch.cat(
+                        (
+                            pos.unsqueeze(0),
+                            robot.get_quat(),
+                            robot.get_vel(),
+                            robot.get_ang(),
+                            robot.get_dofs_position(dof_idx),
+                            robot.get_dofs_velocity(dof_idx),
+                        ),
+                        dim=-1,
+                    )
+                )[1][0]
+                if not fell:
+                    if float(rot[2, 2]) < math.cos(reward_cfg.term_angle) or float(pos[2]) < start_z + 0.25:
+                        fell = True
+                        fall_step = step
+                    else:
+                        last_alive_pos = pos.clone()
+
+                if writer is not None and camera is not None:
+                    if visual_robot is not None:
+                        vis_qpos[:, vis_base_qpos_idx] = torch.cat((robot.get_pos(), robot.get_quat()), dim=-1)
+                        vis_qpos[:, vis_joint_qpos_idx] = robot.get_dofs_position(dof_idx)
+                        visual_robot.set_qpos(vis_qpos, zero_velocity=True)
+                    lookat = robot.get_pos()[0].detach().cpu().numpy()
+                    camera.set_pose(pos=lookat + np.array([-2.2, 2.2, 1.0]), lookat=lookat)
+                    rgb, _, _, _ = camera.render(rgb=True, force_render=True)
+                    writer.append_data(np.asarray(rgb, dtype=np.uint8).reshape(resolution[1], resolution[0], 3))
+        finally:
+            if writer is not None:
+                writer.__exit__(None, None, None)
+
+        out: dict[str, float | bool | str] = {
+            "demo": demo_spec,
+            "fell": fell,
+            "survived_s": round(fall_step * CONTROL_DT, 2),
+            "end_x_m": round(float(last_alive_pos[0]), 3),
+            "end_y_m": round(float(last_alive_pos[1]), 3),
+            "end_z_m": round(float(last_alive_pos[2]), 3),
+            "max_force_n": round(max_force, 1),
+        }
+        if video_path is not None:
+            out["video"] = str(video_path)
+        return out
+    finally:
+        scene.destroy()
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Evaluate & render 2.5D demo courses (gaps, rough, stairs).")
+    parser.add_argument("--config", default="config.json")
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument(
+        "--demos",
+        default="gaps_35cm,rough_10cm,stairs_20x35",
+        help="Comma-separated demos: gaps_35cm, gaps:<cm>, rough_10cm, rough:<cm>, stairs_20x35, stairs_15x35.",
+    )
+    parser.add_argument("--duration", type=float, default=10.0)
+    parser.add_argument("--cmd-vx", type=float, default=0.6)
+    parser.add_argument("--width", type=int, default=960)
+    parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", default=None)
+    parser.add_argument("--video-dir", default=None, help="Directory to save 50 FPS MP4 videos.")
+    parser.add_argument("--visual-mjcf", default=None, help="Optional visual G1 MJCF for realistic video rendering.")
+    args = parser.parse_args(argv)
+
+    config = load_config(args.config, restore_training_config=False)
+    dev = torch.device(args.device or config.device)
+    ckpt = torch.load(args.checkpoint, map_location=dev, weights_only=False)
+    policy, fpm, use_fpm = _load_models(ckpt, dev)
+
+    video_dir = Path(args.video_dir) if args.video_dir else None
+    demos = [d.strip() for d in args.demos.split(",") if d.strip()]
+    for demo in demos:
+        safe_name = demo.replace(":", "_")
+        vpath = (video_dir / f"{safe_name}.mp4") if video_dir else None
+        res = run_demo(
+            demo_spec=demo,
+            config=config,
+            saved_cfg=ckpt["config"],
+            policy=policy,
+            fpm=fpm,
+            use_fpm=use_fpm,
+            device=dev,
+            duration=args.duration,
+            cmd_vx=args.cmd_vx,
+            video_path=vpath,
+            visual_mjcf=args.visual_mjcf,
+            resolution=(args.width, args.height),
+            seed=args.seed,
+        )
+        print(json.dumps(res), flush=True)
+
+
+if __name__ == "__main__":
+    main()
