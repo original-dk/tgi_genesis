@@ -540,23 +540,53 @@ _DEMO_TITLES = {
 }
 
 
-def _annotate_frame(frame: np.ndarray, title: str) -> np.ndarray:
-    """Draw a clean semi-transparent title badge in the top-left corner of an RGB frame."""
+def _load_title_font(size: int = 38):
+    from PIL import ImageFont
+
+    candidates = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/segoeuib.ttf",
+        "DejaVuSans-Bold.ttf",
+        "arialbd.ttf",
+    )
+    for path in candidates:
+        try:
+            return ImageFont.truetype(path, size=size)
+        except OSError:
+            continue
     try:
-        from PIL import Image, ImageDraw, ImageFont
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _annotate_frame(frame: np.ndarray, title: str) -> np.ndarray:
+    """Draw a large, crisp semi-transparent title badge in the top-left corner of an RGB frame."""
+    try:
+        from PIL import Image, ImageDraw
 
         img = Image.fromarray(frame)
         draw = ImageDraw.Draw(img, "RGBA")
-        font = ImageFont.load_default()
+        font_size = max(28, round(frame.shape[0] * 0.055))
+        font = _load_title_font(font_size)
         bbox = draw.textbbox((0, 0), title, font=font)
         tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        pad_x, pad_y = 14, 8
+        pad_x, pad_y = 22, 14
+        margin = 18
         draw.rounded_rectangle(
-            (14, 14, 14 + tw + 2 * pad_x, 14 + th + 2 * pad_y),
-            radius=6,
-            fill=(15, 23, 35, 185),
+            (margin, margin, margin + tw + 2 * pad_x, margin + th + 2 * pad_y),
+            radius=10,
+            fill=(15, 23, 35, 195),
         )
-        draw.text((14 + pad_x, 14 + pad_y - 1), title, fill=(245, 248, 252, 255), font=font)
+        draw.text(
+            (margin + pad_x - bbox[0], margin + pad_y - bbox[1]),
+            title,
+            fill=(248, 250, 252, 255),
+            font=font,
+        )
         return np.asarray(img, dtype=np.uint8)
     except Exception:
         return frame
@@ -634,7 +664,7 @@ def merge_demo_videos(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate & render 2.5D demo courses (gaps, stones, box, mattress, rough, stairs).")
     parser.add_argument("--config", default="config.json")
-    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--checkpoint", default=None)
     parser.add_argument(
         "--demos",
         default="gaps_35cm,stones_20cm,box_20cm,mattress,rough_10cm,stairs_20x35",
@@ -653,6 +683,11 @@ def main(argv: list[str] | None = None) -> None:
         default="grid",
         help="How to stitch multiple demo videos into one combined MP4 (default: grid 2x3).",
     )
+    parser.add_argument(
+        "--merge-only",
+        action="store_true",
+        help="Skip simulation and re-stitch existing MP4s in --video-dir with updated labels/layout.",
+    )
     parser.add_argument("--visual-mjcf", default=None, help="Optional visual G1 MJCF for realistic video rendering.")
     parser.add_argument(
         "--no-perception",
@@ -661,13 +696,26 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
+    video_dir = Path(args.video_dir) if args.video_dir else None
+    demos = [d.strip() for d in args.demos.split(",") if d.strip()]
+    if args.merge_only:
+        if video_dir is None:
+            raise ValueError("--merge-only requires --video-dir.")
+        rendered = [(d, video_dir / f"{d.replace(':', '_')}.mp4") for d in demos]
+        rendered = [(d, p) for d, p in rendered if p.exists()]
+        fps = round(1.0 / CONTROL_DT)
+        merged = merge_demo_videos(rendered, video_dir, fps=fps, mode=args.merge_mode)
+        for mp in merged:
+            print(json.dumps({"merged_video": str(mp)}), flush=True)
+        return
+
+    if not args.checkpoint:
+        parser.error("--checkpoint is required unless --merge-only is set.")
     config = load_config(args.config, restore_training_config=False)
     dev = torch.device(args.device or config.device)
     ckpt = torch.load(args.checkpoint, map_location=dev, weights_only=False)
     policy, fpm, use_fpm = _load_models(ckpt, dev)
 
-    video_dir = Path(args.video_dir) if args.video_dir else None
-    demos = [d.strip() for d in args.demos.split(",") if d.strip()]
     rendered: list[tuple[str, Path]] = []
     for demo in demos:
         safe_name = demo.replace(":", "_")
