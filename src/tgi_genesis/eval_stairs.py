@@ -37,7 +37,14 @@ from .g1 import (
 from .heightmap import HeightMap, TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import MDP, RewardConfig, bootstrap_footholds, unflatten_state
-from .render_genesis import GenesisVideoWriter, build_terrain_texture
+from .render_genesis import (
+    GenesisVideoWriter,
+    SmoothFollowCamera,
+    build_terrain_texture,
+    demo_box_surface,
+    draw_perception_overlay,
+    studio_vis_options,
+)
 from .rotations import mat_to_quat
 
 
@@ -159,6 +166,7 @@ def run_stair_trial(
             batch_dofs_info=True,
             **config.genesis,
         ),
+        vis_options=studio_vis_options() if vis else None,
         profiling_options=gs.options.ProfilingOptions(show_FPS=False),
         show_viewer=False,
     )
@@ -199,7 +207,6 @@ def run_stair_trial(
                     )
         elif mode == "box":
             for i, (pos, size) in enumerate(boxes):
-                shade = 0.62 + 0.06 * (i % 2)
                 scene.add_entity(
                     gs.morphs.Box(
                         pos=pos,
@@ -208,9 +215,7 @@ def run_stair_trial(
                         batch_fixed_verts=False,
                         visualization=vis,
                     ),
-                    surface=gs.surfaces.Rough(color=(shade, shade + 0.02, shade + 0.05, 1.0), roughness=0.85)
-                    if vis
-                    else None,
+                    surface=demo_box_surface(i) if vis else None,
                 )
         else:
             raise ValueError(f"Unknown mode: {mode}")
@@ -227,10 +232,18 @@ def run_stair_trial(
             else None
         )
         camera = (
-            scene.add_camera(res=resolution, pos=(-2.2, 2.2, 1.8), lookat=(0.0, 0.0, 0.7), fov=45, GUI=False)
+            scene.add_camera(
+                res=resolution,
+                pos=(-2.1, 2.3, start_z + 1.8),
+                lookat=(0.0, 0.0, start_z + 0.7),
+                fov=38,
+                GUI=False,
+                debug=True,
+            )
             if vis
             else None
         )
+        follow_cam = SmoothFollowCamera(camera) if camera is not None else None
         scene.build(n_envs=1, env_spacing=(0.0, 0.0))
 
         joint_names = list(G1_JOINT_NAMES)
@@ -368,8 +381,8 @@ def run_stair_trial(
                         vis_qpos[:, vis_base_qpos_idx] = torch.cat((robot.get_pos(), robot.get_quat()), dim=-1)
                         vis_qpos[:, vis_joint_qpos_idx] = robot.get_dofs_position(dof_idx)
                         visual_robot.set_qpos(vis_qpos, zero_velocity=True)
-                    lookat = robot.get_pos()[0].detach().cpu().numpy()
-                    camera.set_pose(pos=lookat + np.array([-2.2, 2.2, 1.0]), lookat=lookat)
+                    draw_perception_overlay(scene, hm_policy, pos, rot, fh[0])
+                    follow_cam.update(robot.get_pos()[0].detach().cpu().numpy())
                     rgb, _, _, _ = camera.render(rgb=True, force_render=True)
                     writer.append_data(np.asarray(rgb, dtype=np.uint8).reshape(resolution[1], resolution[0], 3))
         finally:

@@ -33,7 +33,14 @@ from .g1 import (
 from .heightmap import HeightMap, TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import MDP, RewardConfig, bootstrap_footholds, unflatten_state
-from .render_genesis import GenesisVideoWriter, build_terrain_texture
+from .render_genesis import (
+    GenesisVideoWriter,
+    SmoothFollowCamera,
+    build_terrain_texture,
+    demo_box_surface,
+    draw_perception_overlay,
+    studio_vis_options,
+)
 from .rotations import mat_to_quat
 
 
@@ -124,6 +131,7 @@ def run_demo(
     video_path: Path | None = None,
     visual_mjcf: str | None = None,
     resolution: tuple[int, int] = (960, 720),
+    show_perception: bool = True,
     seed: int = 42,
 ) -> dict[str, float | bool | str]:
     """Run one demo course rollout and optionally record a 50 FPS MP4 video."""
@@ -152,6 +160,7 @@ def run_demo(
             batch_dofs_info=True,
             **config.genesis,
         ),
+        vis_options=studio_vis_options() if vis else None,
         profiling_options=gs.options.ProfilingOptions(show_FPS=False),
         show_viewer=False,
     )
@@ -159,11 +168,7 @@ def run_demo(
     try:
         if phys_mode == "box":
             for i, (pos, size) in enumerate(boxes):
-                if i == 0 and pos[2] < 0.0:
-                    color = (0.28, 0.30, 0.34, 1.0)
-                else:
-                    shade = 0.62 + 0.06 * (i % 2)
-                    color = (shade, shade + 0.02, shade + 0.05, 1.0)
+                is_pit = i == 0 and pos[2] < 0.0
                 scene.add_entity(
                     gs.morphs.Box(
                         pos=pos,
@@ -172,7 +177,7 @@ def run_demo(
                         batch_fixed_verts=False,
                         visualization=vis,
                     ),
-                    surface=gs.surfaces.Rough(color=color, roughness=0.85) if vis else None,
+                    surface=demo_box_surface(i, is_pit_floor=is_pit) if vis else None,
                 )
         else:
             import trimesh
@@ -220,10 +225,18 @@ def run_demo(
             else None
         )
         camera = (
-            scene.add_camera(res=resolution, pos=(-2.2, 2.2, start_z + 1.8), lookat=(0.0, 0.0, start_z + 0.7), fov=45, GUI=False)
+            scene.add_camera(
+                res=resolution,
+                pos=(-2.1, 2.3, start_z + 1.8),
+                lookat=(0.0, 0.0, start_z + 0.7),
+                fov=38,
+                GUI=False,
+                debug=show_perception,
+            )
             if vis
             else None
         )
+        follow_cam = SmoothFollowCamera(camera) if camera is not None else None
         scene.build(n_envs=1, env_spacing=(0.0, 0.0))
 
         joint_names = list(G1_JOINT_NAMES)
@@ -338,8 +351,9 @@ def run_demo(
                         vis_qpos[:, vis_base_qpos_idx] = torch.cat((robot.get_pos(), robot.get_quat()), dim=-1)
                         vis_qpos[:, vis_joint_qpos_idx] = robot.get_dofs_position(dof_idx)
                         visual_robot.set_qpos(vis_qpos, zero_velocity=True)
-                    lookat = robot.get_pos()[0].detach().cpu().numpy()
-                    camera.set_pose(pos=lookat + np.array([-2.2, 2.2, 1.0]), lookat=lookat)
+                    if show_perception:
+                        draw_perception_overlay(scene, hm, pos, rot, fh[0])
+                    follow_cam.update(robot.get_pos()[0].detach().cpu().numpy())
                     rgb, _, _, _ = camera.render(rgb=True, force_render=True)
                     writer.append_data(np.asarray(rgb, dtype=np.uint8).reshape(resolution[1], resolution[0], 3))
         finally:
@@ -379,6 +393,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--device", default=None)
     parser.add_argument("--video-dir", default=None, help="Directory to save 50 FPS MP4 videos.")
     parser.add_argument("--visual-mjcf", default=None, help="Optional visual G1 MJCF for realistic video rendering.")
+    parser.add_argument(
+        "--no-perception",
+        action="store_true",
+        help="Hide teal heightmap scan dots and amber FPM foothold markers in rendered video.",
+    )
     args = parser.parse_args(argv)
 
     config = load_config(args.config, restore_training_config=False)
@@ -404,6 +423,7 @@ def main(argv: list[str] | None = None) -> None:
             video_path=vpath,
             visual_mjcf=args.visual_mjcf,
             resolution=(args.width, args.height),
+            show_perception=not args.no_perception,
             seed=args.seed,
         )
         print(json.dumps(res), flush=True)

@@ -90,6 +90,14 @@ class GenesisLocoSim:
             flat_only=bool(terrain_cfg.get("flat_only", False)),
         )
 
+        self.render_resolution = render_resolution
+        vis = render_resolution is not None
+        vis_opts = None
+        if vis:
+            from .render_genesis import build_terrain_texture, studio_vis_options
+
+            vis_opts = studio_vis_options()
+
         self.scene = gs.Scene(
             sim_options=gs.options.SimOptions(dt=PHYSICS_DT, substeps=1),
             rigid_options=gs.options.RigidOptions(
@@ -104,16 +112,13 @@ class GenesisLocoSim:
                 batch_dofs_info=True,
                 **genesis_cfg,
             ),
+            vis_options=vis_opts,
             profiling_options=gs.options.ProfilingOptions(show_FPS=False),
             show_viewer=False,
         )
 
-        self.render_resolution = render_resolution
-        vis = render_resolution is not None
         terrain_surface = None
         if vis:
-            from .render_genesis import build_terrain_texture
-
             tex = build_terrain_texture(
                 self.terrain_grid.heights, self.terrain_grid.lava_mask, self.terrain_grid.res
             )
