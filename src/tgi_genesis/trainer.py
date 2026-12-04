@@ -329,7 +329,7 @@ class Trainer:
                     self.buffer, self.mdp, int(fpm_cfg["batch_size"]), steps=int(fpm_cfg["steps"])
                 )
             self.updates.timer.record("fpm")
-            amp_metrics = self.updates.update_amp() if self.amp_trainer is not None else {}
+            amp_metrics = self.updates.update_amp() if self.amp_active(it) else {}
 
             metrics: dict[str, float | int] = {
                 "iteration": it + 1,

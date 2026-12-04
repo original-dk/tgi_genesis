@@ -16,15 +16,15 @@ from .amp_data import AMP_OBS_DIM, AMPMotionDataset
 class AMPConfig:
     enabled: bool = False
     dataset_path: str = "data/amp_g1_locomotion.npz"
-    hidden: tuple[int, ...] = (512, 256)
+    hidden: tuple[int, ...] = (256, 256)
     w_style: float = 1.5
-    lr: float = 1e-4
+    lr: float = 5e-5
     weight_decay: float = 1e-4
-    gp_weight: float = 10.0
+    gp_weight: float = 5.0
     batch_size: int = 2048
-    steps: int = 2
+    steps: int = 1
     grad_through_disc: bool = True
-    warmup_iters: int = 200
+    warmup_iters: int = 300
 
 
 class RunningObsNorm(nn.Module):
@@ -109,17 +109,17 @@ class AMPTrainer:
         self.opt = torch.optim.AdamW(self.disc.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
     def style_reward(self, o_t: torch.Tensor, o_next: torch.Tensor) -> torch.Tensor:
-        """Compute bounded smooth style reward ``w_style * sigmoid(D(o_t, o_{t+1}))``."""
+        """Compute bounded smooth style reward ``w_style * sigmoid(2 * D(o_t, o_{t+1}))``."""
         if self.cfg.grad_through_disc:
             with _freeze_params(self.disc):
                 logits = self.disc(o_t, o_next)
-                return self.cfg.w_style * torch.sigmoid(logits)
+                return self.cfg.w_style * torch.sigmoid(2.0 * logits)
         with torch.no_grad():
             logits = self.disc(o_t, o_next)
-            return self.cfg.w_style * torch.sigmoid(logits)
+            return self.cfg.w_style * torch.sigmoid(2.0 * logits)
 
     def update(self, fake_o_t: torch.Tensor, fake_o_next: torch.Tensor) -> dict[str, float]:
-        """Update discriminator on real expert transitions vs simulator buffer transitions."""
+        """Update LSGAN discriminator on real expert transitions vs simulator buffer transitions with R1 GP."""
         n_fake = fake_o_t.shape[0]
         if n_fake < 8:
             return {"amp_loss": 0.0, "amp_gp": 0.0, "amp_acc_real": 0.5, "amp_acc_fake": 0.5}
@@ -141,8 +141,9 @@ class AMPTrainer:
             d_real = self.disc.forward_normalized(real_x)
             d_fake = self.disc.forward_normalized(fake_x)
 
-            bce_real = F.binary_cross_entropy_with_logits(d_real, torch.ones_like(d_real))
-            bce_fake = F.binary_cross_entropy_with_logits(d_fake, torch.zeros_like(d_fake))
+            # LSGAN loss anchors d_real near +1 and d_fake near -1 (prevents unbounded logit saturation)
+            ls_real = F.mse_loss(d_real, torch.ones_like(d_real))
+            ls_fake = F.mse_loss(d_fake, -torch.ones_like(d_fake))
 
             # R1 gradient penalty on real expert manifold -> keeps D Lipschitz-smooth for BPTT
             grad_real = torch.autograd.grad(
@@ -152,7 +153,7 @@ class AMPTrainer:
                 retain_graph=True,
             )[0]
             r1_gp = 0.5 * grad_real.pow(2).sum(dim=-1).mean()
-            loss = 0.5 * (bce_real + bce_fake) + self.cfg.gp_weight * r1_gp
+            loss = 0.5 * (ls_real + ls_fake) + self.cfg.gp_weight * r1_gp
 
             self.opt.zero_grad(set_to_none=True)
             loss.backward()

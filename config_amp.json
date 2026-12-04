@@ -100,13 +100,13 @@
   "amp_prior": {
     "enabled": true,
     "dataset_path": "data/amp_g1_locomotion.npz",
-    "hidden": [512, 256],
+    "hidden": [256, 256],
     "w_style": 1.5,
-    "lr": 0.0001,
+    "lr": 0.00005,
     "weight_decay": 0.0001,
-    "gp_weight": 10.0,
+    "gp_weight": 5.0,
     "batch_size": 2048,
-    "steps": 2,
+    "steps": 1,
     "grad_through_disc": true,
     "warmup_iters": 300
   },
