@@ -52,6 +52,8 @@ class RewardConfig:
     w_action_rate: float = -0.1
     w_clearance: float = -2.0
     clearance_target: float = 0.1
+    clearance_relief_gain: float = 0.0
+    clearance_max_extra: float = 0.08
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
@@ -460,7 +462,14 @@ class MDP:
         r_action_rate = ((action - last_action) ** 2).sum(-1)
 
         foot_vxy = foot_vel_w[..., :2].norm(dim=-1)
-        r_clearance = (torch.relu(cf.clearance_target - ctx["gap_min"]) * foot_vxy).sum(-1) * active
+        if cf.clearance_relief_gain > 0.0:
+            nb = self.terrain.base_grid.shape[0]
+            relief = ctx["tf"][..., 1 : 1 + nb].detach().std(dim=-1)
+            clear_target = cf.clearance_target + (cf.clearance_relief_gain * relief).clamp(0.0, cf.clearance_max_extra)
+            clear_target = clear_target.unsqueeze(-1)
+        else:
+            clear_target = cf.clearance_target
+        r_clearance = (torch.relu(clear_target - ctx["gap_min"]) * foot_vxy).sum(-1) * active
         r_slip = ((foot_vel_w[..., :2] ** 2).sum(-1) * contact).sum(-1) * active
         r_bav = (base_ang_vel_w[..., :2] ** 2).sum(-1)
 

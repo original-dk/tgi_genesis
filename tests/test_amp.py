@@ -224,6 +224,74 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     cfg = load_config(REPO_ROOT / "config_amp.json", resume=str(ckpt_path), restore_training_config=True)
     assert cfg.reward["w_torso_roll"] == -10.0
     assert cfg.reward["w_edge"] == -1.5
-    assert cfg.reward["w_clearance"] == -3.0
-    assert cfg.amp_prior["terrain_min"] == 0.25
-    assert cfg.amp_prior["terrain_scale"] == 0.05
+    assert cfg.reward["w_clearance"] == -5.0
+    assert cfg.reward["clearance_relief_gain"] == 1.5
+    assert cfg.reward["clearance_max_extra"] == 0.08
+    assert cfg.amp_prior["terrain_min"] == 0.15
+    assert cfg.amp_prior["terrain_scale"] == 0.02
+
+
+def test_terrain_adaptive_clearance_flat_vs_rough():
+    from tgi_genesis.mdp import RewardConfig
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    # Flat on x < 0, uniform [0, 0.10] rough bumps on x >= 0
+    gen = torch.Generator().manual_seed(0)
+    h = torch.zeros(100, 40)
+    h[50:, :] = torch.rand((50, 40), generator=gen) * 0.10
+    hm = HeightMap(h, (-5.0, -2.0), 0.1)
+    hm.build_support_field()
+    hm.build_edge_field()
+
+    rcfg_adapt = RewardConfig(w_clearance=-5.0, clearance_target=0.10, clearance_relief_gain=1.5, clearance_max_extra=0.08)
+    rcfg_fixed = RewardConfig(w_clearance=-5.0, clearance_target=0.10, clearance_relief_gain=0.0)
+    mdp_adapt = MDP(
+        kin,
+        TerrainFeatures(hm, dev),
+        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
+        G1_JOINT_NAMES,
+        lo,
+        hi,
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+        rcfg_adapt,
+    )
+    mdp_fixed = MDP(
+        kin,
+        TerrainFeatures(hm, dev),
+        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
+        G1_JOINT_NAMES,
+        lo,
+        hi,
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+        rcfg_fixed,
+    )
+
+    # Check amp_terrain_gate attenuates on rough_10cm with scale=0.02 while staying 1.0 on flat
+    s_flat = list(_random_state(2))
+    s_flat[0] = torch.tensor([[-3.0, 0.0, 0.78], [-2.5, 0.0, 0.78]])
+    s_rough = list(_random_state(2))
+    s_rough[0] = torch.tensor([[1.5, 0.0, 0.78], [2.0, 0.0, 0.78]])
+    g_flat = mdp_adapt.amp_terrain_gate(mdp_adapt.context(tuple(s_flat)), min_weight=0.15, scale=0.02)
+    g_rough = mdp_adapt.amp_terrain_gate(mdp_adapt.context(tuple(s_rough)), min_weight=0.15, scale=0.02)
+    assert torch.allclose(g_flat, torch.ones_like(g_flat), atol=1e-5)
+    assert (g_rough < 0.35).all() and (g_rough >= 0.15).all()
+
+    # Check adaptive clearance: identical to fixed on flat, stricter when foot gap_min=0.11m on rough
+    cmd = torch.tensor([[0.6, 0.0, 0.0], [0.6, 0.0, 0.0]])
+    contact = torch.zeros(2, 2)
+    act = torch.zeros(2, NUM_JOINTS)
+    for is_rough, st in ((False, tuple(s_flat)), (True, tuple(s_rough))):
+        ctx_a = dict(mdp_adapt.context(st), ff=torch.zeros(2, 2))
+        ctx_f = dict(mdp_fixed.context(st), ff=torch.zeros(2, 2))
+        ctx_a["gap_min"] = torch.full((2, 2), 0.11)
+        ctx_f["gap_min"] = torch.full((2, 2), 0.11)
+        ctx_a["fv"] = torch.tensor([[[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+        ctx_f["fv"] = ctx_a["fv"]
+        ta, _ = mdp_adapt.reward_components(st, ctx_a, contact, act, act, cmd, 0.02)
+        tf, _ = mdp_fixed.reward_components(st, ctx_f, contact, act, act, cmd, 0.02)
+        if not is_rough:
+            assert torch.allclose(ta, tf, atol=1e-6)
+        else:
+            assert (ta < tf - 1e-4).all()
