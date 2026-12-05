@@ -40,6 +40,36 @@ DEFAULT_BONES_SEED_CLIPS: tuple[str, ...] = (
     "221010/jog_arc_cw_loop_001__A045.csv",
 )
 
+# Curated pure stair-climbing UP clips from BONES-SEED (symmetric, hands-free, each paired with *_M.csv).
+STAIRS_UP_BONES_SEED_CLIPS: tuple[str, ...] = (
+    "230323/stairs_climbing_up_start_R_001__A300.csv",
+    "230323/stairs_climbing_up_start_R_002__A300.csv",
+    "230323/stairs_climbing_up_start_R_003__A300.csv",
+    "230323/stairs_climbing_up_start_R_101__A301.csv",
+    "230323/stairs_climbing_up_start_R_102__A301.csv",
+    "230323/stairs_climbing_up_start_R_103__A301.csv",
+    "230323/stairs_climbing_jog_up_start_R_001__A300.csv",
+    "230323/stairs_climbing_jog_up_start_R_002__A300.csv",
+    "230323/stairs_climbing_jog_up_start_R_003__A300.csv",
+    "230323/stairs_climbing_jog_up_start_R_101__A301.csv",
+    "230323/stairs_climbing_jog_up_start_R_102__A301.csv",
+    "230323/stairs_climbing_jog_up_start_R_103__A301.csv",
+)
+
+# Curated pure stair-climbing DOWN loop clips from BONES-SEED (symmetric, hands-free, each paired with *_M.csv).
+STAIRS_DOWN_BONES_SEED_CLIPS: tuple[str, ...] = (
+    "230323/stairs_climbing_down_loop_R_001__A300.csv",
+    "230323/stairs_climbing_down_loop_R_002__A300.csv",
+    "230323/stairs_climbing_down_loop_R_102__A301.csv",
+    "230323/stairs_climbing_down_loop_R_104__A301.csv",
+    "230323/stairs_climbing_jog_down_loop_R_001__A300.csv",
+    "230323/stairs_climbing_jog_down_loop_R_002__A300.csv",
+    "230323/stairs_climbing_jog_down_loop_R_003__A300.csv",
+    "230323/stairs_climbing_jog_down_loop_R_102__A301.csv",
+    "230323/stairs_climbing_jog_down_loop_R_103__A301.csv",
+    "230323/stairs_climbing_jog_down_loop_R_104__A301.csv",
+)
+
 
 def _trim_active_window(
     pos_m: np.ndarray,

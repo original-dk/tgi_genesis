@@ -247,7 +247,6 @@ class Trainer:
                 self.amp_frame_hist[:, -1] = f1
                 if ramp > 0.0:
                     acfg = self.amp_trainer.cfg
-                    style = self.amp_trainer.style_reward(self.amp_frame_hist)
                     cmd_t = transition["cmd"]
                     moving = ((cmd_t[..., :2].norm(dim=-1) + cmd_t[..., 2].abs()) > 0.05).float()
                     if acfg.gate == "track_shift":
@@ -258,8 +257,20 @@ class Trainer:
                         gate = moving
                     else:
                         gate = torch.ones_like(moving)
-                    tgate = self.mdp.amp_terrain_gate(ctx1, float(acfg.terrain_min), float(acfg.terrain_scale))
-                    styled = ramp * gate * tgate * style
+                    if self.amp_trainer.has_stair_experts:
+                        w_flat, w_up, w_down = self.mdp.amp_expert_weights(
+                            ctx1,
+                            float(acfg.terrain_min),
+                            float(acfg.terrain_scale),
+                            float(acfg.slope_threshold),
+                            float(acfg.slope_width),
+                        )
+                        routed_style = self.amp_trainer.style_reward_multi(self.amp_frame_hist, w_flat, w_up, w_down)
+                        styled = ramp * gate * routed_style
+                    else:
+                        style = self.amp_trainer.style_reward(self.amp_frame_hist)
+                        tgate = self.mdp.amp_terrain_gate(ctx1, float(acfg.terrain_min), float(acfg.terrain_scale))
+                        styled = ramp * gate * tgate * style
                     if float(acfg.lerp) > 0.0:
                         lerp = float(acfg.lerp)
                         task_r = (1.0 - lerp) * task_r

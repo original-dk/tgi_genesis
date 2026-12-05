@@ -28,6 +28,8 @@ NORM_CLIP = 10.0
 class AMPConfig:
     enabled: bool = False
     dataset_path: str = "data/amp_g1_wgan_locomotion.npz"
+    stairs_up_dataset_path: str | None = None
+    stairs_down_dataset_path: str | None = None
     frames: int = 10
     hidden: tuple[int, ...] = (1024, 512)
     w_style: float = 2.0
@@ -37,6 +39,8 @@ class AMPConfig:
     track_lo: float = 0.25
     terrain_min: float = 1.0
     terrain_scale: float = 0.05
+    slope_threshold: float = 0.06
+    slope_width: float = 0.03
     lr: float = 1e-4
     gp_weight: float = 10.0
     drift: float = 1e-3
@@ -138,6 +142,33 @@ class AMPTrainer:
         self.disc = WGANCritic(cfg.frames, AMP_FRAME_DIM, tuple(cfg.hidden)).to(device)
         self.opt = torch.optim.Adam(self.disc.parameters(), lr=cfg.lr, betas=(0.5, 0.9))
 
+        self.stairs_up: AMPTrainer | None = None
+        self.stairs_down: AMPTrainer | None = None
+        if cfg.stairs_up_dataset_path:
+            sub = AMPConfig(
+                **{
+                    **cfg.__dict__,
+                    "dataset_path": cfg.stairs_up_dataset_path,
+                    "stairs_up_dataset_path": None,
+                    "stairs_down_dataset_path": None,
+                }
+            )
+            self.stairs_up = AMPTrainer(sub, device)
+        if cfg.stairs_down_dataset_path:
+            sub = AMPConfig(
+                **{
+                    **cfg.__dict__,
+                    "dataset_path": cfg.stairs_down_dataset_path,
+                    "stairs_up_dataset_path": None,
+                    "stairs_down_dataset_path": None,
+                }
+            )
+            self.stairs_down = AMPTrainer(sub, device)
+
+    @property
+    def has_stair_experts(self) -> bool:
+        return self.stairs_up is not None or self.stairs_down is not None
+
     def ramp(self, iteration: int) -> float:
         if self.cfg.ramp_iters <= 0:
             return 1.0 if iteration >= self.cfg.delay_iters else 0.0
@@ -158,6 +189,42 @@ class AMPTrainer:
         with _freeze_params(self.disc):
             d = self.disc(windows)
             return self.style_from_scores(d)
+
+    def style_reward_multi(
+        self,
+        windows: torch.Tensor,
+        w_flat: torch.Tensor,
+        w_up: torch.Tensor,
+        w_down: torch.Tensor,
+    ) -> torch.Tensor:
+        """Terrain-routed differentiable style reward across flat, stairs-up, and stairs-down experts."""
+        total = w_flat * self.style_reward(windows)
+        if self.stairs_up is not None:
+            total = total + w_up * self.stairs_up.style_reward(windows)
+        if self.stairs_down is not None:
+            total = total + w_down * self.stairs_down.style_reward(windows)
+        return total
+
+    def update_multi(
+        self,
+        robot_windows: torch.Tensor,
+        w_flat: torch.Tensor,
+        w_up: torch.Tensor,
+        w_down: torch.Tensor,
+    ) -> dict[str, float]:
+        """Update flat, stairs-up, and stairs-down critics with their respective terrain-routed weights."""
+        out = self.update(robot_windows, w_flat)
+        if self.stairs_up is not None:
+            up_m = self.stairs_up.update(robot_windows, w_up)
+            out["amp_up_d_robot"] = up_m["amp_d_robot"]
+            out["amp_up_gp"] = up_m["amp_gp"]
+            out["amp_up_usable"] = up_m["amp_usable"]
+        if self.stairs_down is not None:
+            dn_m = self.stairs_down.update(robot_windows, w_down)
+            out["amp_down_d_robot"] = dn_m["amp_d_robot"]
+            out["amp_down_gp"] = dn_m["amp_gp"]
+            out["amp_down_usable"] = dn_m["amp_usable"]
+        return out
 
     def update(self, robot_windows: torch.Tensor, weights: torch.Tensor) -> dict[str, float]:
         """Run ``cfg.steps`` WGAN-GP critic updates on ``(B, frames, 76)`` robot windows with mask ``weights``."""
@@ -230,9 +297,18 @@ class AMPTrainer:
         }
 
     def state_dict(self) -> dict:
-        return {"disc": self.disc.state_dict(), "opt": self.opt.state_dict()}
+        out: dict = {"disc": self.disc.state_dict(), "opt": self.opt.state_dict()}
+        if self.stairs_up is not None:
+            out["stairs_up"] = self.stairs_up.state_dict()
+        if self.stairs_down is not None:
+            out["stairs_down"] = self.stairs_down.state_dict()
+        return out
 
     def load_state_dict(self, state: dict) -> None:
         self.disc.load_state_dict(state["disc"])
         if "opt" in state:
             self.opt.load_state_dict(state["opt"])
+        if self.stairs_up is not None and "stairs_up" in state:
+            self.stairs_up.load_state_dict(state["stairs_up"])
+        if self.stairs_down is not None and "stairs_down" in state:
+            self.stairs_down.load_state_dict(state["stairs_down"])

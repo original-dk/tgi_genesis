@@ -221,12 +221,22 @@ class TrainingUpdates:
         wt = ((windows["mask"][:, -1] > 0.5) & moving).float()
         with torch.no_grad():
             s_last = unflatten_state(windows["s1"][:, -1])
-            tgate = self.mdp.amp_terrain_gate(
-                {"tf": self.mdp.wm_terrain(s_last)}, float(cfg.terrain_min), float(cfg.terrain_scale)
-            )
-            wt = wt * tgate
+            tf_last = {"tf": self.mdp.wm_terrain(s_last)}
             feats = self.mdp.amp_frame(unflatten_state(windows["s1"]))  # (bs, F, 76)
-        out = self.amp_trainer.update(feats, wt)
+            if self.amp_trainer.has_stair_experts:
+                w_flat, w_up, w_down = self.mdp.amp_expert_weights(
+                    tf_last,
+                    float(cfg.terrain_min),
+                    float(cfg.terrain_scale),
+                    float(cfg.slope_threshold),
+                    float(cfg.slope_width),
+                )
+            else:
+                tgate = self.mdp.amp_terrain_gate(tf_last, float(cfg.terrain_min), float(cfg.terrain_scale))
+        if self.amp_trainer.has_stair_experts:
+            out = self.amp_trainer.update_multi(feats, wt * w_flat, wt * w_up, wt * w_down)
+        else:
+            out = self.amp_trainer.update(feats, wt * tgate)
         self.timer.record("amp")
         return out
 
@@ -309,7 +319,6 @@ class TrainingUpdates:
             seq = torch.cat((win0, imag_frames), dim=1)  # (B, F + H, 76)
             idx = torch.arange(1, horizon + 1, device=dev)[:, None] + torch.arange(F, device=dev)[None, :]
             wins = seq[:, idx]  # (B, H, F, 76)
-            style = self.amp_trainer.style_reward(wins).transpose(0, 1)  # (H, B) in (0, 1), BPTT through D!
             moving = ((cmd_all[..., :2].norm(dim=-1) + cmd_all[..., 2].abs()) > 0.05).float().view(horizon, batch_size)
             if acfg.gate == "track_shift":
                 r_lin = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
@@ -321,10 +330,26 @@ class TrainingUpdates:
                 gate = moving
             else:
                 gate = torch.ones_like(moving)
-            tgate = self.mdp.amp_terrain_gate(
-                ctx_all, float(acfg.terrain_min), float(acfg.terrain_scale)
-            ).view(horizon, batch_size)
-            styled = amp_ramp * gate * tgate * style
+            if self.amp_trainer.has_stair_experts:
+                w_flat, w_up, w_down = self.mdp.amp_expert_weights(
+                    ctx_all,
+                    float(acfg.terrain_min),
+                    float(acfg.terrain_scale),
+                    float(acfg.slope_threshold),
+                    float(acfg.slope_width),
+                )
+                w_flat = w_flat.view(horizon, batch_size).transpose(0, 1)
+                w_up = w_up.view(horizon, batch_size).transpose(0, 1)
+                w_down = w_down.view(horizon, batch_size).transpose(0, 1)
+                routed_style = self.amp_trainer.style_reward_multi(wins, w_flat, w_up, w_down).transpose(0, 1)
+                styled = amp_ramp * gate * routed_style
+                tgate = w_flat
+            else:
+                style = self.amp_trainer.style_reward(wins).transpose(0, 1)  # (H, B) in (0, 1), BPTT through D!
+                tgate = self.mdp.amp_terrain_gate(
+                    ctx_all, float(acfg.terrain_min), float(acfg.terrain_scale)
+                ).view(horizon, batch_size)
+                styled = amp_ramp * gate * tgate * style
             if float(acfg.lerp) > 0.0:
                 lerp = float(acfg.lerp)
                 r_amp = lerp * self.dt * styled

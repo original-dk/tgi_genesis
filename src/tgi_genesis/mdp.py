@@ -421,6 +421,35 @@ class MDP:
         relief = tf[..., 1 : 1 + nb].detach().std(dim=-1)
         return float(min_weight) + (1.0 - float(min_weight)) * torch.exp(-((relief / float(scale)) ** 2))
 
+    def amp_expert_weights(
+        self,
+        ctx: dict,
+        terrain_min: float = 0.35,
+        terrain_scale: float = 0.03,
+        slope_threshold: float = 0.06,
+        slope_width: float = 0.03,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Detached terrain routing weights ``(w_flat, w_up, w_down)`` for multi-expert AMP."""
+        tf = ctx["tf"]
+        nx, ny = self.terrain.BASE_X[2], self.terrain.BASE_Y[2]
+        nb = nx * ny
+        base_scan = tf[..., 1 : 1 + nb].detach().reshape(*tf.shape[:-1], nx, ny)
+        relief = base_scan.std(dim=(-2, -1))
+        if terrain_scale > 0.0:
+            flat_raw = torch.exp(-((relief / float(terrain_scale)) ** 2))
+        else:
+            flat_raw = torch.ones_like(relief)
+        non_flat = 1.0 - flat_raw
+        front_dz = base_scan[..., 4:, :].mean(dim=(-2, -1)) - base_scan[..., :3, :].mean(dim=(-2, -1))
+        up_act = torch.sigmoid((front_dz - float(slope_threshold)) / float(slope_width))
+        down_act = torch.sigmoid((-front_dz - float(slope_threshold)) / float(slope_width))
+        w_up = non_flat * up_act
+        w_down = non_flat * down_act
+        rem = (1.0 - w_up - w_down).clamp(min=0.0)
+        t_min = float(terrain_min)
+        w_flat = rem * (t_min + (1.0 - t_min) * flat_raw)
+        return w_flat, w_up, w_down
+
     def reward_components(
         self,
         state: tuple[torch.Tensor, ...],

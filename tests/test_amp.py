@@ -297,3 +297,77 @@ def test_terrain_adaptive_clearance_flat_vs_rough():
             assert torch.allclose(ta, tf, atol=1e-6)
         else:
             assert (ta < tf - 1e-4).all()
+
+
+def test_stair_datasets_and_multi_expert_amp_routing():
+    up_path = REPO_ROOT / "data" / "amp_g1_wgan_stairs_up.npz"
+    dn_path = REPO_ROOT / "data" / "amp_g1_wgan_stairs_down.npz"
+    assert up_path.exists() and dn_path.exists()
+
+    for p in (up_path, dn_path):
+        ds = AMPMotionDataset(p, window=10, device=torch.device("cpu"))
+        assert ds.frame_dim == AMP_FRAME_DIM == 76
+        wins = ds.sample(32)
+        assert wins.shape == (32, 10, 76) and torch.isfinite(wins).all()
+        g_b = wins[..., 2 * NUM_JOINTS + 3 : 2 * NUM_JOINTS + 6]
+        assert torch.allclose(g_b.norm(dim=-1), torch.ones(32, 10), atol=1e-2)
+
+    # Test routing weights: flat -> D_flat, ascending stairs -> D_stairs_up, descending stairs -> D_stairs_down
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    # x in [-5, 10]: flat on [-5, 0], up stairs on [0, 5], down stairs on [5, 10]
+    h = torch.zeros(150, 40)
+    for ix in range(50, 100):
+        h[ix, :] = 0.20 * ((ix - 50) // 4)
+    peak = float(h[99, 0])
+    for ix in range(100, 150):
+        h[ix, :] = peak - 0.20 * ((ix - 100) // 4)
+    hm = HeightMap(h, (-5.0, -2.0), 0.1)
+    hm.build_support_field()
+    hm.build_edge_field()
+    mdp = MDP(
+        kin,
+        TerrainFeatures(hm, dev),
+        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
+        G1_JOINT_NAMES,
+        lo,
+        hi,
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+    )
+
+    s = list(_random_state(3))
+    s[0] = torch.tensor([[-3.0, 0.0, 0.78], [2.0, 0.0, 1.78], [7.0, 0.0, 1.78]])
+    wf, wu, wd = mdp.amp_expert_weights(mdp.context(tuple(s)))
+    # Flat: 100% flat, 0% stairs
+    assert float(wf[0]) > 0.999 and float(wu[0]) < 1e-4 and float(wd[0]) < 1e-4
+    # Ascending stairs: > 90% stairs_up
+    assert float(wu[1]) > 0.90 and float(wd[1]) < 0.05 and float(wf[1]) < 0.05
+    # Descending stairs: > 90% stairs_down
+    assert float(wd[2]) > 0.90 and float(wu[2]) < 0.05 and float(wf[2]) < 0.05
+
+    # Multi-expert update + BPTT + backward-compatible resume from single-expert checkpoint
+    cfg = AMPConfig(
+        enabled=True,
+        dataset_path=str(DATASET_PATH),
+        stairs_up_dataset_path=str(up_path),
+        stairs_down_dataset_path=str(dn_path),
+        frames=4,
+        hidden=(64, 32),
+        style_scale=15.0,
+        batch_size=32,
+        steps=1,
+    )
+    trainer = AMPTrainer(cfg, dev)
+    assert trainer.has_stair_experts
+    rob = torch.randn(32, 4, AMP_FRAME_DIM)
+    m = trainer.update_multi(rob, torch.ones(32), torch.ones(32), torch.ones(32))
+    assert "amp_up_d_robot" in m and "amp_down_d_robot" in m
+    wins = torch.randn(8, 4, AMP_FRAME_DIM, requires_grad=True)
+    r = trainer.style_reward_multi(wins, torch.full((8,), 0.2), torch.full((8,), 0.5), torch.full((8,), 0.3))
+    r.mean().backward()
+    assert wins.grad is not None and wins.grad.abs().sum() > 0
+
+    # Loading a legacy single-expert state_dict (no stairs_up/down keys) must succeed cleanly
+    legacy_sd = {"disc": trainer.disc.state_dict(), "opt": trainer.opt.state_dict()}
+    trainer.load_state_dict(legacy_sd)
