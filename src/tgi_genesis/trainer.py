@@ -253,7 +253,8 @@ class Trainer:
                         gate = moving
                     else:
                         gate = torch.ones_like(moving)
-                    styled = ramp * gate * style
+                    tgate = self.mdp.amp_terrain_gate(ctx1, float(acfg.terrain_min), float(acfg.terrain_scale))
+                    styled = ramp * gate * tgate * style
                     if float(acfg.lerp) > 0.0:
                         lerp = float(acfg.lerp)
                         task_r = (1.0 - lerp) * task_r
@@ -395,6 +396,7 @@ class Trainer:
                 )
                 if self.amp_trainer is not None:
                     metrics["amp_r_style"] = float(self.updates.last_amp_r_style)
+                    metrics["amp_tgate"] = float(self.updates.last_amp_tgate)
 
             f_err, fz_err, imp_sim, imp_wm = self.updates.last_force_stats.tolist()
             metrics.update(f_err_n=f_err, fz_err_n=fz_err, impact_sim=imp_sim, impact_wm=imp_wm)

@@ -410,6 +410,15 @@ class MDP:
         v_b = mv3(base_rot_mat_w.transpose(-1, -2), base_lin_vel_w)
         return torch.exp(-((command[..., :2] - v_b[..., :2]) ** 2).sum(-1) / self.cfg.std_lin**2)
 
+    def amp_terrain_gate(self, ctx: dict, min_weight: float = 1.0, scale: float = 0.05) -> torch.Tensor:
+        """Detached terrain gate in [min_weight, 1.0]: 1.0 on flat ground, decays on stairs/rough/gaps."""
+        tf = ctx["tf"]
+        if min_weight >= 1.0 or scale <= 0.0:
+            return torch.ones_like(tf[..., 0])
+        nb = self.terrain.base_grid.shape[0]
+        relief = tf[..., 1 : 1 + nb].detach().std(dim=-1)
+        return float(min_weight) + (1.0 - float(min_weight)) * torch.exp(-((relief / float(scale)) ** 2))
+
     def reward_components(
         self,
         state: tuple[torch.Tensor, ...],

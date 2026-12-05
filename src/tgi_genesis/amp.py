@@ -35,6 +35,8 @@ class AMPConfig:
     style_scale: float = 5.0
     gate: str = "track_shift"
     track_lo: float = 0.25
+    terrain_min: float = 1.0
+    terrain_scale: float = 0.05
     lr: float = 1e-4
     gp_weight: float = 10.0
     drift: float = 1e-3

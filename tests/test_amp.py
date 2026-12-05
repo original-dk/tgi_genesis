@@ -158,6 +158,69 @@ def test_trainer_with_wgan_amp_end_to_end(tmp_path):
     assert "amp_prior" in state
     lines = (tmp_path / "run_wgan" / "metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
     last_m = json.loads(lines[-1])
-    for key in ("amp_loss", "amp_gp", "amp_d_demo", "amp_d_robot", "amp_ramp", "amp_r_style", "task_sim_r", "reg_sim_r", "style_sim_r"):
+    for key in (
+        "amp_loss",
+        "amp_gp",
+        "amp_d_demo",
+        "amp_d_robot",
+        "amp_ramp",
+        "amp_r_style",
+        "amp_tgate",
+        "task_sim_r",
+        "reg_sim_r",
+        "style_sim_r",
+    ):
         assert key in last_m, f"Missing {key}"
     assert abs(last_m["sim_r"] - (last_m["task_sim_r"] + last_m["reg_sim_r"] + last_m["style_sim_r"])) < 1e-4
+
+
+def test_amp_terrain_gate_flat_vs_stairs():
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    # Build a heightmap that is flat on x < 0 and 20cm stairs on x >= 0
+    h = torch.zeros(100, 40)
+    for ix in range(50, 100):
+        step_idx = (ix - 50) // 4
+        h[ix, :] = 0.20 * step_idx
+    hm = HeightMap(h, (-5.0, -2.0), 0.1)
+    hm.build_support_field()
+    hm.build_edge_field()
+    mdp = MDP(
+        kin,
+        TerrainFeatures(hm, dev),
+        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
+        G1_JOINT_NAMES,
+        lo,
+        hi,
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+    )
+
+    s_flat = list(_random_state(2))
+    s_flat[0] = torch.tensor([[-3.0, 0.0, 0.78], [-2.5, 0.0, 0.78]])
+    g_flat = mdp.amp_terrain_gate(mdp.context(tuple(s_flat)), min_weight=0.25, scale=0.05)
+    assert torch.allclose(g_flat, torch.ones_like(g_flat), atol=1e-5)
+
+    s_stairs = list(_random_state(2))
+    s_stairs[0] = torch.tensor([[1.0, 0.0, 1.38], [1.5, 0.0, 1.58]])
+    g_stairs = mdp.amp_terrain_gate(mdp.context(tuple(s_stairs)), min_weight=0.25, scale=0.05)
+    assert (g_stairs < 0.30).all() and (g_stairs >= 0.25).all()
+
+    # Disabled mode (min_weight=1.0) is an exact no-op
+    g_off = mdp.amp_terrain_gate(mdp.context(tuple(s_stairs)), min_weight=1.0, scale=0.05)
+    assert torch.allclose(g_off, torch.ones_like(g_off))
+
+
+def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
+    ckpt_path = tmp_path / "old.pt"
+    old_cfg = json.loads((REPO_ROOT / "config_amp.json").read_text(encoding="utf-8"))
+    old_cfg["reward"]["w_torso_roll"] = -2.0
+    old_cfg["amp_prior"]["terrain_min"] = 1.0
+    torch.save({"config": old_cfg}, ckpt_path)
+
+    cfg = load_config(REPO_ROOT / "config_amp.json", resume=str(ckpt_path), restore_training_config=True)
+    assert cfg.reward["w_torso_roll"] == -10.0
+    assert cfg.reward["w_edge"] == -1.5
+    assert cfg.reward["w_clearance"] == -3.0
+    assert cfg.amp_prior["terrain_min"] == 0.25
+    assert cfg.amp_prior["terrain_scale"] == 0.05

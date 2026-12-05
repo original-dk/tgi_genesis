@@ -59,6 +59,7 @@ class TrainingUpdates:
         self.last_sym_loss = torch.zeros((), device=self.device)
         self.last_event_share = torch.zeros((), device=self.device)
         self.last_amp_r_style = torch.zeros((), device=self.device)
+        self.last_amp_tgate = torch.ones((), device=self.device)
 
         if self.device.type == "cuda":
             if config.compile_world_model:
@@ -315,7 +316,10 @@ class TrainingUpdates:
                 gate = moving
             else:
                 gate = torch.ones_like(moving)
-            styled = amp_ramp * gate * style
+            tgate = self.mdp.amp_terrain_gate(
+                ctx_all, float(acfg.terrain_min), float(acfg.terrain_scale)
+            ).view(horizon, batch_size)
+            styled = amp_ramp * gate * tgate * style
             if float(acfg.lerp) > 0.0:
                 lerp = float(acfg.lerp)
                 r_amp = lerp * self.dt * styled
@@ -324,8 +328,10 @@ class TrainingUpdates:
                 r_amp = float(acfg.w_style) * self.dt * styled
                 rewards = rewards + r_amp
             self.last_amp_r_style = (r_amp.detach() / self.dt).mean()
+            self.last_amp_tgate = tgate.detach().mean()
         else:
             self.last_amp_r_style = torch.zeros((), device=dev)
+            self.last_amp_tgate = torch.ones((), device=dev)
         dones = dones.view(horizon, batch_size)
         alive = torch.cumprod(1.0 - dones, dim=0)
         survival_weights = torch.cat((torch.ones(1, batch_size, device=dev), alive[:-1]), dim=0)
