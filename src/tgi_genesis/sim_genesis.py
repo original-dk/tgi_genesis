@@ -571,8 +571,16 @@ class GenesisLocoSim:
         self.push_timer[ids] = 0.0
         self.next_push[ids] = self._sample_push_time(ids.numel())
 
+    def _error_envs_mask(self) -> torch.Tensor:
+        solver = getattr(self.scene, "rigid_solver", None)
+        if solver is None or not hasattr(solver, "get_error_envs_mask"):
+            return torch.zeros(self.N, dtype=torch.bool, device=self.device)
+        return solver.get_error_envs_mask().to(device=self.device, dtype=torch.bool)
+
     def step(self, action_mj: torch.Tensor) -> dict[str, torch.Tensor]:
         """Advance one control step (4 physics substeps) with actions in MJCF joint order."""
+        import genesis as gs
+
         s = self.flat_state()
         cmd = self.command()
         xi = self.xi()
@@ -583,12 +591,30 @@ class GenesisLocoSim:
         target = self.default_q + self.action_scale * action_mj
         prev_target = self.prev_target
         foot_force_acc = torch.zeros(self.N, 2, 3, device=self.device)
+        err_term = torch.zeros(self.N, dtype=torch.bool, device=self.device)
         for substep in range(self.decimation):
             sub_target = delayed_position_target(target, prev_target, self.lag, substep)
             self.robot.control_dofs_position(sub_target, self.joint_dof_indices)
-            self.scene.step()
+            try:
+                self.scene.step()
+            except gs.GenesisException as exc:
+                msg = str(exc).lower()
+                if "not finite" not in msg and "nan" not in msg:
+                    raise
+                err_mask = self._error_envs_mask()
+                err_ids = err_mask.nonzero(as_tuple=False).squeeze(-1)
+                if err_ids.numel() == 0:
+                    raise
+                err_term |= err_mask
+                print(
+                    f"[sim_genesis] Recovered {int(err_ids.numel())}/{self.N} env(s) from Genesis non-finite contact.",
+                    flush=True,
+                )
+                self.reset_envs(err_ids, record_sgs=False)
+                self.robot.control_dofs_position(sub_target, self.joint_dof_indices)
+                self.scene.step()
             net_forces = self.robot.get_links_net_contact_force()
-            foot_force_acc += net_forces[:, self.foot_link_indices, :]
+            foot_force_acc += torch.nan_to_num(net_forces[:, self.foot_link_indices, :], nan=0.0, posinf=0.0, neginf=0.0)
         self.prev_target = target.clone()
         self.last_foot_forces = foot_force_acc / float(self.decimation)
 
@@ -596,10 +622,13 @@ class GenesisLocoSim:
         c1 = self.foot_contact()
         f1 = self.foot_forces()
 
-        # Terminations: bad orientation, NaN state, extra terrain terminations (hole margin / lava)
+        # Terminations: bad orientation, NaN state, Genesis per-env errno, extra terrain terminations (hole margin / lava)
+        err_mask = self._error_envs_mask()
+        nan_state = (~torch.isfinite(s1).all(dim=-1)) | err_mask | err_term
+        if nan_state.any():
+            s1 = torch.nan_to_num(s1, nan=0.0, posinf=0.0, neginf=0.0)
         state_next = unflatten_state(s1)
         bad_orientation = state_next[1][..., 2, 2] < math.cos(self.term_angle)
-        nan_state = ~torch.isfinite(s1).all(dim=-1)
         term = bad_orientation | nan_state
         if self.extra_termination is not None:
             term = term | self.extra_termination(state_next)
