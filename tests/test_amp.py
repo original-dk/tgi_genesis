@@ -224,11 +224,13 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     cfg = load_config(REPO_ROOT / "config_amp.json", resume=str(ckpt_path), restore_training_config=True)
     assert cfg.reward["w_torso_roll"] == -10.0
     assert cfg.reward["w_edge"] == -1.5
-    assert cfg.reward["w_clearance"] == -5.0
-    assert cfg.reward["clearance_relief_gain"] == 1.5
-    assert cfg.reward["clearance_max_extra"] == 0.08
-    assert cfg.amp_prior["terrain_min"] == 0.15
-    assert cfg.amp_prior["terrain_scale"] == 0.02
+    assert cfg.reward["w_clearance"] == -4.0
+    assert cfg.reward["clearance_target"] == 0.04
+    assert cfg.reward["clearance_relief_gain"] == 2.5
+    assert cfg.reward["clearance_max_extra"] == 0.13
+    assert cfg.amp_prior["style_scale"] == 15.0
+    assert cfg.amp_prior["terrain_min"] == 0.35
+    assert cfg.amp_prior["terrain_scale"] == 0.03
 
 
 def test_terrain_adaptive_clearance_flat_vs_rough():

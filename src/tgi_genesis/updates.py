@@ -220,6 +220,11 @@ class TrainingUpdates:
         moving = (cmd_last[..., :2].norm(dim=-1) + cmd_last[..., 2].abs()) > 0.05
         wt = ((windows["mask"][:, -1] > 0.5) & moving).float()
         with torch.no_grad():
+            s_last = unflatten_state(windows["s1"][:, -1])
+            tgate = self.mdp.amp_terrain_gate(
+                {"tf": self.mdp.wm_terrain(s_last)}, float(cfg.terrain_min), float(cfg.terrain_scale)
+            )
+            wt = wt * tgate
             feats = self.mdp.amp_frame(unflatten_state(windows["s1"]))  # (bs, F, 76)
         out = self.amp_trainer.update(feats, wt)
         self.timer.record("amp")
