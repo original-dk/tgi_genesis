@@ -29,6 +29,7 @@ from .kinematics import G1Kinematics
 from .mdp import MDP, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
 from .optimizers import MuonAdam, cosine_lr, make_optimizer, set_lr
 from .policy import Critic, Policy
+from .rotations import mv3
 from .sim_genesis import GenesisLocoSim
 from .updates import TrainingUpdates
 from .world_model import ImpulseWorldModel
@@ -163,6 +164,10 @@ class Trainer:
         self.sim_reg_sum = torch.zeros((), device=self.device)
         self.sim_style_sum = torch.zeros((), device=self.device)
         self.sim_reward_count = 0
+        self.trip_count_sum = torch.zeros((), device=self.device)
+        self.trip_sev_sum = torch.zeros((), device=self.device)
+        self.edge_count_sum = torch.zeros((), device=self.device)
+        self.trip_moving_sum = torch.zeros((), device=self.device)
         self.ep_return_window: list[float] = []
         self.ep_len_window: list[float] = []
         self.term_count_window = 0
@@ -273,6 +278,23 @@ class Trainer:
             self.sim_style_sum.add_(style_r.sum())
             self.sim_reward_count += sim_r.numel()
             self.sim.ep_ret.add_(sim_r)
+
+            cmd_xy = transition["cmd"][..., :2]
+            cmd_spd = cmd_xy.norm(dim=-1)
+            trip_valid = (cmd_spd > 0.2) & (transition["ep_step"] > 1) & (~transition["term"])
+            v0_b = mv3(s0[1].transpose(-1, -2), s0[2])
+            v1_b = mv3(s1[1].transpose(-1, -2), s1[2])
+            a_xy = (v1_b[..., :2] - v0_b[..., :2]) / self.sim.dt
+            a_ang = ((s1[3] - s0[3]) / self.sim.dt).norm(dim=-1)
+            u_cmd = cmd_xy / cmd_spd.clamp(min=1e-6).unsqueeze(-1)
+            a_decel = -(a_xy * u_cmd).sum(dim=-1)
+            tripped = (a_decel > 10.0) | ((a_xy.norm(dim=-1) > 12.0) & (a_ang > 80.0))
+            edge_hit = (transition["c1"] * ctx1["edge"]).sum(dim=-1) > 0.3
+            tv_f = trip_valid.float()
+            self.trip_count_sum.add_((tripped & trip_valid).float().sum())
+            self.trip_sev_sum.add_((torch.relu(a_decel - 8.0) * tv_f).sum())
+            self.edge_count_sum.add_((edge_hit & trip_valid).float().sum())
+            self.trip_moving_sum.add_(tv_f.sum())
 
             if wm.input_normalizer.count < wm.input_normalizer.max_count:
                 wm.input_normalizer.update(
@@ -417,12 +439,20 @@ class Trainer:
                     sum(self.ep_len_window) / len(self.ep_len_window) if self.ep_len_window else 0.0
                 )
                 metrics["term_rate"] = self.term_count_window / max(self.step_count_window, 1)
+                trip_denom = max(float(self.trip_moving_sum), 1.0)
+                metrics["trip_rate"] = float(self.trip_count_sum) / trip_denom
+                metrics["trip_sev"] = float(self.trip_sev_sum) / trip_denom
+                metrics["edge_rate"] = float(self.edge_count_sum) / trip_denom
                 metrics["mean_level"] = float(self.sim.terrain_levels.float().mean())
                 self.sim_reward_sum.zero_()
                 self.sim_task_sum.zero_()
                 self.sim_reg_sum.zero_()
                 self.sim_style_sum.zero_()
                 self.sim_reward_count = 0
+                self.trip_count_sum.zero_()
+                self.trip_sev_sum.zero_()
+                self.edge_count_sum.zero_()
+                self.trip_moving_sum.zero_()
                 self.ep_return_window.clear()
                 self.ep_len_window.clear()
                 self.term_count_window = 0
@@ -434,7 +464,7 @@ class Trainer:
                 metrics.update(self.sim.sgs_stats())
                 metrics.update(self.updates.timer.report())
                 formatted = ", ".join(
-                    f'"{k}": {v:.{4 if "loss" in k else 3}f}' if isinstance(v, float) else f'"{k}": {v}'
+                    f'"{k}": {v:.{4 if ("loss" in k or "rate" in k) else 3}f}' if isinstance(v, float) else f'"{k}": {v}'
                     for k, v in metrics.items()
                 )
                 print(f"{{{formatted}}}", flush=True)

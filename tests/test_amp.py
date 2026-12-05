@@ -169,6 +169,9 @@ def test_trainer_with_wgan_amp_end_to_end(tmp_path):
         "task_sim_r",
         "reg_sim_r",
         "style_sim_r",
+        "trip_rate",
+        "trip_sev",
+        "edge_rate",
     ):
         assert key in last_m, f"Missing {key}"
     assert abs(last_m["sim_r"] - (last_m["task_sim_r"] + last_m["reg_sim_r"] + last_m["style_sim_r"])) < 1e-4
