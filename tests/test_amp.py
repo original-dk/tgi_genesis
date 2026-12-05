@@ -222,7 +222,9 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     torch.save({"config": old_cfg}, ckpt_path)
 
     cfg = load_config(REPO_ROOT / "config_amp.json", resume=str(ckpt_path), restore_training_config=True)
-    assert cfg.reward["w_torso_roll"] == -10.0
+    assert cfg.reward["w_torso_roll"] == -5.0
+    assert cfg.reward["w_torso_roll_rate"] == -0.25
+    assert cfg.reward["w_dev_waist"] == -0.15
     assert cfg.reward["w_edge"] == -1.5
     assert cfg.reward["w_clearance"] == -3.0
     assert cfg.reward["clearance_target"] == 0.04
