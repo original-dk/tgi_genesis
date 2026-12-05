@@ -125,7 +125,7 @@
 
   "reward": {
     "w_impact": -1.0,
-    "impact_n": 450.0,
+    "impact_n": 360.0,
     "w_lin": 2.0,
     "std_lin": 0.5,
     "w_ang": 2.0,
@@ -135,10 +135,8 @@
     "w_pose": 2.5,
     "w_limits": -1.0,
     "w_action_rate": -0.1,
-    "w_clearance": -4.0,
+    "w_clearance": -3.0,
     "clearance_target": 0.04,
-    "clearance_relief_gain": 2.5,
-    "clearance_max_extra": 0.13,
     "w_slip": -0.1,
     "w_body_ang_vel": -0.05,
     "w_gait": 0.25,

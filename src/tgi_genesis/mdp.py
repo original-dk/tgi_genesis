@@ -52,8 +52,6 @@ class RewardConfig:
     w_action_rate: float = -0.1
     w_clearance: float = -2.0
     clearance_target: float = 0.1
-    clearance_relief_gain: float = 0.0
-    clearance_max_extra: float = 0.08
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
@@ -297,6 +295,7 @@ class MDP:
         self.m_arms = _mask(r".*_(shoulder_.*|elbow|wrist_.*)_joint")
         self.m_arm_side = _mask(r".*_shoulder_(roll|yaw)_joint")
         self.m_waist_roll = _mask(r"waist_roll_joint")
+        self.ahead_dist = torch.tensor((0.06, 0.10, 0.14, 0.18), device=device)
 
         self.default_q_isaac = self.jmap.to_isaac(default_q)
         self.pose_std = {
@@ -334,6 +333,12 @@ class MDP:
         sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * g[:, 0] + foot_rot_w[..., 2, 1:2] * g[:, 1]
         gap = sole_z - heights
         ctx["gap_min"] = gap.gather(-1, gap.detach().argmin(-1, keepdim=True)).squeeze(-1)
+        vxy = foot_vel_w[..., :2]
+        u_xy = (vxy / torch.sqrt((vxy**2).sum(-1, keepdim=True) + 1e-6)).detach()
+        ahead_pts = foot_pos_w[..., None, :2] + u_xy.unsqueeze(-2) * self.ahead_dist[:, None]
+        h_all = torch.cat((heights, terrain.hm.query(ahead_pts)), dim=-1)
+        h_front = h_all.gather(-1, h_all.detach().argmax(-1, keepdim=True)).squeeze(-1)
+        ctx["front_gap"] = foot_pos_w[..., 2] - h_front
         ctx["flat"] = ((gap - gap.mean(-1, keepdim=True)).clamp(-0.05, 0.05) ** 2).mean(-1)
         ctx["edge"] = terrain.hm.query_edge(pts).mean(-1)
         return ctx
@@ -491,14 +496,7 @@ class MDP:
         r_action_rate = ((action - last_action) ** 2).sum(-1)
 
         foot_vxy = foot_vel_w[..., :2].norm(dim=-1)
-        if cf.clearance_relief_gain > 0.0:
-            nb = self.terrain.base_grid.shape[0]
-            relief = ctx["tf"][..., 1 : 1 + nb].detach().std(dim=-1)
-            clear_target = cf.clearance_target + (cf.clearance_relief_gain * relief).clamp(0.0, cf.clearance_max_extra)
-            clear_target = clear_target.unsqueeze(-1)
-        else:
-            clear_target = cf.clearance_target
-        r_clearance = (torch.relu(clear_target - ctx["gap_min"]) * foot_vxy).sum(-1) * active
+        r_clearance = (torch.relu(cf.clearance_target - ctx["front_gap"]) * foot_vxy).sum(-1) * active
         r_slip = ((foot_vel_w[..., :2] ** 2).sum(-1) * contact).sum(-1) * active
         r_bav = (base_ang_vel_w[..., :2] ** 2).sum(-1)
 
