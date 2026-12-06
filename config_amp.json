@@ -113,6 +113,7 @@
     "terrain_scale": 0.03,
     "slope_threshold": 0.06,
     "slope_width": 0.03,
+    "stairs_down_weight": 0.25,
     "lr": 0.0001,
     "gp_weight": 10.0,
     "drift": 0.001,

@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 import mujoco
@@ -488,9 +488,9 @@ def run_play(
         kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), joint_names, device)
         lo, hi = kin.soft_joint_limits(0.9)
         action_scale = torch.full((NUM_JOINTS,), ACTION_SCALE, device=device)
-        mdp = MDP(
-            kin, TerrainFeatures(hm, device), default_q, joint_names, lo, hi, action_scale, RewardConfig(**saved_cfg["reward"])
-        )
+        valid_rfields = {f.name for f in fields(RewardConfig)}
+        reward_cfg = RewardConfig(**{k: v for k, v in saved_cfg["reward"].items() if k in valid_rfields})
+        mdp = MDP(kin, TerrainFeatures(hm, device), default_q, joint_names, lo, hi, action_scale, reward_cfg)
 
         xi = torch.zeros(1, XI_DIM, device=device)
         xi[:, 0] = 1.0

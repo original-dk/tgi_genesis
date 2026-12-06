@@ -41,6 +41,7 @@ class AMPConfig:
     terrain_scale: float = 0.05
     slope_threshold: float = 0.06
     slope_width: float = 0.03
+    stairs_down_weight: float = 1.0
     lr: float = 1e-4
     gp_weight: float = 10.0
     drift: float = 1e-3
@@ -202,7 +203,7 @@ class AMPTrainer:
         if self.stairs_up is not None:
             total = total + w_up * self.stairs_up.style_reward(windows)
         if self.stairs_down is not None:
-            total = total + w_down * self.stairs_down.style_reward(windows)
+            total = total + (float(self.cfg.stairs_down_weight) * w_down) * self.stairs_down.style_reward(windows)
         return total
 
     def update_multi(

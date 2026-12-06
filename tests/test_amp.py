@@ -232,6 +232,7 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["clearance_target"] == 0.1
     assert cfg.reward["impact_n"] == 360.0
     assert cfg.reward["impact_n_down"] == 450.0
+    assert cfg.amp_prior["stairs_down_weight"] == 0.25
     assert cfg.terrain["stones_share"] == 0.4
     assert cfg.amp_prior["style_scale"] == 15.0
     assert cfg.amp_prior["terrain_min"] == 0.35
