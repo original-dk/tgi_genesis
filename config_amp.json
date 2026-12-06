@@ -125,7 +125,8 @@
 
   "reward": {
     "w_impact": -1.0,
-    "impact_n": 450.0,
+    "impact_n": 360.0,
+    "impact_n_down": 450.0,
     "w_lin": 2.0,
     "std_lin": 0.5,
     "w_ang": 2.0,

@@ -41,6 +41,7 @@ INV_DIM = 6 + 3 + 3 + NUM_JOINTS + NUM_JOINTS  # tilt(6) + v_b(3) + w_b(3) + q(2
 class RewardConfig:
     w_impact: float = -1.0
     impact_n: float = 450.0
+    impact_n_down: float = 450.0
     w_lin: float = 2.0
     std_lin: float = math.sqrt(0.25)
     w_ang: float = 2.0
@@ -518,7 +519,12 @@ class MDP:
         r_overspeed = torch.relu(speed_b - command[..., :2].detach().norm(dim=-1) - 0.1) ** 2
         r_torso_roll = g_torso[..., 1] ** 2
         r_torso_roll_rate = (w_b[..., 0] + (joint_vel * self.m_waist_roll).sum(-1)) ** 2
-        r_impact = (torch.relu(ctx["ff"] - cf.impact_n) / 100.0).sum(-1)
+        if cf.impact_n_down > cf.impact_n:
+            _, _, w_down = self.amp_expert_weights(ctx)
+            impact_thresh = (cf.impact_n + (cf.impact_n_down - cf.impact_n) * w_down).unsqueeze(-1)
+        else:
+            impact_thresh = cf.impact_n
+        r_impact = (torch.relu(ctx["ff"] - impact_thresh) / 100.0).sum(-1)
 
         task = (
             cf.w_lin * r_lin
