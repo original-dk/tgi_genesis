@@ -441,8 +441,10 @@ class MDP:
         front_dz = base_scan[..., 4:, :].mean(dim=(-2, -1)) - base_scan[..., :3, :].mean(dim=(-2, -1))
         up_act = torch.sigmoid((front_dz - float(slope_threshold)) / float(slope_width))
         down_act = torch.sigmoid((-front_dz - float(slope_threshold)) / float(slope_width))
+        # Exclude deep stepping-stone / gap pits (base_scan min <= -0.8 m) from D_stairs_down
+        no_pit = torch.sigmoid((base_scan.amin(dim=(-2, -1)) + 0.65) / 0.05)
         w_up = non_flat * up_act
-        w_down = non_flat * down_act
+        w_down = non_flat * down_act * no_pit
         rem = (1.0 - w_up - w_down).clamp(min=0.0)
         t_min = float(terrain_min)
         w_flat = rem * (t_min + (1.0 - t_min) * flat_raw)

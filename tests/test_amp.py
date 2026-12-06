@@ -247,17 +247,20 @@ def test_stair_datasets_and_multi_expert_amp_routing():
         g_b = wins[..., 2 * NUM_JOINTS + 3 : 2 * NUM_JOINTS + 6]
         assert torch.allclose(g_b.norm(dim=-1), torch.ones(32, 10), atol=1e-2)
 
-    # Test routing weights: flat -> D_flat, ascending stairs -> D_stairs_up, descending stairs -> D_stairs_down
+    # Test routing weights: flat -> D_flat, ascending stairs -> D_stairs_up, descending stairs -> D_stairs_down,
+    # and deep stepping-stone pit (-1.0 m) -> excluded from D_stairs_down!
     dev = torch.device("cpu")
     kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
     lo, hi = kin.soft_joint_limits(0.9)
-    # x in [-5, 10]: flat on [-5, 0], up stairs on [0, 5], down stairs on [5, 10]
-    h = torch.zeros(150, 40)
+    # x in [-5, 14]: flat on [-5, 0], up stairs on [0, 5], down stairs on [5, 10], deep pit on [10.4, 14]
+    h = torch.zeros(190, 40)
     for ix in range(50, 100):
-        h[ix, :] = 0.20 * ((ix - 50) // 4)
+        h[ix, :] = 0.18 * ((ix - 50) // 4)
     peak = float(h[99, 0])
     for ix in range(100, 150):
-        h[ix, :] = peak - 0.20 * ((ix - 100) // 4)
+        h[ix, :] = peak - 0.18 * ((ix - 100) // 4)
+    h[150:155, :] = 0.0
+    h[155:, :] = -1.0
     hm = HeightMap(h, (-5.0, -2.0), 0.1)
     hm.build_support_field()
     hm.build_edge_field()
@@ -271,8 +274,8 @@ def test_stair_datasets_and_multi_expert_amp_routing():
         torch.full((NUM_JOINTS,), ACTION_SCALE),
     )
 
-    s = list(_random_state(3))
-    s[0] = torch.tensor([[-3.0, 0.0, 0.78], [2.0, 0.0, 1.78], [7.0, 0.0, 1.78]])
+    s = list(_random_state(4))
+    s[0] = torch.tensor([[-3.0, 0.0, 0.78], [2.0, 0.0, 1.68], [7.0, 0.0, 1.68], [10.2, 0.0, 0.78]])
     wf, wu, wd = mdp.amp_expert_weights(mdp.context(tuple(s)))
     # Flat: 100% flat, 0% stairs
     assert float(wf[0]) > 0.999 and float(wu[0]) < 1e-4 and float(wd[0]) < 1e-4
@@ -280,6 +283,8 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     assert float(wu[1]) > 0.90 and float(wd[1]) < 0.05 and float(wf[1]) < 0.05
     # Descending stairs: > 90% stairs_down
     assert float(wd[2]) > 0.90 and float(wu[2]) < 0.05 and float(wf[2]) < 0.05
+    # Deep pit (-1.0m ahead): excluded from D_stairs_down!
+    assert float(wd[3]) < 0.05 and float(wu[3]) < 0.05
 
     # Multi-expert update + BPTT + backward-compatible resume from single-expert checkpoint
     cfg = AMPConfig(
