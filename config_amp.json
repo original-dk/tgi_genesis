@@ -42,7 +42,7 @@
     "num_rows": 10,
     "num_cols": 20,
     "hm_res": 0.04,
-    "stones_share": 0.4,
+    "stones_share": 0.6,
     "pit_step": 0.05,
     "field_window": 0.5,
     "field_hole": 0.25,
