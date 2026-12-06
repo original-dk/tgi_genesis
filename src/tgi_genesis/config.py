@@ -62,6 +62,7 @@ def load_config(path: str | Path = "config.json", resume: str | None = None, *, 
             "compile_world_model",
             "compile_policy",
             "genesis",
+            "terrain",
             "amp_prior",
             "reward",
         )

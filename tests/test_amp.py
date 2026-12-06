@@ -218,6 +218,8 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     ckpt_path = tmp_path / "old.pt"
     old_cfg = json.loads((REPO_ROOT / "config_amp.json").read_text(encoding="utf-8"))
     old_cfg["reward"]["w_torso_roll"] = -2.0
+    old_cfg["reward"]["impact_n"] = 360.0
+    old_cfg["terrain"]["stones_share"] = 0.6
     old_cfg["amp_prior"]["terrain_min"] = 1.0
     torch.save({"config": old_cfg}, ckpt_path)
 
@@ -228,7 +230,8 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["w_edge"] == -1.5
     assert cfg.reward["w_clearance"] == -2.0
     assert cfg.reward["clearance_target"] == 0.1
-    assert cfg.reward["impact_n"] == 360.0
+    assert cfg.reward["impact_n"] == 450.0
+    assert cfg.terrain["stones_share"] == 0.4
     assert cfg.amp_prior["style_scale"] == 15.0
     assert cfg.amp_prior["terrain_min"] == 0.35
     assert cfg.amp_prior["terrain_scale"] == 0.03
@@ -252,16 +255,18 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     dev = torch.device("cpu")
     kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
     lo, hi = kin.soft_joint_limits(0.9)
-    # x in [-5, 14]: flat on [-5, 0], up stairs on [0, 5], down stairs on [5, 10], deep pit on [10.4, 14]
+    # x in [-5, 14]: flat on [-5, 0], up stairs on [0, 5], steep down stairs on [5, 10], lava pit on [10.4, 14]
     h = torch.zeros(190, 40)
+    lava = torch.zeros(190, 40)
     for ix in range(50, 100):
-        h[ix, :] = 0.18 * ((ix - 50) // 4)
+        h[ix, :] = 0.22 * ((ix - 50) // 3)
     peak = float(h[99, 0])
     for ix in range(100, 150):
-        h[ix, :] = peak - 0.18 * ((ix - 100) // 4)
+        h[ix, :] = peak - 0.22 * ((ix - 100) // 3)
     h[150:155, :] = 0.0
     h[155:, :] = -1.0
-    hm = HeightMap(h, (-5.0, -2.0), 0.1)
+    lava[155:, :] = 1.0
+    hm = HeightMap(h, (-5.0, -2.0), 0.1, lava=lava)
     hm.build_support_field()
     hm.build_edge_field()
     mdp = MDP(
@@ -281,9 +286,9 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     assert float(wf[0]) > 0.999 and float(wu[0]) < 1e-4 and float(wd[0]) < 1e-4
     # Ascending stairs: > 90% stairs_up
     assert float(wu[1]) > 0.90 and float(wd[1]) < 0.05 and float(wf[1]) < 0.05
-    # Descending stairs: > 90% stairs_down
+    # Steep descending stairs (even when base_scan.amin() < -0.65m): > 90% stairs_down
     assert float(wd[2]) > 0.90 and float(wu[2]) < 0.05 and float(wf[2]) < 0.05
-    # Deep pit (-1.0m ahead): excluded from D_stairs_down!
+    # Lava pit (stepping-stone gap ahead): excluded from D_stairs_down!
     assert float(wd[3]) < 0.05 and float(wu[3]) < 0.05
 
     # Multi-expert update + BPTT + backward-compatible resume from single-expert checkpoint

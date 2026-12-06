@@ -326,6 +326,8 @@ class MDP:
         }
 
         terrain = self.terrain
+        base_pts = terrain._points(base_pos_w[..., :2], terrain._yaw2(base_rot_mat_w), terrain.base_grid)
+        ctx["base_lava"] = terrain.hm.query_lava(base_pts).amax(dim=-1)
         pts = terrain._points(foot_pos_w[..., :2], terrain._yaw2(foot_rot_w), terrain.foot_grid)
         heights = terrain.hm.query(pts)
         g = terrain.foot_grid
@@ -441,10 +443,11 @@ class MDP:
         front_dz = base_scan[..., 4:, :].mean(dim=(-2, -1)) - base_scan[..., :3, :].mean(dim=(-2, -1))
         up_act = torch.sigmoid((front_dz - float(slope_threshold)) / float(slope_width))
         down_act = torch.sigmoid((-front_dz - float(slope_threshold)) / float(slope_width))
-        # Exclude deep stepping-stone / gap pits (base_scan min <= -0.8 m) from D_stairs_down
-        no_pit = torch.sigmoid((base_scan.amin(dim=(-2, -1)) + 0.65) / 0.05)
+        # Exclude lava/pit terrains (stepping stones, gaps) from D_stairs_down without clipping high descending stairs
+        base_lava = ctx.get("base_lava")
+        no_lava = (1.0 - base_lava.detach()).clamp(0.0, 1.0) if base_lava is not None else 1.0
         w_up = non_flat * up_act
-        w_down = non_flat * down_act * no_pit
+        w_down = non_flat * down_act * no_lava
         rem = (1.0 - w_up - w_down).clamp(min=0.0)
         t_min = float(terrain_min)
         w_flat = rem * (t_min + (1.0 - t_min) * flat_raw)

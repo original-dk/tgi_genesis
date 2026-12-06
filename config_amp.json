@@ -42,7 +42,7 @@
     "num_rows": 10,
     "num_cols": 20,
     "hm_res": 0.04,
-    "stones_share": 0.6,
+    "stones_share": 0.4,
     "pit_step": 0.05,
     "field_window": 0.5,
     "field_hole": 0.25,
@@ -125,7 +125,7 @@
 
   "reward": {
     "w_impact": -1.0,
-    "impact_n": 360.0,
+    "impact_n": 450.0,
     "w_lin": 2.0,
     "std_lin": 0.5,
     "w_ang": 2.0,
