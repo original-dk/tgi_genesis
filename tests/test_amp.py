@@ -256,18 +256,22 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     dev = torch.device("cpu")
     kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
     lo, hi = kin.soft_joint_limits(0.9)
-    # x in [-5, 14]: flat on [-5, 0], up stairs on [0, 5], steep down stairs on [5, 10], lava pit on [10.4, 14]
-    h = torch.zeros(190, 40)
-    lava = torch.zeros(190, 40)
+    # x in [-5, 19]: flat [-5, 0], up stairs [0, 5], steep down stairs [5, 10], lava pit [10.4, 14], down slope [14, 19]
+    h = torch.zeros(240, 40)
+    lava = torch.zeros(240, 40)
+    stair = torch.zeros(240, 40)
     for ix in range(50, 100):
         h[ix, :] = 0.22 * ((ix - 50) // 3)
     peak = float(h[99, 0])
     for ix in range(100, 150):
         h[ix, :] = peak - 0.22 * ((ix - 100) // 3)
+    stair[50:150, :] = 1.0
     h[150:155, :] = 0.0
-    h[155:, :] = -1.0
-    lava[155:, :] = 1.0
-    hm = HeightMap(h, (-5.0, -2.0), 0.1, lava=lava)
+    h[155:190, :] = -1.0
+    lava[155:190, :] = 1.0
+    for ix in range(190, 240):
+        h[ix, :] = -0.04 * (ix - 190)  # steep non-stair slope (stair == 0)
+    hm = HeightMap(h, (-5.0, -2.0), 0.1, lava=lava, stair=stair)
     hm.build_support_field()
     hm.build_edge_field()
     mdp = MDP(
@@ -280,17 +284,21 @@ def test_stair_datasets_and_multi_expert_amp_routing():
         torch.full((NUM_JOINTS,), ACTION_SCALE),
     )
 
-    s = list(_random_state(4))
-    s[0] = torch.tensor([[-3.0, 0.0, 0.78], [2.0, 0.0, 1.68], [7.0, 0.0, 1.68], [10.2, 0.0, 0.78]])
+    s = list(_random_state(5))
+    s[0] = torch.tensor(
+        [[-3.0, 0.0, 0.78], [2.0, 0.0, 1.68], [7.0, 0.0, 1.68], [10.2, 0.0, 0.78], [16.5, 0.0, -0.22]]
+    )
     wf, wu, wd = mdp.amp_expert_weights(mdp.context(tuple(s)))
     # Flat: 100% flat, 0% stairs
     assert float(wf[0]) > 0.999 and float(wu[0]) < 1e-4 and float(wd[0]) < 1e-4
-    # Ascending stairs: > 90% stairs_up
+    # Ascending stairs (stair=1): > 90% stairs_up
     assert float(wu[1]) > 0.90 and float(wd[1]) < 0.05 and float(wf[1]) < 0.05
-    # Steep descending stairs (even when base_scan.amin() < -0.65m): > 90% stairs_down
+    # Steep descending stairs (stair=1): > 90% stairs_down
     assert float(wd[2]) > 0.90 and float(wu[2]) < 0.05 and float(wf[2]) < 0.05
-    # Lava pit (stepping-stone gap ahead): excluded from D_stairs_down!
-    assert float(wd[3]) < 0.05 and float(wu[3]) < 0.05
+    # Lava pit (stair=0, lava=1): excluded from D_stairs_down!
+    assert float(wd[3]) < 1e-4 and float(wu[3]) < 1e-4
+    # Non-stair descending slope (stair=0): excluded from D_stairs_up/down -> falls back to D_flat!
+    assert float(wd[4]) < 1e-4 and float(wu[4]) < 1e-4 and float(wf[4]) > 0.30
 
     # Multi-expert update + BPTT + backward-compatible resume from single-expert checkpoint
     cfg = AMPConfig(

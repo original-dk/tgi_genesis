@@ -34,12 +34,14 @@ class HeightMap:
         origin_xy: tuple[float, float],
         res: float,
         lava: torch.Tensor | None = None,
+        stair: torch.Tensor | None = None,
     ):
         self.h = heights.float()
         self.ox, self.oy = float(origin_xy[0]), float(origin_xy[1])
         self.res = float(res)
         self.nx, self.ny = self.h.shape
         self.lava = lava.float().to(self.h.device) if lava is not None else None
+        self.stair = stair.float().to(self.h.device) if stair is not None else None
         self.support: torch.Tensor | None = None
         self.edge: torch.Tensor | None = None
 
@@ -91,6 +93,11 @@ class HeightMap:
         if self.lava is None:
             return torch.zeros_like(xy[..., 0])
         return _bilinear_sample(self.lava, xy, self.ox, self.oy, self.res)
+
+    def query_stair(self, xy: torch.Tensor) -> torch.Tensor:
+        if self.stair is None:
+            return torch.zeros_like(xy[..., 0])
+        return _bilinear_sample(self.stair, xy, self.ox, self.oy, self.res)
 
 
 class TerrainFeatures:

@@ -10,11 +10,12 @@ import torch
 from .heightmap import HeightMap
 
 LAVA_DZ = 0.10
+STAIR_TERRAINS = ("pyramid_stairs", "pyramid_stairs_inv")
 
 
 @dataclass
 class TerrainGrid:
-    """Generated 2.5D terrain grid with heightfield array, tile origins, column types, and lava mask."""
+    """Generated 2.5D terrain grid with heightfield array, tile origins, column types, lava mask, and stair mask."""
 
     heights: np.ndarray  # (NX, NY) float32 world z
     lava_mask: np.ndarray  # (NX, NY) float32 in {0, 1}
@@ -25,6 +26,7 @@ class TerrainGrid:
     col_type: np.ndarray  # (num_cols,) int64 terrain type index per column
     terrain_names: tuple[str, ...]
     proportions: np.ndarray  # (num_types,) float32
+    stair_mask: np.ndarray | None = None  # (NX, NY) float32 in {0, 1} for pyramid_stairs / pyramid_stairs_inv
 
     def to_heightmap(
         self,
@@ -37,6 +39,11 @@ class TerrainGrid:
             self.origin_xy,
             self.res,
             lava=torch.from_numpy(self.lava_mask).to(device=device, dtype=torch.float32),
+            stair=(
+                torch.from_numpy(self.stair_mask).to(device=device, dtype=torch.float32)
+                if self.stair_mask is not None
+                else None
+            ),
         )
         hm.build_support_field(window=field_window, hole_depth=field_hole)
         hm.build_edge_field()
@@ -344,11 +351,14 @@ def generate_single_terrain(
     total_ny = tile_ny + 2 * border_n + 1
     heights = np.zeros((total_nx, total_ny), dtype=np.float32)
     lava_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
+    stair_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
 
     tile, center_z, lava = _build_tile(terrain_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
     heights[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = tile
     if lava is not None:
         lava_mask[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = lava
+    if terrain_name in STAIR_TERRAINS:
+        stair_mask[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = 1.0
 
     origin_x = -sx / 2.0 - border_n * hm_res
     origin_y = -sy / 2.0 - border_n * hm_res
@@ -363,6 +373,7 @@ def generate_single_terrain(
         col_type=np.array([0], dtype=np.int64),
         terrain_names=(terrain_name,),
         proportions=np.array([1.0], dtype=np.float32),
+        stair_mask=stair_mask,
     )
 
 
@@ -396,6 +407,7 @@ def generate_terrain_grid(
     total_ny = actual_cols * tile_ny + 2 * border_n + 1
     heights = np.zeros((total_nx, total_ny), dtype=np.float32)
     lava_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
+    stair_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
 
     origin_x = -(num_rows * sx) / 2.0 - border_n * hm_res
     origin_y = -(actual_cols * sy) / 2.0 - border_n * hm_res
@@ -412,6 +424,8 @@ def generate_terrain_grid(
             heights[x0 : x0 + tile_nx + 1, y0 : y0 + tile_ny + 1] = tile
             if lava is not None:
                 lava_mask[x0 : x0 + tile_nx + 1, y0 : y0 + tile_ny + 1] = lava
+            if t_name in STAIR_TERRAINS:
+                stair_mask[x0 : x0 + tile_nx + 1, y0 : y0 + tile_ny + 1] = 1.0
 
             center_x = origin_x + (x0 + tile_nx / 2.0) * hm_res
             center_y = origin_y + (y0 + tile_ny / 2.0) * hm_res
@@ -427,4 +441,5 @@ def generate_terrain_grid(
         col_type=col_type,
         terrain_names=tuple(terrain_names),
         proportions=proportions,
+        stair_mask=stair_mask,
     )

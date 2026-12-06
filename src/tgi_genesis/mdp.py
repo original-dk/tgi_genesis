@@ -329,6 +329,8 @@ class MDP:
         terrain = self.terrain
         base_pts = terrain._points(base_pos_w[..., :2], terrain._yaw2(base_rot_mat_w), terrain.base_grid)
         ctx["base_lava"] = terrain.hm.query_lava(base_pts).amax(dim=-1)
+        if terrain.hm.stair is not None:
+            ctx["is_stair"] = terrain.hm.query_stair(base_pos_w[..., :2])
         pts = terrain._points(foot_pos_w[..., :2], terrain._yaw2(foot_rot_w), terrain.foot_grid)
         heights = terrain.hm.query(pts)
         g = terrain.foot_grid
@@ -444,11 +446,13 @@ class MDP:
         front_dz = base_scan[..., 4:, :].mean(dim=(-2, -1)) - base_scan[..., :3, :].mean(dim=(-2, -1))
         up_act = torch.sigmoid((front_dz - float(slope_threshold)) / float(slope_width))
         down_act = torch.sigmoid((-front_dz - float(slope_threshold)) / float(slope_width))
-        # Exclude lava/pit terrains (stepping stones, gaps) from D_stairs_down without clipping high descending stairs
+        # Gate stair experts exclusively to stair tiles when stair_mask is present, and exclude lava pits
+        is_stair = ctx.get("is_stair")
+        stair_gate = is_stair.detach().clamp(0.0, 1.0) if is_stair is not None else 1.0
         base_lava = ctx.get("base_lava")
         no_lava = (1.0 - base_lava.detach()).clamp(0.0, 1.0) if base_lava is not None else 1.0
-        w_up = non_flat * up_act
-        w_down = non_flat * down_act * no_lava
+        w_up = stair_gate * non_flat * up_act
+        w_down = stair_gate * non_flat * down_act * no_lava
         rem = (1.0 - w_up - w_down).clamp(min=0.0)
         t_min = float(terrain_min)
         w_flat = rem * (t_min + (1.0 - t_min) * flat_raw)
