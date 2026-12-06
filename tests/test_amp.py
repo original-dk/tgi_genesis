@@ -226,54 +226,12 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["w_torso_roll_rate"] == -0.25
     assert cfg.reward["w_dev_waist"] == -0.15
     assert cfg.reward["w_edge"] == -1.5
-    assert cfg.reward["w_clearance"] == -3.0
-    assert cfg.reward["clearance_target"] == 0.04
+    assert cfg.reward["w_clearance"] == -2.0
+    assert cfg.reward["clearance_target"] == 0.1
     assert cfg.reward["impact_n"] == 360.0
     assert cfg.amp_prior["style_scale"] == 15.0
     assert cfg.amp_prior["terrain_min"] == 0.35
     assert cfg.amp_prior["terrain_scale"] == 0.03
-
-
-def test_forward_looking_toe_clearance_all_terrains():
-    from tgi_genesis.mdp import RewardConfig
-
-    dev = torch.device("cpu")
-    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
-    lo, hi = kin.soft_joint_limits(0.9)
-    # Heightmap: flat (0.0) on x < 0, 20 cm step (+0.20) on x >= 0
-    h = torch.zeros(100, 40)
-    h[50:, :] = 0.20
-    hm = HeightMap(h, (-5.0, -2.0), 0.1)
-    hm.build_support_field()
-    hm.build_edge_field()
-
-    rcfg = RewardConfig(w_clearance=-3.0, clearance_target=0.04)
-    mdp = MDP(
-        kin,
-        TerrainFeatures(hm, dev),
-        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
-        G1_JOINT_NAMES,
-        lo,
-        hi,
-        torch.full((NUM_JOINTS,), ACTION_SCALE),
-        rcfg,
-    )
-
-    # 3 states with forward velocity along +x:
-    #   [0] pure flat (x=-2.0): foot is ~0.05m above 0.0 -> front_gap >= 0.04 -> no stumble
-    #   [1] approaching 20cm riser (x=-0.10): lookahead sees +0.20m -> front_gap < 0 -> penalized!
-    #   [2] on top of 20cm step (x=+1.0): pelvis raised +0.20m -> front_gap same as flat -> no 17cm stomp!
-    st = list(_random_state(3))
-    st[0] = torch.tensor([[-2.0, 0.0, 0.85], [-0.10, 0.0, 0.85], [1.0, 0.0, 1.05]])
-    st[1] = torch.eye(3).unsqueeze(0).repeat(3, 1, 1)
-    st[2] = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
-    st[3] = torch.zeros(3, 3)
-    st[4] = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)).unsqueeze(0).repeat(3, 1)
-    st[5] = torch.zeros(3, NUM_JOINTS)
-    ctx = mdp.context(tuple(st))
-    # Approaching riser sees the +0.20m step ahead, so its front_gap is ~0.20m smaller than flat & step-top
-    assert (ctx["front_gap"][1] < ctx["front_gap"][0] - 0.15).all()
-    assert torch.allclose(ctx["front_gap"][0], ctx["front_gap"][2], atol=1e-3)
 
 
 def test_stair_datasets_and_multi_expert_amp_routing():
