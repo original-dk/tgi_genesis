@@ -387,6 +387,7 @@ def generate_terrain_grid(
     pit_step: float = 0.05,
     seed: int = 0,
     flat_only: bool = False,
+    stairs_only: bool = False,
 ) -> TerrainGrid:
     """Generate a curriculum grid of 2.5D terrains at resolution ``hm_res``."""
     rng = np.random.default_rng(seed)
@@ -399,6 +400,13 @@ def generate_terrain_grid(
         terrain_names = ["flat"]
         col_type = np.zeros(num_cols, dtype=np.int64)
         proportions = np.ones(1, dtype=np.float32)
+    elif stairs_only:
+        terrain_names = ["pyramid_stairs", "pyramid_stairs_inv", "flat"]
+        n_flat = max(1, round(0.2 * num_cols))
+        n_up = (num_cols - n_flat) // 2
+        n_dn = num_cols - n_flat - n_up
+        col_type = np.array([0] * n_dn + [1] * n_up + [2] * n_flat, dtype=np.int64)
+        proportions = np.array([n_dn, n_up, n_flat], dtype=np.float32) / float(num_cols)
     else:
         terrain_names, col_type, proportions = _allocate_columns(num_cols, stones_share, pit_step)
 
