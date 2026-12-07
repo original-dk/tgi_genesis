@@ -168,6 +168,10 @@ class Trainer:
         self.trip_sev_sum = torch.zeros((), device=self.device)
         self.edge_count_sum = torch.zeros((), device=self.device)
         self.trip_moving_sum = torch.zeros((), device=self.device)
+        self.rough_max_bump = 0.0
+        self.rough_max_dip = 0.0
+        t_names = getattr(self.sim, "terrain_names", ())
+        self._rough_type_idx = t_names.index("random_rough") if "random_rough" in t_names else -1
         self.ep_return_window: list[float] = []
         self.ep_len_window: list[float] = []
         self.term_count_window = 0
@@ -306,6 +310,16 @@ class Trainer:
             self.trip_sev_sum.add_((torch.relu(a_decel - 8.0) * tv_f).sum())
             self.edge_count_sum.add_((edge_hit & trip_valid).float().sum())
             self.trip_moving_sum.add_(tv_f.sum())
+            if self._rough_type_idx >= 0 and hasattr(self.sim, "col_type") and hasattr(self.sim, "terrain_types"):
+                on_rough = self.sim.col_type[self.sim.terrain_types] == self._rough_type_idx
+                if on_rough.any():
+                    hz_feet = self.mdp.terrain.hm.query(ctx1["fp"][on_rough, :, :2])
+                    cur_bump = float(hz_feet.amax().clamp(min=0.0))
+                    cur_dip = float((-hz_feet.amin()).clamp(min=0.0))
+                    if cur_bump > self.rough_max_bump:
+                        self.rough_max_bump = cur_bump
+                    if cur_dip > self.rough_max_dip:
+                        self.rough_max_dip = cur_dip
 
             if wm.input_normalizer.count < wm.input_normalizer.max_count:
                 wm.input_normalizer.update(
@@ -455,6 +469,9 @@ class Trainer:
                 metrics["trip_sev"] = float(self.trip_sev_sum) / trip_denom
                 metrics["edge_rate"] = float(self.edge_count_sum) / trip_denom
                 metrics["mean_level"] = float(self.sim.terrain_levels.float().mean())
+                if self._rough_type_idx >= 0:
+                    metrics["rough_max_bump"] = self.rough_max_bump
+                    metrics["rough_max_dip"] = self.rough_max_dip
                 self.sim_reward_sum.zero_()
                 self.sim_task_sum.zero_()
                 self.sim_reg_sum.zero_()
@@ -512,6 +529,8 @@ class Trainer:
             "sim_steps": self.sim_steps,
             "wall_time": wall_time,
             "collection_remainder": self.collection_remainder,
+            "rough_max_bump": self.rough_max_bump,
+            "rough_max_dip": self.rough_max_dip,
             "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         if self.amp_trainer is not None:
@@ -548,4 +567,6 @@ class Trainer:
         self.sim_steps = int(state.get("sim_steps", 0))
         self.wall_offset = float(state.get("wall_time", 0.0))
         self.collection_remainder = float(state.get("collection_remainder", 0.0))
+        self.rough_max_bump = max(self.rough_max_bump, float(state.get("rough_max_bump", 0.0)))
+        self.rough_max_dip = max(self.rough_max_dip, float(state.get("rough_max_dip", 0.0)))
         print(f"Resumed iteration {self.iteration} from {path}", flush=True)

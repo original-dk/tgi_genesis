@@ -141,12 +141,12 @@ def _random_rough_tile(
     cx, cy = sx / 2.0, sy / 2.0
     noise_max = 0.02 + difficulty * (0.10 - 0.02)
     noise_step = 0.02
-    # Coarse 0.1 m positive-bump grid (0..+noise_max) with central 2m x 2m flat spawn platform
+    # Official symmetric [-noise_max, +noise_max] rough grid (peak-to-peak 4..20cm) with central 2m x 2m flat spawn platform
     coarse_step = max(1, round(0.10 / res))
     cx_n = (nx + coarse_step - 1) // coarse_step + 1
     cy_n = (ny + coarse_step - 1) // coarse_step + 1
-    levels = max(1, round(noise_max / noise_step))
-    coarse = rng.integers(0, levels + 1, size=(cx_n, cy_n)).astype(np.float32) * noise_step
+    levels = max(1, round(2.0 * noise_max / noise_step))
+    coarse = rng.integers(-levels // 2, levels // 2 + 1, size=(cx_n, cy_n)).astype(np.float32) * noise_step
     ix = np.arange(nx) // coarse_step
     iy = np.arange(ny) // coarse_step
     z = coarse[ix[:, None], iy[None, :]]
