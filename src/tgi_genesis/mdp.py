@@ -434,7 +434,8 @@ class MDP:
         if min_weight >= 1.0 or scale <= 0.0:
             return torch.ones_like(tf[..., 0])
         nb = self.terrain.base_grid.shape[0]
-        relief = tf[..., 1 : 1 + nb].detach().std(dim=-1)
+        scan = tf[..., 1 : 1 + nb].detach()
+        relief = torch.maximum(scan.std(dim=-1), 0.5 * (scan.amax(dim=-1) - scan.amin(dim=-1)))
         return float(min_weight) + (1.0 - float(min_weight)) * torch.exp(-((relief / float(scale)) ** 2))
 
     def amp_expert_weights(
@@ -450,7 +451,10 @@ class MDP:
         nx, ny = self.terrain.BASE_X[2], self.terrain.BASE_Y[2]
         nb = nx * ny
         base_scan = tf[..., 1 : 1 + nb].detach().reshape(*tf.shape[:-1], nx, ny)
-        relief = base_scan.std(dim=(-2, -1))
+        relief = torch.maximum(
+            base_scan.std(dim=(-2, -1)),
+            0.5 * (base_scan.amax(dim=(-2, -1)) - base_scan.amin(dim=(-2, -1))),
+        )
         if terrain_scale > 0.0:
             flat_raw = torch.exp(-((relief / float(terrain_scale)) ** 2))
         else:

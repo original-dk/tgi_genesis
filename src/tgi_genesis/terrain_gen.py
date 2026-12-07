@@ -136,17 +136,22 @@ def _boxes_tile(
 def _random_rough_tile(
     nx: int, ny: int, res: float, difficulty: float, rng: np.random.Generator
 ) -> tuple[np.ndarray, float]:
+    xx, yy = _tile_coords(nx, ny, res)
+    sx, sy = (nx - 1) * res, (ny - 1) * res
+    cx, cy = sx / 2.0, sy / 2.0
     noise_max = 0.02 + difficulty * (0.10 - 0.02)
     noise_step = 0.02
-    # Coarse 0.1 m noise grid upsampled smoothly
+    # Coarse 0.1 m positive-bump grid (0..+noise_max) with central 2m x 2m flat spawn platform
     coarse_step = max(1, round(0.10 / res))
     cx_n = (nx + coarse_step - 1) // coarse_step + 1
     cy_n = (ny + coarse_step - 1) // coarse_step + 1
-    levels = max(1, round(2.0 * noise_max / noise_step))
-    coarse = rng.integers(-levels // 2, levels // 2 + 1, size=(cx_n, cy_n)).astype(np.float32) * noise_step
+    levels = max(1, round(noise_max / noise_step))
+    coarse = rng.integers(0, levels + 1, size=(cx_n, cy_n)).astype(np.float32) * noise_step
     ix = np.arange(nx) // coarse_step
     iy = np.arange(ny) // coarse_step
     z = coarse[ix[:, None], iy[None, :]]
+    platform = (np.abs(xx - cx) <= 1.0) & (np.abs(yy - cy) <= 1.0)
+    z = np.where(platform, 0.0, z)
     border_cells = max(1, round(0.25 / res))
     z[:border_cells, :] = 0.0
     z[-border_cells:, :] = 0.0
@@ -251,7 +256,7 @@ def _allocate_columns(num_cols: int, stones_share: float, pit_step: float) -> tu
         "pyramid_stairs": 0.15,
         "pyramid_stairs_inv": 0.15,
         "boxes": 0.15,
-        "random_rough": 0.05,
+        "random_rough": 0.10,
         "hf_pyramid_slope": 0.075,
         "hf_pyramid_slope_inv": 0.05,
         "flat": 0.025,
@@ -388,6 +393,7 @@ def generate_terrain_grid(
     seed: int = 0,
     flat_only: bool = False,
     stairs_only: bool = False,
+    rough_only: bool = False,
 ) -> TerrainGrid:
     """Generate a curriculum grid of 2.5D terrains at resolution ``hm_res``."""
     rng = np.random.default_rng(seed)
@@ -407,6 +413,12 @@ def generate_terrain_grid(
         n_dn = num_cols - n_flat - n_up
         col_type = np.array([0] * n_dn + [1] * n_up + [2] * n_flat, dtype=np.int64)
         proportions = np.array([n_dn, n_up, n_flat], dtype=np.float32) / float(num_cols)
+    elif rough_only:
+        terrain_names = ["random_rough", "flat"]
+        n_flat = max(1, round(0.3 * num_cols))
+        n_rough = num_cols - n_flat
+        col_type = np.array([0] * n_rough + [1] * n_flat, dtype=np.int64)
+        proportions = np.array([n_rough, n_flat], dtype=np.float32) / float(num_cols)
     else:
         terrain_names, col_type, proportions = _allocate_columns(num_cols, stones_share, pit_step)
 

@@ -89,6 +89,7 @@ class GenesisLocoSim:
             seed=seed,
             flat_only=bool(terrain_cfg.get("flat_only", False)),
             stairs_only=bool(terrain_cfg.get("stairs_only", False)),
+            rough_only=bool(terrain_cfg.get("rough_only", False)),
         )
 
         self.render_resolution = render_resolution
