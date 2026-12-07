@@ -230,7 +230,9 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["w_dev_waist"] == -0.15
     assert cfg.reward["w_edge"] == -0.5
     assert cfg.reward["w_clearance"] == -2.0
+    assert cfg.reward["w_clearance_down"] == -4.0
     assert cfg.reward["clearance_target"] == 0.1
+    assert cfg.reward["clearance_target_down"] == 0.16
     assert cfg.reward["impact_n"] == 360.0
     assert cfg.reward["impact_n_down"] == 450.0
     assert cfg.amp_prior["stairs_down_weight"] == 1.0

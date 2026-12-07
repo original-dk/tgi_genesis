@@ -52,7 +52,9 @@ class RewardConfig:
     w_limits: float = -1.0
     w_action_rate: float = -0.1
     w_clearance: float = -2.0
+    w_clearance_down: float | None = None
     clearance_target: float = 0.1
+    clearance_target_down: float | None = None
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
@@ -511,8 +513,24 @@ class MDP:
         r_limits = (torch.relu(joint_pos - self.soft_hi) + torch.relu(self.soft_lo - joint_pos)).sum(-1)
         r_action_rate = ((action - last_action) ** 2).sum(-1)
 
+        need_w_down = (
+            cf.impact_n_down > cf.impact_n
+            or cf.clearance_target_down is not None
+            or cf.w_clearance_down is not None
+        )
+        w_down = self.amp_expert_weights(ctx)[2] if need_w_down else None
+
         foot_vxy = foot_vel_w[..., :2].norm(dim=-1)
-        r_clearance = (torch.relu(cf.clearance_target - ctx["gap_min"]) * foot_vxy).sum(-1) * active
+        if cf.clearance_target_down is not None:
+            clr_target = (cf.clearance_target + (cf.clearance_target_down - cf.clearance_target) * w_down).unsqueeze(-1)
+        else:
+            clr_target = cf.clearance_target
+        r_clearance = (torch.relu(clr_target - ctx["gap_min"]) * foot_vxy).sum(-1) * active
+        w_clr = (
+            cf.w_clearance + (cf.w_clearance_down - cf.w_clearance) * w_down
+            if cf.w_clearance_down is not None
+            else cf.w_clearance
+        )
         r_slip = ((foot_vel_w[..., :2] ** 2).sum(-1) * contact).sum(-1) * active
         r_bav = (base_ang_vel_w[..., :2] ** 2).sum(-1)
 
@@ -537,7 +555,6 @@ class MDP:
         r_torso_roll = g_torso[..., 1] ** 2
         r_torso_roll_rate = (w_b[..., 0] + (joint_vel * self.m_waist_roll).sum(-1)) ** 2
         if cf.impact_n_down > cf.impact_n:
-            _, _, w_down = self.amp_expert_weights(ctx)
             impact_thresh = (cf.impact_n + (cf.impact_n_down - cf.impact_n) * w_down).unsqueeze(-1)
         else:
             impact_thresh = cf.impact_n
@@ -550,7 +567,7 @@ class MDP:
             + cf.w_foothold * r_foothold
             + cf.w_edge * r_edge
             + cf.w_flat * r_flat
-            + cf.w_clearance * r_clearance
+            + w_clr * r_clearance
         )
         reg = (
             cf.w_impact * r_impact
