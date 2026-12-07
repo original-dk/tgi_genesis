@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import mujoco
+import numpy as np
 import torch
 
 from tgi_genesis.amp import AMPConfig, AMPTrainer
@@ -227,12 +228,12 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["w_torso_roll"] == -5.0
     assert cfg.reward["w_torso_roll_rate"] == -0.25
     assert cfg.reward["w_dev_waist"] == -0.15
-    assert cfg.reward["w_edge"] == -1.5
+    assert cfg.reward["w_edge"] == -0.5
     assert cfg.reward["w_clearance"] == -2.0
     assert cfg.reward["clearance_target"] == 0.1
     assert cfg.reward["impact_n"] == 360.0
     assert cfg.reward["impact_n_down"] == 450.0
-    assert cfg.amp_prior["stairs_down_weight"] == 0.25
+    assert cfg.amp_prior["stairs_down_weight"] == 1.0
     assert cfg.terrain["stones_share"] == 0.6
     assert cfg.amp_prior["style_scale"] == 15.0
     assert cfg.amp_prior["terrain_min"] == 0.35
@@ -245,6 +246,8 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     assert up_path.exists() and dn_path.exists()
 
     for p in (up_path, dn_path):
+        raw = np.load(p)
+        assert not any("jog" in str(c).lower() for c in raw["clip_names"]), f"jog clip found in {p.name}"
         ds = AMPMotionDataset(p, window=10, device=torch.device("cpu"))
         assert ds.frame_dim == AMP_FRAME_DIM == 76
         wins = ds.sample(32)
@@ -290,6 +293,9 @@ def test_stair_datasets_and_multi_expert_amp_routing():
         [[-3.0, 0.0, 0.78], [2.0, 0.0, 1.68], [7.0, 0.0, 1.68], [10.2, 0.0, 0.78], [16.5, 0.0, -0.22]]
     )
     wf, wu, wd = mdp.amp_expert_weights(mdp.context(tuple(s)))
+    # update_amp uses amp_routing_context: must match full context() bit-for-bit (including stair_mask & lava!)
+    wf_r, wu_r, wd_r = mdp.amp_expert_weights(mdp.amp_routing_context(tuple(s)))
+    assert torch.allclose(wf, wf_r) and torch.allclose(wu, wu_r) and torch.allclose(wd, wd_r)
     # Flat: 100% flat, 0% stairs
     assert float(wf[0]) > 0.999 and float(wu[0]) < 1e-4 and float(wd[0]) < 1e-4
     # Ascending stairs (stair=1): > 90% stairs_up

@@ -221,7 +221,7 @@ class TrainingUpdates:
         wt = ((windows["mask"][:, -1] > 0.5) & moving).float()
         with torch.no_grad():
             s_last = unflatten_state(windows["s1"][:, -1])
-            tf_last = {"tf": self.mdp.wm_terrain(s_last)}
+            tf_last = self.mdp.amp_routing_context(s_last)
             feats = self.mdp.amp_frame(unflatten_state(windows["s1"]))  # (bs, F, 76)
             if self.amp_trainer.has_stair_experts:
                 w_flat, w_up, w_down = self.mdp.amp_expert_weights(

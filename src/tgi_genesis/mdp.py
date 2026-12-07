@@ -362,6 +362,19 @@ class MDP:
         foot_pos_w, _, body_rot_w, _ = self.kin.forward(*state)
         return self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, body_rot_w[..., 1:3, :, :])[0]
 
+    def amp_routing_context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor]:
+        """Lightweight context for ``amp_expert_weights`` (includes ``tf``, ``base_lava``, and ``is_stair``)."""
+        base_pos_w, base_rot_mat_w = state[0], state[1]
+        terrain = self.terrain
+        base_pts = terrain._points(base_pos_w[..., :2], terrain._yaw2(base_rot_mat_w), terrain.base_grid)
+        ctx: dict[str, torch.Tensor] = {
+            "tf": self.wm_terrain(state),
+            "base_lava": terrain.hm.query_lava(base_pts).amax(dim=-1),
+        }
+        if terrain.hm.stair is not None:
+            ctx["is_stair"] = terrain.hm.query_stair(base_pos_w[..., :2])
+        return ctx
+
     def proprio(
         self,
         state: tuple[torch.Tensor, ...],
