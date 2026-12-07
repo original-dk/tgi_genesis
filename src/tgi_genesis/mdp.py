@@ -53,6 +53,12 @@ class RewardConfig:
     w_action_rate: float = -0.1
     w_clearance: float = -2.0
     clearance_target: float = 0.1
+    w_obs_clear: float = 0.0
+    obs_clear_margin: float = 0.05
+    obs_clear_slope: float = 0.25
+    obs_clear_bump: float = 0.025
+    obs_clear_vel: float = 0.20
+    obs_clear_max_dist: float = 0.26
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
@@ -304,6 +310,13 @@ class MDP:
         }
         self.critic_dim = INV_DIM + terrain.wm_dim + 2 + 6 + 3 + XI_NORM_DIM + terrain.critic_dim
         self.extra_dim = FOOTHOLD_SCAN_DIM
+        n_obs_d = max(1, int(round((float(self.cfg.obs_clear_max_dist) - 0.06) / 0.04))) + 1
+        d_vals = torch.linspace(0.06, float(self.cfg.obs_clear_max_dist), n_obs_d, device=device)
+        l_vals = torch.tensor((-0.04, 0.0, 0.04), device=device)
+        dd, ll = torch.meshgrid(d_vals, l_vals, indexing="ij")
+        self.obs_d = dd.flatten()
+        self.obs_l = ll.flatten()
+        self.obs_d_toe = (self.obs_d - 0.10).clamp(min=0.0)
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -517,6 +530,29 @@ class MDP:
 
         foot_vxy = foot_vel_w[..., :2].norm(dim=-1)
         r_clearance = (torch.relu(cf.clearance_target - ctx["gap_min"]) * foot_vxy).sum(-1) * active
+        if cf.w_obs_clear != 0.0:
+            fp_xy = ctx["fp"][..., :2].detach()
+            vxy_d = foot_vel_w[..., :2].detach()
+            vnorm_d = vxy_d.norm(dim=-1)
+            moving_f = (vnorm_d > cf.obs_clear_vel).float()
+            u_dir = vxy_d / vnorm_d.clamp(min=0.10).unsqueeze(-1)
+            u_lat = torch.stack((-u_dir[..., 1], u_dir[..., 0]), dim=-1)
+            p_shape = (1,) * (fp_xy.ndim - 1) + (-1, 1)
+            pts_obs = fp_xy.unsqueeze(-2) + self.obs_d.view(p_shape) * u_dir.unsqueeze(-2) + self.obs_l.view(p_shape) * u_lat.unsqueeze(-2)
+            h_pts = self.terrain.hm.query_nearest(pts_obs)
+            h_under = self.terrain.hm.query_nearest(fp_xy)
+            is_bump = h_pts > (h_under.unsqueeze(-1) + cf.obs_clear_bump)
+            req_pts = h_pts + cf.obs_clear_margin - cf.obs_clear_slope * self.obs_d_toe.view(p_shape[:-1])
+            req_pts = torch.where(is_bump, req_pts, torch.full_like(req_pts, -1e6))
+            target_z = req_pts.amax(dim=-1).detach()
+            has_obs = is_bump.any(dim=-1).float()
+            is_stair = ctx.get("is_stair")
+            non_stair = (1.0 - is_stair.detach().clamp(0.0, 1.0)).unsqueeze(-1) if is_stair is not None else 1.0
+            obs_gate = ((1.0 - contact.detach()).clamp(0.0, 1.0) * moving_f * has_obs * non_stair).detach()
+            # Pure vertical sole_z gradient only (zero horizontal/braking gradient)
+            r_obs_clear = (obs_gate * torch.relu(target_z - ctx["fp"][..., 2])).sum(-1) * active
+        else:
+            r_obs_clear = torch.zeros_like(r_clearance)
         r_slip = ((foot_vel_w[..., :2] ** 2).sum(-1) * contact).sum(-1) * active
         r_bav = (base_ang_vel_w[..., :2] ** 2).sum(-1)
 
@@ -555,6 +591,7 @@ class MDP:
             + cf.w_edge * r_edge
             + cf.w_flat * r_flat
             + cf.w_clearance * r_clearance
+            + cf.w_obs_clear * r_obs_clear
         )
         reg = (
             cf.w_impact * r_impact
@@ -622,4 +659,9 @@ class MDP:
             heading_rot.transpose(-1, -2).unsqueeze(-3) @ (ctx["fp"] - base_pos_w.unsqueeze(-2)).unsqueeze(-1)
         ).squeeze(-1).flatten(-2)
         scan = self.terrain.critic_scan(base_pos_w, base_rot_mat_w)
-        return torch.cat((invariant_features(state), ctx["tf"], contact, feet_heading, command, normalized_xi, scan), -1)
+        # Detach heightmap lookups to eliminate high-frequency 4cm terrain sawtooth gradients in BPTT
+        # while keeping full gradients through body pose, velocities, joints, contacts, and feet_heading.
+        return torch.cat(
+            (invariant_features(state), ctx["tf"].detach(), contact, feet_heading, command, normalized_xi, scan.detach()),
+            -1,
+        )

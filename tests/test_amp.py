@@ -231,6 +231,9 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["w_edge"] == -0.5
     assert cfg.reward["w_clearance"] == -2.0
     assert cfg.reward["clearance_target"] == 0.1
+    assert cfg.reward["w_obs_clear"] == -35.0
+    assert cfg.reward["obs_clear_slope"] == 0.25
+    assert cfg.reward["obs_clear_max_dist"] == 0.26
     assert cfg.reward["impact_n"] == 360.0
     assert cfg.reward["impact_n_down"] == 450.0
     assert cfg.amp_prior["stairs_down_weight"] == 1.0
@@ -332,3 +335,100 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     # Loading a legacy single-expert state_dict (no stairs_up/down keys) must succeed cleanly
     legacy_sd = {"disc": trainer.disc.state_dict(), "opt": trainer.opt.state_dict()}
     trainer.load_state_dict(legacy_sd)
+
+
+def test_critic_terrain_detach_and_obs_clear_pure_vertical_gradient():
+    from tgi_genesis.mdp import RewardConfig
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+
+    # Heightmap (res=0.04m): flat z=0 everywhere except:
+    # - 4cm thin vertical plank (+10cm) at x=1.20m (non-stair)
+    # - +10cm bump at x=3.20m inside stair_mask=1
+    # - downward drop (-10cm) at x=5.20m (non-stair)
+    h = torch.zeros(200, 60)
+    stair = torch.zeros(200, 60)
+    # origin (-1.0, -1.2): ix = round((x - ox) / 0.04)
+    h[55:56, :] = 0.10    # x = 1.20m (single 4cm cell thin plank!)
+    h[105:108, :] = 0.10  # x = 3.20m (stair)
+    stair[90:125, :] = 1.0
+    h[155:175, :] = -0.10  # x = 5.20m (descending step)
+
+    hm = HeightMap(h, (-1.0, -1.2), 0.04, stair=stair)
+    hm.build_support_field()
+    hm.build_edge_field()
+    rcfg = RewardConfig(w_obs_clear=-35.0, obs_clear_margin=0.05, obs_clear_slope=0.25, obs_clear_max_dist=0.26)
+    mdp = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), rcfg)
+
+    # 1) Critic terrain features (tf & critic_scan) must be detached w.r.t. base xy,
+    #    while gradients w.r.t. joints q and velocity v remain intact.
+    p = torch.tensor([[1.12, 0.0, 0.78]], requires_grad=True)
+    R = torch.eye(3).unsqueeze(0)
+    v = torch.tensor([[0.6, 0.0, 0.0]], requires_grad=True)
+    w = torch.zeros(1, 3)
+    q = default_q.unsqueeze(0).clone().detach().requires_grad_(True)
+    qd = torch.zeros(1, NUM_JOINTS)
+    st = (p, R, v, w, q, qd)
+    ctx = mdp.context(st)
+    cf = mdp.critic_features(st, ctx, torch.tensor([[1.0, 0.0]]), torch.tensor([[0.6, 0.0, 0.0]]), torch.zeros(1, 9))
+    cf.pow(2).sum().backward()
+    # Translation p cancels out of invariant_features and feet_heading (fp - p), and tf/scan are detached -> grad_p == 0!
+    assert p.grad is None or torch.allclose(p.grad, torch.zeros_like(p.grad), atol=1e-6)
+    assert q.grad is not None and q.grad.abs().sum() > 0.0
+    assert v.grad is not None and v.grad.abs().sum() > 0.0
+
+    # 2) r_obs_clear exact behavior & pure vertical gradient check
+    def eval_obs_reward(x_foot: float, z_foot: float, vx_foot: float, is_stair_val: float, contact_r: float = 0.0):
+        fp = torch.tensor([[[x_foot, 0.1, 0.0], [x_foot, -0.1, z_foot]]], requires_grad=True)
+        fv = torch.tensor([[[0.0, 0.0, 0.0], [vx_foot, 0.0, 0.0]]], requires_grad=True)
+        # Build minimal state & ctx matching MDP.reward_components
+        st_m = (
+            torch.tensor([[x_foot, 0.0, 0.78]]),
+            torch.eye(3).unsqueeze(0),
+            torch.tensor([[0.6, 0.0, 0.0]]),
+            torch.zeros(1, 3),
+            default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+        ctx_m = mdp.context(st_m)
+        ctx_m["fp"] = fp
+        ctx_m["fv"] = fv
+        ctx_m["ff"] = torch.zeros(1, 2)
+        ctx_m["is_stair"] = torch.tensor([is_stair_val])
+        # Isolate r_obs_clear by comparing w_obs_clear=-35 vs 0
+        task_on, _ = mdp.reward_components(
+            st_m, ctx_m, torch.tensor([[1.0, contact_r]]), torch.zeros(1, NUM_JOINTS),
+            torch.zeros(1, NUM_JOINTS), torch.tensor([[0.6, 0.0, 0.0]]), 0.02,
+        )
+        mdp_off = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), RewardConfig(w_obs_clear=0.0))
+        task_off, _ = mdp_off.reward_components(
+            st_m, ctx_m, torch.tensor([[1.0, contact_r]]), torch.zeros(1, NUM_JOINTS),
+            torch.zeros(1, NUM_JOINTS), torch.tensor([[0.6, 0.0, 0.0]]), 0.02,
+        )
+        r_obs = task_on - task_off
+        g_fp, g_fv = torch.autograd.grad(r_obs.sum(), (fp, fv), allow_unused=True)
+        return float(r_obs.detach()), g_fp, g_fv
+
+    # Flat ground (x=0.0): exact 0
+    r_flat, _, _ = eval_obs_reward(0.0, 0.08, 1.5, is_stair_val=0.0)
+    assert r_flat == 0.0
+    # Descending step (x=5.05 approaching -10cm drop at 5.20): exact 0
+    r_dn, _, _ = eval_obs_reward(5.05, 0.08, 1.5, is_stair_val=0.0)
+    assert r_dn == 0.0
+    # Stair tile (x=3.05 approaching +10cm stair with is_stair=1.0): exact 0
+    r_st, _, _ = eval_obs_reward(3.05, 0.08, 1.5, is_stair_val=1.0)
+    assert r_st == 0.0
+    # Stance foot (contact=1.0) approaching 4cm plank: exact 0
+    r_stance, _, _ = eval_obs_reward(1.06, 0.08, 1.5, is_stair_val=0.0, contact_r=1.0)
+    assert r_stance == 0.0
+    # Swinging foot (z=8cm) approaching 4cm thin plank (+10cm at x=1.20m):
+    # Strictly negative penalty, strictly POSITIVE d/dz (lift up!), EXACT ZERO d/dx and d/dv_xy!
+    r_plank, g_fp, g_fv = eval_obs_reward(1.06, 0.08, 1.5, is_stair_val=0.0, contact_r=0.0)
+    assert r_plank < -0.02
+    assert g_fp is not None
+    assert float(g_fp[0, 1, 2]) > 0.0, "must push swinging foot strictly UPWARD"
+    assert abs(float(g_fp[0, 1, 0])) == 0.0 and abs(float(g_fp[0, 1, 1])) == 0.0, "zero horizontal position gradient"
+    assert g_fv is None or torch.allclose(g_fv, torch.zeros_like(g_fv), atol=1e-7), "zero braking velocity gradient"
