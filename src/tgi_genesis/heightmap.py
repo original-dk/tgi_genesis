@@ -35,6 +35,7 @@ class HeightMap:
         res: float,
         lava: torch.Tensor | None = None,
         stair: torch.Tensor | None = None,
+        hurdle: torch.Tensor | None = None,
     ):
         self.h = heights.float()
         self.ox, self.oy = float(origin_xy[0]), float(origin_xy[1])
@@ -42,6 +43,7 @@ class HeightMap:
         self.nx, self.ny = self.h.shape
         self.lava = lava.float().to(self.h.device) if lava is not None else None
         self.stair = stair.float().to(self.h.device) if stair is not None else None
+        self.hurdle = hurdle.float().to(self.h.device) if hurdle is not None else None
         self.support: torch.Tensor | None = None
         self.edge: torch.Tensor | None = None
 
@@ -98,6 +100,13 @@ class HeightMap:
         if self.stair is None:
             return torch.zeros_like(xy[..., 0])
         return _bilinear_sample(self.stair, xy, self.ox, self.oy, self.res)
+
+    def query_hurdle_nearest(self, xy: torch.Tensor) -> torch.Tensor:
+        if self.hurdle is None:
+            return torch.zeros_like(xy[..., 0])
+        i = ((xy[..., 0] - self.ox) / self.res).round().long().clamp(0, self.nx - 1)
+        j = ((xy[..., 1] - self.oy) / self.res).round().long().clamp(0, self.ny - 1)
+        return self.hurdle[i, j]
 
 
 class TerrainFeatures:

@@ -58,12 +58,13 @@ class RewardConfig:
     w_clearance: float = -2.0
     clearance_target: float = 0.1
     w_obs_clear: float = 0.0
-    obs_clear_margin: float = 0.04
-    obs_clear_slope: float = 0.45
+    obs_clear_margin: float = 0.05
+    obs_clear_slope: float = 0.25
     obs_clear_bump: float = 0.025
     obs_clear_vel: float = 0.15
     obs_clear_air: float = 0.012
     obs_clear_max_dist: float = 0.34
+    hurdle_clear: float = 0.0
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
@@ -329,6 +330,8 @@ class MDP:
         sub_l = torch.tensor((-0.04, 0.0, 0.04), device=device)
         self.corr_d = sub_d.unsqueeze(-1).expand(CORRIDOR_BINS, 2, 3).reshape(CORRIDOR_BINS, 6)
         self.corr_l = sub_l.view(1, 1, 3).expand(CORRIDOR_BINS, 2, 3).reshape(CORRIDOR_BINS, 6)
+        # Dense 2cm sole grid for anti-aliased hurdle contact/clearance checks (never misses 4cm bars)
+        self.hurdle_sole_grid = terrain._rect((-0.10, 0.10, 11), (-0.04, 0.04, 3), device)
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -364,6 +367,15 @@ class MDP:
         ctx["gap_min"] = gap.gather(-1, gap.detach().argmin(-1, keepdim=True)).squeeze(-1)
         ctx["flat"] = ((gap - gap.mean(-1, keepdim=True)).clamp(-0.05, 0.05) ** 2).mean(-1)
         ctx["edge"] = terrain.hm.query_edge(pts).mean(-1)
+        if terrain.hm.hurdle is not None:
+            h_pts = terrain._points(foot_pos_w[..., :2], terrain._yaw2(foot_rot_w), self.hurdle_sole_grid)
+            hg = self.hurdle_sole_grid
+            h_sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * hg[:, 0] + foot_rot_w[..., 2, 1:2] * hg[:, 1]
+            hm_pts = terrain.hm.query_hurdle_nearest(h_pts)
+            ctx["hurdle_on"] = hm_pts.amax(dim=-1)
+            # Use nearest-node height on hurdle cells so vertical gap is crisp even on 4cm thin bars
+            h_gap = torch.where(hm_pts > 0.5, h_sole_z - terrain.hm.query_nearest(h_pts), torch.ones_like(h_sole_z))
+            ctx["hurdle_gap"] = h_gap.gather(-1, h_gap.detach().argmin(-1, keepdim=True)).squeeze(-1)
         return ctx
 
     def _geo(
@@ -697,6 +709,12 @@ class MDP:
         lava = self.terrain.hm.query_lava(foot_pos_w[..., :2])
         return ((lava > 0.5) & (clear < self.cfg.lava_clear)).any(-1)
 
+    def hurdle_hit(self, ctx: dict) -> torch.Tensor:
+        """True if any sole point overlaps a raised hurdle bar at or below bar_top + hurdle_clear."""
+        if self.cfg.hurdle_clear <= 0.0 or "hurdle_on" not in ctx:
+            return torch.zeros(ctx["fp"].shape[:-2], dtype=torch.bool, device=ctx["fp"].device)
+        return ((ctx["hurdle_on"] > 0.5) & (ctx["hurdle_gap"] < self.cfg.hurdle_clear)).any(-1)
+
     def soft_termination(
         self,
         state: tuple[torch.Tensor, ...],
@@ -713,6 +731,11 @@ class MDP:
         if self.cfg.lava_clear > 0:
             lava = self.terrain.hm.query_lava(ctx["fp"][..., :2])
             alive = alive * (1.0 - lava * torch.sigmoid((self.cfg.lava_clear - ctx["clear"]) / tz)).prod(-1)
+        if self.cfg.hurdle_clear > 0 and "hurdle_on" in ctx:
+            # Crisp 5mm transition so +3..4cm clean clearance stays >99% alive while kicking/stepping on bar terminates
+            alive = alive * (
+                1.0 - ctx["hurdle_on"].detach() * torch.sigmoid((self.cfg.hurdle_clear - ctx["hurdle_gap"]) / 0.005)
+            ).prod(-1)
         return 1.0 - alive
 
     def critic_features(

@@ -84,7 +84,7 @@ class Trainer:
             if reward_cfg.term_hole > 0:
                 out = out | (self.mdp.terrain.hole_margin(state[0], state[1]) < reward_cfg.term_hole)
             ctx = self.mdp.context(state)
-            return out | self.mdp.lava_hit(ctx["fp"], ctx["clear"])
+            return out | self.mdp.lava_hit(ctx["fp"], ctx["clear"]) | self.mdp.hurdle_hit(ctx)
 
         self.sim.extra_termination = extra_termination
 

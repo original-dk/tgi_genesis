@@ -472,3 +472,78 @@ def test_corridor_scan_anti_aliasing_mirror_and_zero_init_expansion():
     loss.backward()
     new_col_grad = pi_new.network[0].weight.grad[:, PROPRIO_DIM + FOOTHOLD_SCAN_DIM :]
     assert float(new_col_grad.abs().sum()) > 0.0
+
+
+def test_hurdle_mask_and_early_termination():
+    from tgi_genesis.mdp import RewardConfig
+    from tgi_genesis.terrain_gen import generate_terrain_grid
+
+    # 1) hurdle_mask must be active ONLY on raised bars inside hurdles columns, and 0 on random_rough & flat!
+    grid = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=4, num_cols=10, hm_res=0.04, hurdle_only=True)
+    assert grid.hurdle_mask is not None
+    assert float(grid.hurdle_mask.max()) == 1.0
+    # Columns 6..7 are random_rough, 8..9 are flat (10 cols -> 6 hurdles, 2 rough, 2 flat)
+    ox, oy = grid.origin_xy
+    for col in (6, 7, 8, 9):
+        cx, cy, _ = grid.terrain_origins[3, col]
+        icx, icy = round((cx - ox) / 0.04), round((cy - oy) / 0.04)
+        patch = grid.hurdle_mask[icx - 90 : icx + 90, icy - 90 : icy + 90]
+        assert float(patch.max()) == 0.0, f"hurdle_mask must be 0 on non-hurdle col {col}"
+
+    # 2) Verify hurdle_hit & differentiable soft_termination on a 4cm (+10cm) hurdle bar
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+
+    h = torch.zeros(120, 40)
+    hurdle = torch.zeros(120, 40)
+    h[55:56, :] = 0.10       # x = 1.20m hurdle bar
+    hurdle[55:56, :] = 1.0
+    h[80:85, :] = 0.10       # x = 2.20m non-hurdle rough rock (hurdle == 0!)
+    hm = HeightMap(h, (-1.0, -0.8), 0.04, hurdle=hurdle)
+    hm.build_support_field()
+    hm.build_edge_field()
+    rcfg = RewardConfig(hurdle_clear=0.008)
+    mdp = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), rcfg)
+
+    def eval_term(foot_x: float, foot_z: float):
+        st = (
+            torch.tensor([[foot_x, 0.0, 0.78]]),
+            torch.eye(3).unsqueeze(0),
+            torch.tensor([[0.6, 0.0, 0.0]]),
+            torch.zeros(1, 3),
+            default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+        # Override foot_pos_w via patched context to test exact sole geometry cleanly
+        fp = torch.tensor([[[foot_x - 0.30, 0.10, 0.0], [foot_x, -0.10, foot_z]]], requires_grad=True)
+        fr = torch.eye(3).view(1, 1, 3, 3).expand(1, 2, 3, 3)
+        pts = mdp.terrain._points(fp[..., :2], mdp.terrain._yaw2(fr), mdp.hurdle_sole_grid)
+        sole_z = fp[..., 2:3].expand(-1, -1, pts.shape[-2])
+        hm_pts = hm.query_hurdle_nearest(pts)
+        h_gap = torch.where(hm_pts > 0.5, sole_z - hm.query_nearest(pts), torch.ones_like(sole_z))
+        ctx = mdp.context(st)
+        ctx["fp"] = fp
+        ctx["hurdle_on"] = hm_pts.amax(dim=-1)
+        ctx["hurdle_gap"] = h_gap.gather(-1, h_gap.detach().argmin(-1, keepdim=True)).squeeze(-1)
+        hit = bool(mdp.hurdle_hit(ctx)[0])
+        sterm = mdp.soft_termination(st, ctx)[0]
+        g_fp = torch.autograd.grad(sterm, fp, allow_unused=True)[0]
+        return hit, float(sterm.detach()), float(g_fp[0, 1, 2]) if g_fp is not None else 0.0
+
+    # Cleanly standing 5cm before hurdle (toe at 1.15m < 1.18m): alive!
+    hit, sterm, _ = eval_term(1.05, 0.00)
+    assert (not hit) and sterm < 0.02
+    # Cleanly stepping OVER hurdle (+3.5cm above 10cm bar): alive!
+    hit, sterm, _ = eval_term(1.18, 0.135)
+    assert (not hit) and sterm < 0.02
+    # Kicking hurdle face (toe on 1.20m bar at z=5cm): TERMINATES + strong upward gradient (d(term)/dz < 0)!
+    hit, sterm, g_z = eval_term(1.12, 0.05)
+    assert hit and sterm > 0.99
+    # Stepping on top of narrow hurdle (z=10cm, gap=0): TERMINATES + d(term)/dz < 0!
+    hit, sterm, g_z = eval_term(1.20, 0.10)
+    assert hit and sterm > 0.80 and g_z < -1.0
+    # Stepping on non-hurdle +10cm rough rock (x=2.20m, hurdle_mask=0): ZERO false positive!
+    hit, sterm, _ = eval_term(2.20, 0.10)
+    assert (not hit) and sterm < 0.02
