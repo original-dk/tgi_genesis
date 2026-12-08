@@ -170,10 +170,10 @@ def _hurdles_tile(
     h = float(0.04 + difficulty * (0.12 - 0.04))
     d = np.maximum(np.abs(xx - cx), np.abs(yy - cy))
     z = np.zeros((nx, ny), dtype=np.float32)
-    max_r = min(cx, cy) - 0.35
+    max_r = min(cx, cy) - 0.30
     thin_first = bool(rng.integers(2))
-    for k, base_r in enumerate((1.40, 2.20, 3.00)):
-        r0 = base_r + float(rng.uniform(-0.08, 0.08))
+    for k, base_r in enumerate((1.15, 1.70, 2.25, 2.80, 3.35)):
+        r0 = base_r + float(rng.uniform(-0.06, 0.06))
         w = 0.04 if ((k % 2 == 0) == thin_first) else 0.12
         if r0 + w <= max_r:
             z = np.where((d >= r0) & (d <= r0 + w + 1e-5), h, z)

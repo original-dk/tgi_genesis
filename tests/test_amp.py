@@ -409,3 +409,66 @@ def test_hurdle_terrain_and_loophole_free_obs_clear():
     r_reb, g_reb, _ = eval_obs(1.08, 0.036, -0.5, 0.0, contact_r=1.0)
     assert r_hit < -0.01 and float(g_hit[0, 1, 2]) > 0.0
     assert r_reb < -0.01 and float(g_reb[0, 1, 2]) > 0.0
+
+
+def test_corridor_scan_anti_aliasing_mirror_and_zero_init_expansion():
+    from tgi_genesis.g1 import EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, mirror_scan
+    from tgi_genesis.policy import Policy
+    from tgi_genesis.trainer import Trainer
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+
+    # 4cm thin vertical plank (+10cm) at x = 1.20m (1 heightmap node wide)
+    h = torch.zeros(120, 40)
+    h[55:56, :] = 0.10  # origin (-1.0, -0.8), res=0.04 -> ix=55 is x=1.20m
+    hm = HeightMap(h, (-1.0, -0.8), 0.04)
+    hm.build_support_field()
+    hm.build_edge_field()
+    mdp = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+
+    cmd = torch.tensor([[0.6, 0.0, 0.0]])
+    # Sweep foot_x every 1cm from 0.88m to 1.14m while FPM foothold is 0.50m past plank (7x7 blind!)
+    fh_far = torch.tensor([[[0.60, 0.10], [0.60, -0.10]]])
+    for step_cm in range(88, 115):
+        fx = step_cm / 100.0
+        st = (
+            torch.tensor([[fx + 0.10, 0.0, 0.78]]),
+            torch.eye(3).unsqueeze(0),
+            torch.tensor([[0.6, 0.0, 0.0]]),
+            torch.zeros(1, 3),
+            default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+        ctx = mdp.context(st)
+        ctx["fp"] = torch.tensor([[[fx, 0.10, 0.02], [fx, -0.10, 0.02]]])
+        extra = mdp.perceive(st, ctx, fh_far, noise=False, command=cmd)
+        assert extra.shape == (1, EXTRA_OBS_DIM)
+        corr = extra[0, FOOTHOLD_SCAN_DIM:].view(2, 8)
+        # Every 1cm position MUST detect the +10cm plank (h_max - sole_z = 0.10 - 0.02 = +0.08m) -> 0% aliasing!
+        assert float(corr[0].max()) >= 0.079, f"Left corridor missed 4cm plank at fx={fx:.2f}m"
+        assert float(corr[1].max()) >= 0.079, f"Right corridor missed 4cm plank at fx={fx:.2f}m"
+
+    # Mirror scan swaps left/right corridor halves cleanly
+    raw = torch.randn(4, EXTRA_OBS_DIM)
+    mir = mirror_scan(raw)
+    assert mir.shape == raw.shape
+    torch.testing.assert_close(mir[:, FOOTHOLD_SCAN_DIM : FOOTHOLD_SCAN_DIM + 8], raw[:, FOOTHOLD_SCAN_DIM + 8 :])
+    torch.testing.assert_close(mir[:, FOOTHOLD_SCAN_DIM + 8 :], raw[:, FOOTHOLD_SCAN_DIM : FOOTHOLD_SCAN_DIM + 8])
+    torch.testing.assert_close(mirror_scan(mir), raw)
+
+    # Zero-init policy expansion (102 -> 118): exact output parity + non-zero gradients on new 16 columns
+    pi_old = Policy(PROPRIO_DIM, 1, (128, 64), extra_dim=FOOTHOLD_SCAN_DIM)
+    pi_new = Policy(PROPRIO_DIM, 1, (128, 64), extra_dim=EXTRA_OBS_DIM)
+    expanded = Trainer._load_policy_state(pi_new, pi_old.state_dict())
+    assert expanded is True
+    obs = torch.randn(5, 1, PROPRIO_DIM)
+    ex_118 = torch.randn(5, EXTRA_OBS_DIM)
+    torch.testing.assert_close(pi_new(obs, ex_118), pi_old(obs, ex_118[..., :FOOTHOLD_SCAN_DIM]), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(pi_new.extra_norm.var[FOOTHOLD_SCAN_DIM:], torch.full((16,), 0.05**2))
+    loss = pi_new(obs, ex_118).pow(2).sum()
+    loss.backward()
+    new_col_grad = pi_new.network[0].weight.grad[:, PROPRIO_DIM + FOOTHOLD_SCAN_DIM :]
+    assert float(new_col_grad.abs().sum()) > 0.0

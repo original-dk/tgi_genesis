@@ -183,6 +183,10 @@ SCAN_RES = 0.05
 SCAN_SIZE = (1.6, 1.0)
 SCAN_OFFSET = 0.5
 FOOTHOLD_SCAN_DIM = 2 * (2 + PATCH_N**2)  # 102
+CORRIDOR_BINS = 8
+CORRIDOR_SCAN_DIM = 2 * CORRIDOR_BINS  # 16 (per-foot forward swing-corridor max-height profile)
+CORRIDOR_NOISE = 0.02
+EXTRA_OBS_DIM = FOOTHOLD_SCAN_DIM + CORRIDOR_SCAN_DIM  # 118
 POLICY_OBS_DIM = PROPRIO_DIM + FOOTHOLD_SCAN_DIM  # 201
 BOOTSTRAP_FOOTHOLDS = ((0.0, 0.1), (0.0, -0.1))
 
@@ -300,9 +304,10 @@ def mirror_proprio(proprio: torch.Tensor) -> torch.Tensor:
 
 
 def mirror_scan(scan: torch.Tensor) -> torch.Tensor:
-    """Mirror foothold scan: swap feet, negate foothold y, flip each 7x7 patch along y."""
+    """Mirror foothold scan (+ optional per-foot swing-corridor scan): swap feet, negate y, flip patches."""
     stride = 2 + PATCH_N * PATCH_N
-    left_foot, right_foot = scan[..., :stride], scan[..., stride:]
+    fh_scan = scan[..., :FOOTHOLD_SCAN_DIM]
+    left_foot, right_foot = fh_scan[..., :stride], fh_scan[..., stride:]
     mirrored = []
     for source in (right_foot, left_foot):
         patch = (
@@ -312,4 +317,9 @@ def mirror_scan(scan: torch.Tensor) -> torch.Tensor:
             .reshape(*source.shape[:-1], PATCH_N * PATCH_N)
         )
         mirrored.append(torch.cat((source[..., 0:1], -source[..., 1:2], patch), dim=-1))
-    return torch.cat(mirrored, dim=-1)
+    out = torch.cat(mirrored, dim=-1)
+    if scan.shape[-1] > FOOTHOLD_SCAN_DIM:
+        corr = scan[..., FOOTHOLD_SCAN_DIM:]
+        half = corr.shape[-1] // 2
+        out = torch.cat((out, corr[..., half:], corr[..., :half]), dim=-1)
+    return out

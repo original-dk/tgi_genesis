@@ -338,7 +338,7 @@ def run_stair_trial(
                 obs = mdp_policy.proprio(state, a_prev, cmd, xi, noise=False)
                 fh = fpm(mdp_policy.system_state(state, cmd)) if use_fpm else bootstrap_footholds(1, device)
                 ctx_p = mdp_policy.context(state)
-                extra = mdp_policy.perceive(state, ctx_p, fh, noise=False)
+                extra = mdp_policy.perceive(state, ctx_p, fh, noise=False, command=cmd)
                 action_mj = mdp_policy.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
 
                 target = default_q + action_scale * action_mj
