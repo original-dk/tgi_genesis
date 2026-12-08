@@ -332,3 +332,82 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     # Loading a legacy single-expert state_dict (no stairs_up/down keys) must succeed cleanly
     legacy_sd = {"disc": trainer.disc.state_dict(), "opt": trainer.opt.state_dict()}
     trainer.load_state_dict(legacy_sd)
+
+
+def test_corridor_scan_invariants_expansion_and_hurdle_terrain():
+    from tgi_genesis.g1 import EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, mirror_scan
+    from tgi_genesis.policy import Policy
+    from tgi_genesis.terrain_gen import generate_terrain_grid
+    from tgi_genesis.trainer import Trainer
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+    cmd = torch.tensor([[0.6, 0.0, 0.0]])
+    fh_far = torch.tensor([[[0.60, 0.10], [0.60, -0.10]]])
+
+    def eval_corr(h_grid: torch.Tensor, fp_l: tuple[float, float, float], fp_r: tuple[float, float, float]):
+        hm = HeightMap(h_grid, (-1.0, -0.8), 0.04)
+        hm.build_support_field()
+        hm.build_edge_field()
+        mdp = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+        st = (
+            torch.tensor([[0.80, 0.0, 0.78]]),
+            torch.eye(3).unsqueeze(0),
+            torch.tensor([[0.6, 0.0, 0.0]]),
+            torch.zeros(1, 3),
+            default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+        ctx = mdp.context(st)
+        ctx["fp"] = torch.tensor([[fp_l, fp_r]], dtype=torch.float32, requires_grad=True)
+        extra = mdp.perceive(st, ctx, fh_far, noise=False, command=cmd)
+        assert extra.shape == (1, EXTRA_OBS_DIM)
+        corr = extra[0, FOOTHOLD_SCAN_DIM:].view(2, 8)
+        assert not corr.requires_grad, "corridor_scan must be pure detached perception"
+        return corr
+
+    # 1) 4cm thin plank (+10cm) anti-aliasing sweep across every 1cm offset (0% Nyquist aliasing!)
+    h_bar = torch.zeros(120, 40)
+    h_bar[55:56, :] = 0.10  # x = 1.20m
+    for step_cm in range(88, 115):
+        fx = step_cm / 100.0
+        c = eval_corr(h_bar, (fx, 0.10, 0.00), (fx, -0.10, 0.02))
+        assert float(c[0].max()) >= 0.099 and float(c[1].max()) >= 0.099, f"Missed 4cm plank at fx={fx:.2f}m"
+
+    # 2) Pure flat ground with swing foot lifted to 8cm -> identically 0.0 (zero -sole_z press-down!)
+    c_flat = eval_corr(torch.zeros(120, 40), (0.80, 0.10, 0.00), (0.85, -0.10, 0.08))
+    torch.testing.assert_close(c_flat, torch.zeros_like(c_flat), atol=1e-6, rtol=0.0)
+
+    # 3) Stairs down: low foot L on -15cm step, high foot R on 0.0 step -> zero crosstalk on R's own step
+    h_dn = torch.zeros(120, 40)
+    h_dn[50:, :] = -0.15
+    c_dn = eval_corr(h_dn, (1.10, 0.10, -0.15), (0.84, -0.10, 0.00))
+    assert float(c_dn[1, :3].abs().max()) < 1e-6
+
+    # 4) Stepping stones (-2.0m pit): stance L on Stone A (0.0), swing R over pit -> next stone reads 0.0 (no explosion!)
+    h_stone = torch.zeros(120, 40)
+    h_stone[45:52, :] = -2.0
+    c_stone = eval_corr(h_stone, (0.72, 0.10, 0.00), (0.92, -0.10, 0.08))
+    assert float(c_stone[1, 4:].abs().max()) < 1e-6
+
+    # 5) Mirror symmetry + lossless zero-init 102 -> 118 policy expansion
+    raw = torch.randn(4, EXTRA_OBS_DIM)
+    mir = mirror_scan(raw)
+    torch.testing.assert_close(mir[:, FOOTHOLD_SCAN_DIM : FOOTHOLD_SCAN_DIM + 8], raw[:, FOOTHOLD_SCAN_DIM + 8 :])
+    torch.testing.assert_close(mirror_scan(mir), raw)
+    pi_old = Policy(PROPRIO_DIM, 1, (128, 64), extra_dim=FOOTHOLD_SCAN_DIM)
+    pi_new = Policy(PROPRIO_DIM, 1, (128, 64), extra_dim=EXTRA_OBS_DIM)
+    assert Trainer._load_policy_state(pi_new, pi_old.state_dict()) is True
+    obs = torch.randn(5, 1, PROPRIO_DIM)
+    ex_118 = torch.randn(5, EXTRA_OBS_DIM)
+    torch.testing.assert_close(pi_new(obs, ex_118), pi_old(obs, ex_118[..., :FOOTHOLD_SCAN_DIM]), atol=1e-6, rtol=1e-6)
+
+    # 6) hurdle_only (50% hurdles + 20% rough + 30% flat) and optional full-terrain hurdle_cols
+    g_h = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=4, num_cols=10, hm_res=0.04, hurdle_only=True)
+    assert g_h.terrain_names == ("hurdles", "random_rough", "flat")
+    assert list(g_h.col_type).count(0) == 5 and list(g_h.col_type).count(1) == 2 and list(g_h.col_type).count(2) == 3
+    g_full = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=2, num_cols=20, hm_res=0.04, hurdle_cols=2)
+    assert len(g_full.col_type) == 23 and "hurdles" in g_full.terrain_names
+

@@ -89,6 +89,8 @@ class GenesisLocoSim:
             seed=seed,
             flat_only=bool(terrain_cfg.get("flat_only", False)),
             stairs_only=bool(terrain_cfg.get("stairs_only", False)),
+            hurdle_only=bool(terrain_cfg.get("hurdle_only", False)),
+            hurdle_cols=int(terrain_cfg.get("hurdle_cols", 0)),
         )
 
         self.render_resolution = render_resolution

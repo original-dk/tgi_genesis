@@ -29,6 +29,9 @@ class Policy(nn.Module):
             self.network[-1].bias.zero_()
         self.obs_norm = RunningNorm(obs_dim)
         self.extra_norm = RunningNorm(max(extra_dim, 1))
+        if extra_dim > FOOTHOLD_SCAN_DIM:
+            with torch.no_grad():
+                self.extra_norm.var[FOOTHOLD_SCAN_DIM:].fill_(0.05**2)
 
     def update_norms(self, obs: torch.Tensor, extra: torch.Tensor | None) -> None:
         self.obs_norm.update(obs)

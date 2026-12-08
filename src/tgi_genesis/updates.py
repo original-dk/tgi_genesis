@@ -192,7 +192,7 @@ class TrainingUpdates:
                 if use_fpm
                 else bootstrap_footholds(obs.shape[0], self.device)
             )
-        next_extra = self.mdp.perceive(next_state, next_ctx, footholds, xy_d, z_d)
+        next_extra = self.mdp.perceive(next_state, next_ctx, footholds, xy_d, z_d, command=cmd)
         imag_noise = max(float(self.config.policy["imag_noise"]), 1e-6)
         logp = -((action_isaac.detach() - mu) ** 2).sum(-1) / (2.0 * imag_noise**2)
         return next_state, next_ctx, torch.sigmoid(logits), action_mj, next_obs, next_extra, logp
@@ -267,7 +267,7 @@ class TrainingUpdates:
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
             c0 = hist["c1"][:, -2]
             fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(batch_size, dev)
-            extra = self.mdp.perceive(state, ctx, fh, xy_d, z_d)
+            extra = self.mdp.perceive(state, ctx, fh, xy_d, z_d, command=cmd)
             win0 = self.mdp.amp_frame(unflatten_state(hist["s"][:, -int(self.amp_trainer.cfg.frames) :])) if use_amp else None
 
         set_requires_grad(self.wm, self.critic, self.fpm, enabled=False)

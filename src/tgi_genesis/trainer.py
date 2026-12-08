@@ -23,7 +23,7 @@ from .amp import AMPConfig, AMPTrainer
 from .amp_data import AMP_FRAME_DIM
 from .buffer import ReplayBuffer
 from .foot_pred import FootholdPredictor, FPMTrainer
-from .g1 import CONTACT_BODIES, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, SOLE_HALF, XY_DRIFT, Z_DRIFT
+from .g1 import CONTACT_BODIES, EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, SOLE_HALF, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import MDP, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
@@ -98,11 +98,12 @@ class Trainer:
             kin.joint_mask(CONTACT_BODIES),
             SOLE_HALF,
         ).to(self.device)
+        policy_extra_dim = EXTRA_OBS_DIM if pi_cfg.get("corridor_scan", False) else FOOTHOLD_SCAN_DIM
         self.policy = Policy(
             obs_dim=PROPRIO_DIM,
             history_length=1,
             hidden_dims=tuple(pi_cfg["hidden"]),
-            extra_dim=FOOTHOLD_SCAN_DIM,
+            extra_dim=policy_extra_dim,
         ).to(self.device)
         self.policy_ema = copy.deepcopy(self.policy).requires_grad_(False)
         self.critic = Critic(self.mdp.critic_dim, hidden_dims=tuple(pi_cfg["critic_hidden"])).to(self.device)
@@ -210,7 +211,7 @@ class Trainer:
         else:
             footholds = bootstrap_footholds(self.sim.N, self.device)
         ctx = self.mdp.context(state)
-        extra = self.mdp.perceive(state, ctx, footholds, self.xy_drift, self.z_drift, noise=True)
+        extra = self.mdp.perceive(state, ctx, footholds, self.xy_drift, self.z_drift, noise=True, command=cmd)
         return obs, extra
 
     @torch.no_grad()
@@ -528,6 +529,34 @@ class Trainer:
         tmp_last.replace(output_dir / "last.pt")
         print(f"Saved checkpoint: {ckpt_path}", flush=True)
 
+    @staticmethod
+    def _load_policy_state(module: Policy, saved_sd: dict[str, torch.Tensor]) -> bool:
+        """Load policy weights; if extra_dim expanded (e.g. 102 -> 118), zero-init new input columns."""
+        cur_w = module.network[0].weight
+        old_w = saved_sd["network.0.weight"]
+        if old_w.shape == cur_w.shape:
+            module.load_state_dict(saved_sd)
+            return False
+        old_in = old_w.shape[1]
+        old_ex = saved_sd["extra_norm.mean"].shape[0]
+        if old_w.shape[0] != cur_w.shape[0] or old_in > cur_w.shape[1] or old_ex > module.extra_dim:
+            raise ValueError(
+                f"Incompatible policy input shape {tuple(old_w.shape)} -> {tuple(cur_w.shape)} "
+                f"(extra_dim {old_ex} -> {module.extra_dim})."
+            )
+        expanded = dict(saved_sd)
+        new_w = torch.zeros_like(cur_w)
+        new_w[:, :old_in] = old_w.to(device=cur_w.device, dtype=cur_w.dtype)
+        expanded["network.0.weight"] = new_w
+        new_mean = torch.zeros_like(module.extra_norm.mean)
+        new_mean[:old_ex] = saved_sd["extra_norm.mean"].to(device=new_mean.device, dtype=new_mean.dtype)
+        expanded["extra_norm.mean"] = new_mean
+        new_var = torch.full_like(module.extra_norm.var, 0.05**2)
+        new_var[:old_ex] = saved_sd["extra_norm.var"].to(device=new_var.device, dtype=new_var.dtype)
+        expanded["extra_norm.var"] = new_var
+        module.load_state_dict(expanded)
+        return True
+
     def load(self, path: str | Path) -> None:
         state = torch.load(path, map_location=self.device, weights_only=False)
         if state["iteration"] >= int(self.config.iterations):
@@ -535,11 +564,17 @@ class Trainer:
                 f"Checkpoint is at iteration {state['iteration']}; increase config.iterations to resume."
             )
         self.world_model.load_state_dict(state["world_model"])
-        self.policy.load_state_dict(state["policy"])
-        self.policy_ema.load_state_dict(state.get("policy_ema") or state["policy"])
+        expanded_pi = self._load_policy_state(self.policy, state["policy"])
+        self._load_policy_state(self.policy_ema, state.get("policy_ema") or state["policy"])
         self.critic.load_state_dict(state["critic"])
         self.fpm.load_state_dict(state["fpm"])
         for key, opt in (("opt_wm", self.opt_wm), ("opt_pi", self.opt_pi), ("opt_v", self.opt_v)):
+            if key == "opt_pi" and expanded_pi:
+                print(
+                    f"Expanded policy extra_dim -> {self.policy.extra_dim} (zero-init new weights; fresh opt_pi).",
+                    flush=True,
+                )
+                continue
             if key in state:
                 opt.load_state_dict(state[key])
         if self.amp_trainer is not None and "amp_prior" in state:

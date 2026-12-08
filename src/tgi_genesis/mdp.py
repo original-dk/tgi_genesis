@@ -13,6 +13,10 @@ from .g1 import (
     ANG_VEL_NOISE,
     ANG_VEL_SCALE,
     BOOTSTRAP_FOOTHOLDS,
+    CORRIDOR_BINS,
+    CORRIDOR_NOISE,
+    CORRIDOR_SCAN_DIM,
+    EXTRA_OBS_DIM,
     FOOTHOLD_SCAN_DIM,
     GRAV_NOISE,
     LIN_VEL_NOISE,
@@ -303,7 +307,14 @@ class MDP:
             for key in ("std_standing", "std_walking", "std_running")
         }
         self.critic_dim = INV_DIM + terrain.wm_dim + 2 + 6 + 3 + XI_NORM_DIM + terrain.critic_dim
-        self.extra_dim = FOOTHOLD_SCAN_DIM
+        self.extra_dim = EXTRA_OBS_DIM
+        # Anti-aliased per-foot forward swing-corridor scan: 8 bins over [0.04, 0.36]m,
+        # 2cm longitudinal sub-sampling (2 sub-points/bin) x 3 lateral offsets = 6 pts/bin -> amax.
+        bin_lo = 0.04 + 0.04 * torch.arange(CORRIDOR_BINS, device=device, dtype=torch.float32)
+        sub_d = torch.stack((bin_lo + 0.01, bin_lo + 0.03), dim=-1)  # (8, 2) at 2cm spacing
+        sub_l = torch.tensor((-0.04, 0.0, 0.04), device=device)
+        self.corr_d = sub_d.unsqueeze(-1).expand(CORRIDOR_BINS, 2, 3).reshape(CORRIDOR_BINS, 6)
+        self.corr_l = sub_l.view(1, 1, 3).expand(CORRIDOR_BINS, 2, 3).reshape(CORRIDOR_BINS, 6)
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -396,6 +407,51 @@ class MDP:
     def system_state(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
         return system_state(state, command, self.default_q_isaac, self.jmap)
 
+    def _corridor_scan(
+        self,
+        state: tuple[torch.Tensor, ...],
+        ctx: dict,
+        xy_drift: torch.Tensor | None = None,
+        z_drift: torch.Tensor | None = None,
+        noise: bool = True,
+        command: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """16-dim anti-aliased per-foot swing-corridor profile: h_max(d) - max(h_under, min_sole_z) over [0.04..0.36]m."""
+        fp_xy = ctx["fp"][..., :2].detach()  # (..., 2, 2)
+        min_sole_z = ctx["fp"][..., 2].detach().amin(dim=-1, keepdim=True)  # (..., 1)
+        yaw2 = yaw_mat(state[1].detach())[..., :2, :2]
+        fwd_w = yaw2[..., :, 0]  # torso forward heading (..., 2)
+        if command is not None:
+            cmd_xy = command[..., :2].detach()
+            cmd_n = cmd_xy.norm(dim=-1, keepdim=True)
+            u_cmd_b = cmd_xy / cmd_n.clamp(min=1e-4)
+            u_cmd_w = (yaw2 @ u_cmd_b.unsqueeze(-1)).squeeze(-1)
+            u_dir = torch.where(cmd_n > 0.05, u_cmd_w, fwd_w)
+        else:
+            u_dir = fwd_w
+        u_dir = u_dir.unsqueeze(-2).expand_as(fp_xy)  # (..., 2, 2)
+        u_lat = torch.stack((-u_dir[..., 1], u_dir[..., 0]), dim=-1)
+
+        if xy_drift is not None:
+            drift_w = (yaw2 @ xy_drift.unsqueeze(-1)).squeeze(-1).unsqueeze(-2)
+            fp_xy = fp_xy + drift_w
+
+        d_shape = (1,) * (fp_xy.ndim - 1) + (CORRIDOR_BINS, 6, 1)
+        pts = (
+            fp_xy.unsqueeze(-2).unsqueeze(-2)
+            + self.corr_d.view(d_shape) * u_dir.unsqueeze(-2).unsqueeze(-2)
+            + self.corr_l.view(d_shape) * u_lat.unsqueeze(-2).unsqueeze(-2)
+        )
+        h_bin = self.terrain.hm.query_nearest(pts).amax(dim=-1)  # (..., 2, 8)
+        h_under = self.terrain.hm.query_nearest(fp_xy)  # (..., 2)
+        # Reference = max(ground under this foot, lowest foot):
+        # 0 on flat ground (no -sole_z press-down), no pit explosion on stepping stones, no stairs-down crosstalk.
+        h_ref = torch.maximum(h_under, min_sole_z)  # (..., 2)
+        rel_h = h_bin - h_ref.unsqueeze(-1)
+        if noise:
+            rel_h = rel_h + _uniform(rel_h, CORRIDOR_NOISE)
+        return rel_h.clamp(-0.5, 0.5).flatten(-2)
+
     def perceive(
         self,
         state: tuple[torch.Tensor, ...],
@@ -404,10 +460,13 @@ class MDP:
         xy_drift: torch.Tensor | None = None,
         z_drift: torch.Tensor | None = None,
         noise: bool = True,
+        command: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.scan(
+        fh_scan = self.scan(
             state[0], state[1], ctx["torso_p"], ctx["torso_R"], footholds, xy_drift, z_drift, noise=noise
         )
+        corr_scan = self._corridor_scan(state, ctx, xy_drift, z_drift, noise=noise, command=command)
+        return torch.cat((fh_scan, corr_scan), dim=-1)
 
     def joint_target(self, action_mj: torch.Tensor) -> torch.Tensor:
         return self.default_q + self.action_scale * action_mj
