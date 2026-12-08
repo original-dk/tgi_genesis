@@ -22,13 +22,15 @@ from .terrain_gen import generate_single_terrain
 
 def _load_models(ckpt: dict, device: torch.device) -> tuple[Policy, FootholdPredictor, bool]:
     saved_cfg = ckpt["config"]
+    pi_sd = ckpt.get("policy_ema") or ckpt["policy"]
+    extra_dim = int(pi_sd["extra_norm.mean"].shape[0]) if "extra_norm.mean" in pi_sd else FOOTHOLD_SCAN_DIM
     policy = Policy(
         obs_dim=PROPRIO_DIM,
         history_length=1,
         hidden_dims=tuple(saved_cfg["policy"]["hidden"]),
-        extra_dim=FOOTHOLD_SCAN_DIM,
+        extra_dim=extra_dim,
     ).to(device)
-    policy.load_state_dict(ckpt.get("policy_ema") or ckpt["policy"])
+    policy.load_state_dict(pi_sd)
     policy.eval()
 
     fpm = FootholdPredictor(hidden_dims=tuple(saved_cfg["fpm"]["hidden"])).to(device)
@@ -88,7 +90,7 @@ def evaluate_checkpoint(
             obs = mdp.proprio(state, sim.a_prev, cmd, sim.xi(), noise=False)
             fh = fpm(mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(num_envs, dev)
             ctx = mdp.context(state)
-            extra = mdp.perceive(state, ctx, fh, noise=False)
+            extra = mdp.perceive(state, ctx, fh, noise=False, command=cmd)
             action_mj = mdp.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
             tr = sim.step(action_mj)
             falls |= tr["term"]
@@ -190,7 +192,7 @@ def render_videos(
                     obs = mdp.proprio(state, sim.a_prev, cmd_tensor, sim.xi(), noise=False)
                     fh = fpm(mdp.system_state(state, cmd_tensor)) if use_fpm else bootstrap_footholds(1, dev)
                     ctx = mdp.context(state)
-                    extra = mdp.perceive(state, ctx, fh, noise=False)
+                    extra = mdp.perceive(state, ctx, fh, noise=False, command=cmd_tensor)
                     action_mj = mdp.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
                     tr = sim.step(action_mj)
                     if bool(tr["term"][0]):

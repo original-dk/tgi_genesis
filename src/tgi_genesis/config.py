@@ -67,7 +67,10 @@ def load_config(path: str | Path = "config.json", resume: str | None = None, *, 
             "reward",
         )
         runtime_config = {name: values[name] for name in runtime_fields}
-        values = {**values, **saved_config, **runtime_config}
+        merged_policy = dict(saved_config.get("policy", {}))
+        if "corridor_scan" in values.get("policy", {}):
+            merged_policy["corridor_scan"] = values["policy"]["corridor_scan"]
+        values = {**values, **saved_config, **runtime_config, "policy": merged_policy}
 
     config = SimpleNamespace(**values)
     assert config.amp in ("none", "bf16"), "amp must be 'none' or 'bf16'"

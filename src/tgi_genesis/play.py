@@ -570,7 +570,7 @@ def run_play(
             ctx = mdp.context(state)
             obs = mdp.proprio(state, a_prev, cmd, xi, noise=False)
             fh = fpm(mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(1, device)
-            extra = mdp.perceive(state, ctx, fh, noise=False)
+            extra = mdp.perceive(state, ctx, fh, noise=False, command=cmd)
             action_mj = mdp.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
 
             robot.control_dofs_position(default_q + action_scale * action_mj, dof_idx)

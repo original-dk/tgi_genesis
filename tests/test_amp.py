@@ -332,3 +332,146 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     # Loading a legacy single-expert state_dict (no stairs_up/down keys) must succeed cleanly
     legacy_sd = {"disc": trainer.disc.state_dict(), "opt": trainer.opt.state_dict()}
     trainer.load_state_dict(legacy_sd)
+
+
+def test_corridor_scan_invariants_and_zero_init_expansion():
+    from tgi_genesis.g1 import EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, mirror_scan
+    from tgi_genesis.policy import Policy
+    from tgi_genesis.trainer import Trainer
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+    cmd = torch.tensor([[0.6, 0.0, 0.0]])
+    fh_far = torch.tensor([[[0.60, 0.10], [0.60, -0.10]]])
+
+    def eval_corr(h_grid: torch.Tensor, fp_l: tuple[float, float, float], fp_r: tuple[float, float, float]):
+        hm = HeightMap(h_grid, (-1.0, -0.8), 0.04)
+        hm.build_support_field()
+        hm.build_edge_field()
+        mdp = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+        st = (
+            torch.tensor([[0.80, 0.0, 0.78]]),
+            torch.eye(3).unsqueeze(0),
+            torch.tensor([[0.6, 0.0, 0.0]]),
+            torch.zeros(1, 3),
+            default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+        ctx = mdp.context(st)
+        ctx["fp"] = torch.tensor([[fp_l, fp_r]], dtype=torch.float32, requires_grad=True)
+        extra = mdp.perceive(st, ctx, fh_far, noise=False, command=cmd)
+        assert extra.shape == (1, EXTRA_OBS_DIM)
+        corr = extra[0, FOOTHOLD_SCAN_DIM:].view(2, 8)
+        assert not corr.requires_grad
+        return corr
+
+    # 1) 4cm thin plank (+10cm) anti-aliasing across every 1cm offset (0% aliasing)
+    h_bar = torch.zeros(120, 40)
+    h_bar[55:56, :] = 0.10  # x = 1.20m
+    for step_cm in range(88, 115):
+        fx = step_cm / 100.0
+        c = eval_corr(h_bar, (fx, 0.10, 0.00), (fx, -0.10, 0.105))
+        assert float(c[0].max()) >= 0.099 and float(c[1].max()) >= 0.099
+
+    # 2) Pure flat ground: lifted swing foot -> identically 0.0 (no -sole_z press-down)
+    c_flat = eval_corr(torch.zeros(120, 40), (0.80, 0.10, 0.00), (0.85, -0.10, 0.08))
+    torch.testing.assert_close(c_flat, torch.zeros_like(c_flat), atol=1e-6, rtol=0.0)
+
+    # 3) Stepping stones (-2m pit): stance on Stone A (0.0), swing over -2m pit -> Stone B reads 0.0
+    h_stone = torch.zeros(120, 40)
+    h_stone[45:52, :] = -2.0
+    c_stone = eval_corr(h_stone, (0.72, 0.10, 0.00), (0.92, -0.10, 0.08))
+    assert float(c_stone[1, 4:].abs().max()) < 1e-6
+
+    # 4) Mirror scan swaps L/R corridor halves cleanly
+    raw = torch.randn(4, EXTRA_OBS_DIM)
+    mir = mirror_scan(raw)
+    torch.testing.assert_close(mir[:, FOOTHOLD_SCAN_DIM : FOOTHOLD_SCAN_DIM + 8], raw[:, FOOTHOLD_SCAN_DIM + 8 :])
+    torch.testing.assert_close(mirror_scan(mir), raw)
+
+    # 5) Zero-init policy expansion (102 -> 118): exact parity + non-zero gradients
+    pi_old = Policy(PROPRIO_DIM, 1, (128, 64), extra_dim=FOOTHOLD_SCAN_DIM)
+    pi_new = Policy(PROPRIO_DIM, 1, (128, 64), extra_dim=EXTRA_OBS_DIM)
+    assert Trainer._load_policy_state(pi_new, pi_old.state_dict()) is True
+    obs = torch.randn(5, 1, PROPRIO_DIM)
+    ex = torch.randn(5, EXTRA_OBS_DIM)
+    torch.testing.assert_close(pi_new(obs, ex), pi_old(obs, ex[..., :FOOTHOLD_SCAN_DIM]), atol=1e-6, rtol=1e-6)
+    pi_new(obs, ex).pow(2).sum().backward()
+    assert float(pi_new.network[0].weight.grad[:, PROPRIO_DIM + FOOTHOLD_SCAN_DIM :].abs().sum()) > 0.0
+
+
+def test_trip_gated_amp_zero_fp_and_differentiable_cooldown():
+    from tgi_genesis.mdp import RewardConfig
+    from tgi_genesis.terrain_gen import generate_terrain_grid
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+
+    # 4cm plank (+10cm) at x = 1.20m + flat ground elsewhere + box (+10cm) at x >= 2.00m
+    h = torch.zeros(120, 40)
+    h[55:56, :] = 0.10
+    h[75:95, :] = 0.10
+    stair = torch.zeros(120, 40)
+    hm = HeightMap(h, (-1.0, -0.8), 0.04, stair=stair)
+    hm.build_support_field()
+    hm.build_edge_field()
+    rcfg = RewardConfig(trip_amp_scale=0.025, trip_amp_deadzone=0.018, trip_amp_decay=0.90, trip_amp_vel=0.10, trip_amp_air=0.012)
+    mdp = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), rcfg)
+
+    def eval_clean(fx: float, fz: float, vxy: float = 0.8, clear: float = 0.04, is_stair: float = 0.0):
+        fp = torch.tensor([[[0.50, 0.10, 0.0], [fx, -0.10, fz]]], dtype=torch.float32, requires_grad=True)
+        rot = torch.eye(3).view(1, 1, 3, 3).expand(1, 3, 3, 3)
+        fv = torch.tensor([[[0.0, 0.0, 0.0], [vxy, 0.0, 0.0]]], dtype=torch.float32)
+        ctx = {
+            "fp": fp,
+            "rot": rot,
+            "fv": fv,
+            "clear": torch.tensor([[0.0, clear]], dtype=torch.float32),
+            "is_stair": torch.tensor([is_stair], dtype=torch.float32),
+        }
+        clean = mdp.trip_clean(ctx)[0]
+        g = torch.autograd.grad(clean, fp, allow_unused=True)[0]
+        gz = float(g[0, 1, 2]) if g is not None else 0.0
+        return float(clean.detach()), gz
+
+    # 1) Pure flat swing & slight 7mm dip -> clean = 1.0 (0% FP)
+    c_flat, _ = eval_clean(0.60, -0.007, vxy=0.8, clear=0.04)
+    assert c_flat == 1.0
+    # 2) Cleanly landing on top of +10cm box -> clean = 1.0 (0% FP)
+    c_box, _ = eval_clean(2.20, 0.10, vxy=0.5, clear=0.0)
+    assert c_box == 1.0
+    # 3) Cleanly clearing 4cm plank at z = 11cm -> clean = 1.0 (0% FP)
+    c_over, _ = eval_clean(1.14, 0.11, vxy=0.8, clear=0.11)
+    assert c_over == 1.0
+    # 4) Planted stance foot (v=0, clear=0) right next to plank -> clean = 1.0 (0% FP)
+    c_stance, _ = eval_clean(1.12, 0.00, vxy=0.0, clear=0.0)
+    assert c_stance == 1.0
+    # 5) Stairs (is_stair=1) -> clean = 1.0 (0% FP)
+    c_stair, _ = eval_clean(1.14, 0.04, vxy=0.8, clear=0.04, is_stair=1.0)
+    assert c_stair == 1.0
+    # 6) Swinging foot kicking 4cm (+10cm) plank at z = 4cm -> drops below 0.25 AND strong positive upward gradient!
+    c_kick, gz_kick = eval_clean(1.14, 0.04, vxy=0.8, clear=0.04)
+    assert c_kick < 0.25 and gz_kick > 5.0, f"Expected strong trip drop & upward grad, got clean={c_kick}, gz={gz_kick}"
+
+    # 7) Differentiable exponential cooldown amplifies gradient across subsequent clean steps
+    clean_seq = torch.ones(16, 1)
+    kick_val = torch.tensor(0.20, requires_grad=True)
+    clean_seq = torch.cat((clean_seq[:4], kick_val.view(1, 1), clean_seq[5:]), dim=0)
+    gate_seq = mdp.trip_amp_gate_seq(clean_seq)
+    assert float(gate_seq[3, 0]) == 1.0
+    assert abs(float(gate_seq[4, 0]) - 0.20) < 1e-6
+    assert float(gate_seq[5, 0]) < 0.30 and float(gate_seq[15, 0]) < 0.80
+    gate_seq.sum().backward()
+    assert float(kick_val.grad) > 6.5, f"Cooldown should amplify kick gradient (~7.2x), got {float(kick_val.grad)}"
+
+    # 8) hurdle_only curriculum grid: 50% hurdles + 20% random_rough + 30% flat, flat 2m x 2m spawn center
+    grid = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=4, num_cols=10, hm_res=0.04, hurdle_only=True)
+    assert grid.terrain_names == ("hurdles", "random_rough", "flat")
+    assert int((grid.col_type == 0).sum()) == 5
+    assert int((grid.col_type == 1).sum()) == 2
+    assert int((grid.col_type == 2).sum()) == 3
+

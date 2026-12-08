@@ -60,6 +60,7 @@ class TrainingUpdates:
         self.last_event_share = torch.zeros((), device=self.device)
         self.last_amp_r_style = torch.zeros((), device=self.device)
         self.last_amp_tgate = torch.ones((), device=self.device)
+        self.last_amp_trip_gate = torch.ones((), device=self.device)
 
         if self.device.type == "cuda":
             if config.compile_world_model:
@@ -192,7 +193,7 @@ class TrainingUpdates:
                 if use_fpm
                 else bootstrap_footholds(obs.shape[0], self.device)
             )
-        next_extra = self.mdp.perceive(next_state, next_ctx, footholds, xy_d, z_d)
+        next_extra = self.mdp.perceive(next_state, next_ctx, footholds, xy_d, z_d, command=cmd)
         imag_noise = max(float(self.config.policy["imag_noise"]), 1e-6)
         logp = -((action_isaac.detach() - mu) ** 2).sum(-1) / (2.0 * imag_noise**2)
         return next_state, next_ctx, torch.sigmoid(logits), action_mj, next_obs, next_extra, logp
@@ -267,7 +268,7 @@ class TrainingUpdates:
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
             c0 = hist["c1"][:, -2]
             fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(batch_size, dev)
-            extra = self.mdp.perceive(state, ctx, fh, xy_d, z_d)
+            extra = self.mdp.perceive(state, ctx, fh, xy_d, z_d, command=cmd)
             win0 = self.mdp.amp_frame(unflatten_state(hist["s"][:, -int(self.amp_trainer.cfg.frames) :])) if use_amp else None
 
         set_requires_grad(self.wm, self.critic, self.fpm, enabled=False)
@@ -350,6 +351,9 @@ class TrainingUpdates:
                     ctx_all, float(acfg.terrain_min), float(acfg.terrain_scale)
                 ).view(horizon, batch_size)
                 styled = amp_ramp * gate * tgate * style
+            clean_seq = self.mdp.trip_clean(ctx_all).view(horizon, batch_size)
+            trip_gate = self.mdp.trip_amp_gate_seq(clean_seq)
+            styled = styled * trip_gate
             if float(acfg.lerp) > 0.0:
                 lerp = float(acfg.lerp)
                 r_amp = lerp * self.dt * styled
@@ -359,9 +363,11 @@ class TrainingUpdates:
                 rewards = rewards + r_amp
             self.last_amp_r_style = (r_amp.detach() / self.dt).mean()
             self.last_amp_tgate = tgate.detach().mean()
+            self.last_amp_trip_gate = trip_gate.detach().mean()
         else:
             self.last_amp_r_style = torch.zeros((), device=dev)
             self.last_amp_tgate = torch.ones((), device=dev)
+            self.last_amp_trip_gate = torch.ones((), device=dev)
         dones = dones.view(horizon, batch_size)
         alive = torch.cumprod(1.0 - dones, dim=0)
         survival_weights = torch.cat((torch.ones(1, batch_size, device=dev), alive[:-1]), dim=0)
