@@ -57,6 +57,10 @@ class RewardConfig:
     w_action_rate: float = -0.1
     w_clearance: float = -2.0
     clearance_target: float = 0.1
+    w_foot_colli: float = 0.0
+    foot_colli_dist: float = 0.30
+    foot_colli_margin: float = 0.03
+    foot_colli_slope: float = 0.8
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
@@ -315,6 +319,28 @@ class MDP:
         sub_l = torch.tensor((-0.04, 0.0, 0.04), device=device)
         self.corr_d = sub_d.unsqueeze(-1).expand(CORRIDOR_BINS, 2, 3).reshape(CORRIDOR_BINS, 6)
         self.corr_l = sub_l.view(1, 1, 3).expand(CORRIDOR_BINS, 2, 3).reshape(CORRIDOR_BINS, 6)
+        # Precompute one-sided max neighbor slope on heightmap (catches 1-node 4cm thin planks cleanly, unlike central diff)
+        h_grid = terrain.hm.h
+        h_pad = torch.nn.functional.pad(h_grid[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+        self.hm_slope = (
+            torch.maximum(
+                torch.maximum((h_grid - h_pad[2:, 1:-1]).abs(), (h_grid - h_pad[:-2, 1:-1]).abs()),
+                torch.maximum((h_grid - h_pad[1:-1, 2:]).abs(), (h_grid - h_pad[1:-1, :-2]).abs()),
+            )
+            / terrain.hm.res
+        )
+        # 30-deg cone ({-15, 0, +15} deg) x 2cm longitudinal rays over [0.06, foot_colli_dist]m (arXiv:2603.07928v2 Eq. 4-6)
+        fc_dist = max(float(self.cfg.foot_colli_dist), 0.14)
+        n_fc_d = max(2, int(round((fc_dist - 0.06) / 0.02)) + 1)
+        fc_d = torch.linspace(0.06, fc_dist, n_fc_d, device=device)
+        fc_ang = torch.tensor((-15.0, 0.0, 15.0), device=device) * (math.pi / 180.0)
+        dd_fc, aa_fc = torch.meshgrid(fc_d, fc_ang, indexing="ij")
+        self.fc_d = dd_fc.flatten()
+        self.fc_cos = torch.cos(aa_fc).flatten()
+        self.fc_sin = torch.sin(aa_fc).flatten()
+        d_unsafe_toe = max(fc_dist - 0.10, 0.04)
+        self.fc_d_factor = (1.0 - (self.fc_d - 0.10).clamp(min=0.0) / d_unsafe_toe).clamp(min=0.0)
+        self.fc_near_wall = (self.fc_d <= 0.14).float()
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -572,6 +598,56 @@ class MDP:
 
         foot_vxy = foot_vel_w[..., :2].norm(dim=-1)
         r_clearance = (torch.relu(cf.clearance_target - ctx["gap_min"]) * foot_vxy).sum(-1) * active
+        if cf.w_foot_colli != 0.0:
+            # BPTT-adapted Foot-collision penalty (arXiv:2603.07928v2 Eq. 4-6):
+            # detach horizontal approach velocity & distance factor (blocks v_xy->0 braking shortcut),
+            # multiply by differentiable vertical clearance relu(h_obs + margin - sole_z) for pure upward sole_z gradient.
+            fp_xy = ctx["fp"][..., :2].detach()
+            sole_z_d = ctx["fp"][..., 2].detach()
+            vxy_d = foot_vel_w[..., :2].detach()
+            vnorm_d = vxy_d.norm(dim=-1)
+            cmd_xy = command[..., :2].detach()
+            cmd_spd_d = cmd_xy.norm(dim=-1)
+            u_cmd_b = cmd_xy / cmd_spd_d.clamp(min=1e-4).unsqueeze(-1)
+            u_cmd_w = (yaw_mat(base_rot_mat_w.detach())[..., :2, :2] @ u_cmd_b.unsqueeze(-1)).squeeze(-1)
+            u_cmd_w = u_cmd_w.unsqueeze(-2).expand_as(vxy_d)
+            u_vel = vxy_d / vnorm_d.clamp(min=1e-4).unsqueeze(-1)
+            u_v = torch.where((vnorm_d >= 0.10).unsqueeze(-1), u_vel, u_cmd_w)
+            u_lat = torch.stack((-u_v[..., 1], u_v[..., 0]), dim=-1)
+            p_shape = (1,) * (fp_xy.ndim - 1) + (-1, 1)
+            pts_fc = (
+                fp_xy.unsqueeze(-2)
+                + (self.fc_d * self.fc_cos).view(p_shape) * u_v.unsqueeze(-2)
+                + (self.fc_d * self.fc_sin).view(p_shape) * u_lat.unsqueeze(-2)
+            )
+            hm = self.terrain.hm
+            i_fc = ((pts_fc[..., 0] - hm.ox) / hm.res).round().long().clamp(0, hm.nx - 1)
+            j_fc = ((pts_fc[..., 1] - hm.oy) / hm.res).round().long().clamp(0, hm.ny - 1)
+            h_pts = hm.h[i_fc, j_fc]
+            s_pts = self.hm_slope[i_fc, j_fc]
+            h_under = hm.query_nearest(fp_xy)
+            # If airborne foot stalls right against a vertical wall (d <= 14cm), keep firing via cmd_spd fallback
+            stalled_air = ((vnorm_d < 0.15) & (ctx["clear"].detach() > 0.02) & (cmd_spd_d.unsqueeze(-1) > 0.05)).float()
+            v_fallback = cmd_spd_d.clamp(max=0.6).unsqueeze(-1).expand_as(vnorm_d)
+            v_eff = vnorm_d.unsqueeze(-1) + (
+                (v_fallback - vnorm_d).clamp(min=0.0).unsqueeze(-1)
+                * stalled_air.unsqueeze(-1)
+                * self.fc_near_wall.view(p_shape[:-1])
+            )
+            p_colli = (v_eff * self.fc_cos.view(p_shape[:-1])).clamp(min=0.0)
+            d_colli = self.fc_d_factor.view(p_shape[:-1])
+            valid = (
+                (s_pts > cf.foot_colli_slope)
+                & (h_pts > (h_under.unsqueeze(-1) + 0.025))
+                & ((h_pts + cf.foot_colli_margin) > sole_z_d.unsqueeze(-1))
+            ).float()
+            score = valid * p_colli * d_colli * torch.relu(h_pts + cf.foot_colli_margin - sole_z_d.unsqueeze(-1))
+            idx_star = score.argmax(dim=-1, keepdim=True)
+            w_star = (valid * p_colli * d_colli).gather(-1, idx_star).squeeze(-1).detach()
+            h_star = h_pts.gather(-1, idx_star).squeeze(-1).detach()
+            r_foot_colli = (w_star * torch.relu(h_star + cf.foot_colli_margin - ctx["fp"][..., 2])).sum(-1) * active
+        else:
+            r_foot_colli = torch.zeros_like(r_clearance)
         r_slip = ((foot_vel_w[..., :2] ** 2).sum(-1) * contact).sum(-1) * active
         r_bav = (base_ang_vel_w[..., :2] ** 2).sum(-1)
 
@@ -610,6 +686,7 @@ class MDP:
             + cf.w_edge * r_edge
             + cf.w_flat * r_flat
             + cf.w_clearance * r_clearance
+            + cf.w_foot_colli * r_foot_colli
         )
         reg = (
             cf.w_impact * r_impact

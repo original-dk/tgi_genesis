@@ -411,3 +411,90 @@ def test_corridor_scan_invariants_expansion_and_hurdle_terrain():
     g_full = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=2, num_cols=20, hm_res=0.04, hurdle_cols=2)
     assert len(g_full.col_type) == 23 and "hurdles" in g_full.terrain_names
 
+
+def test_bptt_foot_collision_penalty_invariants_and_gradients():
+    from tgi_genesis.mdp import RewardConfig
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+
+    def eval_fc(h_grid: torch.Tensor, fp_l, fp_r, fv_l, fv_r, cmd_xy=(0.6, 0.0), clear_lr=(0.0, 0.05)):
+        hm = HeightMap(h_grid, (-1.0, -0.8), 0.04)
+        hm.build_support_field()
+        hm.build_edge_field()
+        rcfg = RewardConfig(w_foot_colli=-15.0, foot_colli_dist=0.30, foot_colli_margin=0.03, foot_colli_slope=0.8)
+        mdp_on = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), rcfg)
+        rcfg_off = RewardConfig(w_foot_colli=0.0)
+        mdp_off = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), rcfg_off)
+        st = (
+            torch.tensor([[0.90, 0.0, 0.78]]),
+            torch.eye(3).unsqueeze(0),
+            torch.tensor([[cmd_xy[0], cmd_xy[1], 0.0]]),
+            torch.zeros(1, 3),
+            default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+        cmd = torch.tensor([[cmd_xy[0], cmd_xy[1], 0.0]])
+        a = torch.zeros(1, NUM_JOINTS)
+        c = torch.tensor([[1.0, 0.0]])
+        ctx = mdp_on.context(st)
+        fp = torch.tensor([[fp_l, fp_r]], dtype=torch.float32, requires_grad=True)
+        fv = torch.tensor([[fv_l, fv_r]], dtype=torch.float32, requires_grad=True)
+        ctx["fp"] = fp
+        ctx["fv"] = fv
+        ctx["clear"] = torch.tensor([list(clear_lr)], dtype=torch.float32)
+        ctx["ff"] = torch.zeros(1, 2, dtype=torch.float32)
+        t_on, _ = mdp_on.reward_components(st, ctx, c, a, a, cmd, dt=1.0)
+        t_off, _ = mdp_off.reward_components(st, ctx, c, a, a, cmd, dt=1.0)
+        diff = t_on - t_off  # exact w_foot_colli * r_foot_colli (<= 0)
+        g_fp, g_fv = torch.autograd.grad(diff.sum(), (fp, fv), allow_unused=True)
+        gz = float(g_fp[0, 1, 2]) if g_fp is not None else 0.0
+        gv = float(g_fv.abs().sum()) if g_fv is not None else 0.0
+        return float(diff.detach()), gz, gv
+
+    # 1) Pure flat ground at high swing velocity -> strictly 0.0
+    d_flat, _, _ = eval_fc(torch.zeros(120, 40), (0.80, 0.10, 0.0), (1.00, -0.10, 0.04), (0, 0, 0), (1.5, 0, 0))
+    assert d_flat == 0.0
+
+    # 2) Steep smooth ramp (slope = 0.55 <= 0.8) -> strictly 0.0
+    xs = torch.arange(120, dtype=torch.float32) * 0.04
+    h_ramp = (xs.unsqueeze(1) * 0.55).expand(120, 40).clone()
+    z_r = float(h_ramp[50, 20]) + 0.04
+    d_ramp, _, _ = eval_fc(h_ramp, (0.80, 0.10, float(h_ramp[45, 20])), (1.00, -0.10, z_r), (0, 0, 0), (1.5, 0, 0))
+    assert d_ramp == 0.0, f"Smooth 0.55 ramp triggered foot_colli: {d_ramp}"
+
+    # 3) Small pebbles (+2cm, slope = 0.50 <= 0.8) -> strictly 0.0
+    h_peb = torch.zeros(120, 40)
+    h_peb[55:56, :] = 0.02
+    d_peb, _, _ = eval_fc(h_peb, (0.80, 0.10, 0.0), (1.00, -0.10, 0.01), (0, 0, 0), (1.5, 0, 0))
+    assert d_peb == 0.0
+
+    # 4) Stairs down / stepping-stone pit -> strictly 0.0
+    h_dn = torch.zeros(120, 40)
+    h_dn[52:, :] = -0.15
+    d_dn, _, _ = eval_fc(h_dn, (0.80, 0.10, 0.0), (1.00, -0.10, 0.04), (0, 0, 0), (1.5, 0, 0))
+    assert d_dn == 0.0
+
+    # 5) 4cm thin plank (+10cm at x=1.20m): planted stance foot -> 0.0; swinging foot -> strong penalty + pure upward sole_z grad + ZERO v_xy braking grad!
+    h_bar = torch.zeros(120, 40)
+    h_bar[55:56, :] = 0.10
+    d_stance, _, _ = eval_fc(h_bar, (0.80, 0.10, 0.0), (1.00, -0.10, 0.0), (0, 0, 0), (0.0, 0, 0), clear_lr=(0.0, 0.0))
+    assert d_stance == 0.0, f"Planted stance foot triggered foot_colli: {d_stance}"
+    d_swing, gz, gv = eval_fc(h_bar, (0.80, 0.10, 0.0), (1.00, -0.10, 0.05), (0, 0, 0), (1.2, 0, 0), clear_lr=(0.0, 0.05))
+    assert d_swing < -0.5, f"Expected strong penalty approaching 4cm plank, got {d_swing}"
+    assert gz > 5.0, f"Expected strong upward d(reward)/d(sole_z) > 0, got {gz}"
+    assert gv == 0.0, f"BPTT braking shortcut leak: d(reward)/d(v_xy) must be 0, got {gv}"
+
+    # 6) Once foot clears above h_obs + margin (10 + 3 = 13cm) -> strictly 0.0!
+    d_clear, gz_c, _ = eval_fc(h_bar, (0.80, 0.10, 0.0), (1.00, -0.10, 0.135), (0, 0, 0), (1.2, 0, 0), clear_lr=(0.0, 0.135))
+    assert d_clear == 0.0 and gz_c == 0.0
+
+    # 7) Omnidirectional: sideways swing (v_y = +1.2 m/s) toward lateral 4cm plank at y=+0.20m -> fires!
+    h_lat = torch.zeros(120, 40)
+    h_lat[:, 25:26] = 0.10  # y = -0.8 + 25*0.04 = +0.20m
+    d_lat, gz_l, gv_l = eval_fc(h_lat, (0.80, -0.20, 0.0), (0.80, 0.00, 0.05), (0, 0, 0), (0.0, 1.2, 0), cmd_xy=(0.0, 0.6))
+    assert d_lat < -0.5 and gz_l > 5.0 and gv_l == 0.0
+
+
