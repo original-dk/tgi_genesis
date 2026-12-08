@@ -278,7 +278,9 @@ def _pit_step_tile(nx: int, ny: int, res: float, difficulty: float) -> tuple[np.
     return z, float(-depth)
 
 
-def _allocate_columns(num_cols: int, stones_share: float, pit_step: float) -> tuple[list[str], np.ndarray, np.ndarray]:
+def _allocate_columns(
+    num_cols: int, stones_share: float, pit_step: float, hurdle_cols: int = 0
+) -> tuple[list[str], np.ndarray, np.ndarray]:
     """Allocate columns across terrain types, matching upstream ``isaac_terrains_cfg``."""
     base_weights = {
         "pyramid_stairs": 0.15,
@@ -293,6 +295,9 @@ def _allocate_columns(num_cols: int, stones_share: float, pit_step: float) -> tu
     names = list(base_weights.keys()) + ["stepping_stones", "stepping_stones_flat"]
     if pit_step > 0:
         names.append("pit_step")
+    n_hurdles = max(0, int(hurdle_cols))
+    if n_hurdles > 0:
+        names.append("hurdles")
 
     n_stones = round(stones_share * num_cols)
     total_cols = num_cols + (1 if pit_step > 0 else 0)
@@ -304,7 +309,7 @@ def _allocate_columns(num_cols: int, stones_share: float, pit_step: float) -> tu
         others.append("pit_step")
     if total_cols < n_stones + len(others):
         # Small test grids: distribute proportionally across available columns
-        col_types = np.arange(total_cols) % len(names)
+        col_types = np.arange(total_cols + n_hurdles) % len(names)
         counts = np.bincount(col_types, minlength=len(names)).astype(np.float32)
         return names, col_types.astype(np.int64), counts / counts.sum()
 
@@ -323,6 +328,8 @@ def _allocate_columns(num_cols: int, stones_share: float, pit_step: float) -> tu
         col_list.extend([name_to_idx[name]] * int(count))
     col_list.extend([name_to_idx["stepping_stones"]] * int(n_rough_stones))
     col_list.extend([name_to_idx["stepping_stones_flat"]] * int(n_flat_stones))
+    if n_hurdles > 0:
+        col_list.extend([name_to_idx["hurdles"]] * n_hurdles)
 
     col_type = np.array(col_list, dtype=np.int64)
     proportions = np.bincount(col_type, minlength=len(names)).astype(np.float32) / len(col_type)
@@ -429,6 +436,7 @@ def generate_terrain_grid(
     stairs_only: bool = False,
     rough_only: bool = False,
     hurdle_only: bool = False,
+    hurdle_cols: int = 0,
 ) -> TerrainGrid:
     """Generate a curriculum grid of 2.5D terrains at resolution ``hm_res``."""
     rng = np.random.default_rng(seed)
@@ -462,7 +470,7 @@ def generate_terrain_grid(
         col_type = np.array([0] * n_rough + [1] * n_flat, dtype=np.int64)
         proportions = np.array([n_rough, n_flat], dtype=np.float32) / float(num_cols)
     else:
-        terrain_names, col_type, proportions = _allocate_columns(num_cols, stones_share, pit_step)
+        terrain_names, col_type, proportions = _allocate_columns(num_cols, stones_share, pit_step, hurdle_cols=hurdle_cols)
 
     actual_cols = len(col_type)
     total_nx = num_rows * tile_nx + 2 * border_n + 1

@@ -442,9 +442,9 @@ class MDP:
         noise: bool = True,
         command: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """16-dim anti-aliased per-foot swing-corridor max-height profile: h_max(d) - sole_z over [0.04..0.36]m."""
+        """16-dim anti-aliased per-foot swing-corridor profile: h_max(d) - max(h_under, min_sole_z) over [0.04..0.36]m."""
         fp_xy = ctx["fp"][..., :2].detach()  # (..., 2, 2)
-        sole_z = ctx["fp"][..., 2]           # (..., 2)
+        min_sole_z = ctx["fp"][..., 2].detach().amin(dim=-1, keepdim=True)  # (..., 1)
         yaw2 = yaw_mat(state[1].detach())[..., :2, :2]
         fwd_w = yaw2[..., :, 0]  # torso forward heading (..., 2)
         if command is not None:
@@ -471,9 +471,11 @@ class MDP:
             + self.corr_l.view(d_shape) * u_lat.unsqueeze(-2).unsqueeze(-2)
         )
         h_bin = self.terrain.hm.query_nearest(pts).amax(dim=-1)  # (..., 2, 8)
-        rel_h = h_bin - sole_z.unsqueeze(-1)
-        if z_drift is not None:
-            rel_h = rel_h - z_drift[..., None, None]
+        h_under = self.terrain.hm.query_nearest(fp_xy)  # (..., 2)
+        # Reference = max(ground under this foot, lowest foot):
+        # 0 on flat ground (no -sole_z press-down), no pit explosion on stepping stones, no stairs-down crosstalk.
+        h_ref = torch.maximum(h_under, min_sole_z)  # (..., 2)
+        rel_h = h_bin - h_ref.unsqueeze(-1)
         if noise:
             rel_h = rel_h + _uniform(rel_h, CORRIDOR_NOISE)
         return rel_h.clamp(-0.5, 0.5).flatten(-2)

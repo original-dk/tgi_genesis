@@ -547,3 +547,75 @@ def test_hurdle_mask_and_early_termination():
     # Stepping on non-hurdle +10cm rough rock (x=2.20m, hurdle_mask=0): ZERO false positive!
     hit, sterm, _ = eval_term(2.20, 0.10)
     assert (not hit) and sterm < 0.02
+
+
+def test_corridor_reference_invariants_and_full_terrain_hurdles():
+    from tgi_genesis.g1 import FOOTHOLD_SCAN_DIM
+    from tgi_genesis.terrain_gen import generate_terrain_grid
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+    cmd = torch.tensor([[0.6, 0.0, 0.0]])
+    fh_far = torch.tensor([[[0.60, 0.10], [0.60, -0.10]]])
+
+    def eval_corr(h_grid: torch.Tensor, fp_l: tuple[float, float, float], fp_r: tuple[float, float, float]):
+        hm = HeightMap(h_grid, (-1.0, -0.8), 0.04)
+        hm.build_support_field()
+        hm.build_edge_field()
+        mdp = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+        st = (
+            torch.tensor([[0.80, 0.0, 0.78]]),
+            torch.eye(3).unsqueeze(0),
+            torch.tensor([[0.6, 0.0, 0.0]]),
+            torch.zeros(1, 3),
+            default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+        ctx = mdp.context(st)
+        fp = torch.tensor([[fp_l, fp_r]], dtype=torch.float32, requires_grad=True)
+        ctx["fp"] = fp
+        extra = mdp.perceive(st, ctx, fh_far, noise=False, command=cmd)
+        corr = extra[0, FOOTHOLD_SCAN_DIM:].view(2, 8)
+        assert not corr.requires_grad, "corridor_scan must be pure detached perception (no sole_z BPTT coupling)"
+        return corr
+
+    # 1) Pure flat ground: swing foot lifted to 8cm -> corridor MUST be identically 0.0 (zero -sole_z press-down!)
+    h_flat = torch.zeros(120, 40)
+    c_flat = eval_corr(h_flat, (0.80, 0.10, 0.00), (0.85, -0.10, 0.08))
+    torch.testing.assert_close(c_flat, torch.zeros_like(c_flat), atol=1e-6, rtol=0.0)
+
+    # 2) Stairs down / box step-down: low foot L on -15cm step, high foot R on 0.0 step -> ZERO false bump on R's own step!
+    h_dn = torch.zeros(120, 40)
+    h_dn[50:, :] = -0.15  # drop-off at x = 1.00m (ix=50)
+    c_dn = eval_corr(h_dn, (1.10, 0.10, -0.15), (0.84, -0.10, 0.00))
+    # High foot R bins 0..3 ([0.88..1.00]m) on upper step must read 0.0 (not +0.15m!), bins past 1.00m read -0.15m
+    assert float(c_dn[1, :3].abs().max()) < 1e-6, f"Stairs-down crosstalk on high foot R: {c_dn[1]}"
+    assert float(c_dn[1, 5:].max()) <= -0.149, f"Expected -0.15m drop-off ahead of R: {c_dn[1]}"
+
+    # 3) Stepping stones (-2.0m pit): stance L on Stone A (0.0), swing R flying over -2.0m pit -> next stone (0.0) reads 0.0!
+    h_stone = torch.zeros(120, 40)
+    h_stone[45:52, :] = -2.0  # -2.0m pit over x in [0.80, 1.08)m, Stone B starts at x=1.08m (0.0m)
+    c_stone = eval_corr(h_stone, (0.72, 0.10, 0.00), (0.92, -0.10, 0.08))
+    # Swing foot R is over -2.0m pit; bins hitting Stone B (0.0m) MUST read 0.0, NOT +0.50m fake wall!
+    assert float(c_stone[1, 4:].abs().max()) < 1e-6, f"Stepping-stone pit exploded corridor: {c_stone[1]}"
+
+    # 4) 4cm thin plank (+10cm): swing foot ALREADY lifted to 10.5cm -> still sees full +0.10m (no early shutoff at 10cm!)
+    h_bar = torch.zeros(120, 40)
+    h_bar[55:56, :] = 0.10  # x = 1.20m
+    c_bar = eval_corr(h_bar, (0.80, 0.10, 0.00), (1.02, -0.10, 0.105))
+    assert float(c_bar[1].max()) >= 0.099, f"Corridor prematurely shut off above 10cm bar: {c_bar[1]}"
+
+    # 5) Full terrain with hurdle_cols=2 preserves all 11 upstream terrain types + adds 2 hurdle columns (23 total)
+    grid = generate_terrain_grid(
+        size=(8.0, 8.0), border_width=2.0, num_rows=4, num_cols=20, hm_res=0.04, stones_share=0.6, pit_step=0.05, hurdle_cols=2
+    )
+    assert len(grid.col_type) == 23
+    assert "hurdles" in grid.terrain_names
+    assert "pyramid_stairs" in grid.terrain_names and "pyramid_stairs_inv" in grid.terrain_names
+    assert "stepping_stones" in grid.terrain_names and "flat" in grid.terrain_names
+    hurdle_idx = grid.terrain_names.index("hurdles")
+    assert int((grid.col_type == hurdle_idx).sum()) == 2
+    assert grid.hurdle_mask is not None and float(grid.hurdle_mask.max()) == 1.0
+
