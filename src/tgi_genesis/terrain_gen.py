@@ -160,6 +160,28 @@ def _random_rough_tile(
     return z.astype(np.float32), 0.0
 
 
+def _hurdles_tile(
+    nx: int, ny: int, res: float, difficulty: float, rng: np.random.Generator
+) -> tuple[np.ndarray, float]:
+    """Concentric vertical hurdles (4cm thin planks & 12cm ridges) around a 2m x 2m flat spawn platform."""
+    xx, yy = _tile_coords(nx, ny, res)
+    sx, sy = (nx - 1) * res, (ny - 1) * res
+    cx, cy = sx / 2.0, sy / 2.0
+    h = float(0.04 + difficulty * (0.12 - 0.04))
+    d = np.maximum(np.abs(xx - cx), np.abs(yy - cy))
+    z = np.zeros((nx, ny), dtype=np.float32)
+    max_r = min(cx, cy) - 0.35
+    thin_first = bool(rng.integers(2))
+    for k, base_r in enumerate((1.40, 2.20, 3.00)):
+        r0 = base_r + float(rng.uniform(-0.08, 0.08))
+        w = 0.04 if ((k % 2 == 0) == thin_first) else 0.12
+        if r0 + w <= max_r:
+            z = np.where((d >= r0) & (d <= r0 + w + 1e-5), h, z)
+    platform = (np.abs(xx - cx) <= 1.0) & (np.abs(yy - cy) <= 1.0)
+    z = np.where(platform, 0.0, z)
+    return z.astype(np.float32), 0.0
+
+
 def _pyramid_slope_tile(
     nx: int, ny: int, res: float, difficulty: float, inverted: bool = False
 ) -> tuple[np.ndarray, float]:
@@ -321,6 +343,8 @@ def _build_tile(
         tile, center_z = _boxes_tile(nx, ny, res, difficulty, rng)
     elif terrain_name == "random_rough":
         tile, center_z = _random_rough_tile(nx, ny, res, difficulty, rng)
+    elif terrain_name == "hurdles":
+        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng)
     elif terrain_name == "hf_pyramid_slope":
         tile, center_z = _pyramid_slope_tile(nx, ny, res, difficulty, inverted=False)
     elif terrain_name == "hf_pyramid_slope_inv":
@@ -394,6 +418,7 @@ def generate_terrain_grid(
     flat_only: bool = False,
     stairs_only: bool = False,
     rough_only: bool = False,
+    hurdle_only: bool = False,
 ) -> TerrainGrid:
     """Generate a curriculum grid of 2.5D terrains at resolution ``hm_res``."""
     rng = np.random.default_rng(seed)
@@ -413,6 +438,13 @@ def generate_terrain_grid(
         n_dn = num_cols - n_flat - n_up
         col_type = np.array([0] * n_dn + [1] * n_up + [2] * n_flat, dtype=np.int64)
         proportions = np.array([n_dn, n_up, n_flat], dtype=np.float32) / float(num_cols)
+    elif hurdle_only:
+        terrain_names = ["hurdles", "random_rough", "flat"]
+        n_flat = max(1, round(0.2 * num_cols))
+        n_rough = max(1, round(0.2 * num_cols))
+        n_hurdle = max(1, num_cols - n_flat - n_rough)
+        col_type = np.array([0] * n_hurdle + [1] * n_rough + [2] * n_flat, dtype=np.int64)
+        proportions = np.array([n_hurdle, n_rough, n_flat], dtype=np.float32) / float(len(col_type))
     elif rough_only:
         terrain_names = ["random_rough", "flat"]
         n_flat = max(1, round(0.3 * num_cols))

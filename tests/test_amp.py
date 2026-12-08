@@ -332,3 +332,80 @@ def test_stair_datasets_and_multi_expert_amp_routing():
     # Loading a legacy single-expert state_dict (no stairs_up/down keys) must succeed cleanly
     legacy_sd = {"disc": trainer.disc.state_dict(), "opt": trainer.opt.state_dict()}
     trainer.load_state_dict(legacy_sd)
+
+
+def test_hurdle_terrain_and_loophole_free_obs_clear():
+    from tgi_genesis.mdp import RewardConfig
+    from tgi_genesis.terrain_gen import generate_terrain_grid
+
+    # 1) hurdle_only curriculum grid: 60% hurdles + 20% random_rough + 20% flat, flat 2m x 2m spawn center
+    grid = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=10, num_cols=10, hm_res=0.04, hurdle_only=True)
+    assert grid.terrain_names == ("hurdles", "random_rough", "flat")
+    assert float(grid.heights.max()) >= 0.11
+    # Center of row 9 col 0 hurdle tile must be flat 0.0
+    ox, oy = grid.origin_xy
+    cx, cy, cz = grid.terrain_origins[9, 0]
+    assert cz == 0.0
+    icx, icy = round((cx - ox) / 0.04), round((cy - oy) / 0.04)
+    assert float(grid.heights[icx - 10 : icx + 11, icy - 10 : icy + 11].abs().max() if hasattr(grid.heights, "abs") else abs(grid.heights[icx - 10 : icx + 11, icy - 10 : icy + 11]).max()) == 0.0
+
+    # 2) Loophole-free r_obs_clear (no 1-contact shutoff on wall impact/grind, 0 on planted flat stance, pure vertical grad)
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+
+    h = torch.zeros(200, 60)
+    stair = torch.zeros(200, 60)
+    h[55:56, :] = 0.10    # x = 1.20m (4cm thin plank)
+    h[105:108, :] = 0.10  # x = 3.20m (stair)
+    stair[90:125, :] = 1.0
+    h[155:175, :] = -0.10  # x = 5.20m (descending drop)
+
+    hm = HeightMap(h, (-1.0, -1.2), 0.04, stair=stair)
+    hm.build_support_field()
+    hm.build_edge_field()
+    rcfg = RewardConfig(w_obs_clear=-10.0)
+    mdp = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), rcfg)
+    mdp_off = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), RewardConfig(w_obs_clear=0.0))
+
+    def eval_obs(x_foot: float, z_foot: float, vx_foot: float, is_stair_val: float, contact_r: float = 0.0):
+        fp = torch.tensor([[[x_foot, 0.1, 0.0], [x_foot, -0.1, z_foot]]], requires_grad=True)
+        fv = torch.tensor([[[0.0, 0.0, 0.0], [vx_foot, 0.0, 0.0]]], requires_grad=True)
+        st_m = (
+            torch.tensor([[x_foot, 0.0, 0.78]]),
+            torch.eye(3).unsqueeze(0),
+            torch.tensor([[0.6, 0.0, 0.0]]),
+            torch.zeros(1, 3),
+            default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+        ctx_m = mdp.context(st_m)
+        ctx_m["fp"] = fp
+        ctx_m["fv"] = fv
+        ctx_m["clear"] = torch.tensor([[0.0, z_foot]])
+        ctx_m["ff"] = torch.zeros(1, 2)
+        ctx_m["is_stair"] = torch.tensor([is_stair_val])
+        t_on, _ = mdp.reward_components(st_m, ctx_m, torch.tensor([[1.0, contact_r]]), torch.zeros(1, NUM_JOINTS), torch.zeros(1, NUM_JOINTS), torch.tensor([[0.6, 0.0, 0.0]]), 0.02)
+        t_off, _ = mdp_off.reward_components(st_m, ctx_m, torch.tensor([[1.0, contact_r]]), torch.zeros(1, NUM_JOINTS), torch.zeros(1, NUM_JOINTS), torch.tensor([[0.6, 0.0, 0.0]]), 0.02)
+        r_obs = t_on - t_off
+        g_fp, g_fv = torch.autograd.grad(r_obs.sum(), (fp, fv), allow_unused=True)
+        return float(r_obs.detach()), g_fp, g_fv
+
+    assert eval_obs(0.0, 0.08, 1.5, 0.0)[0] == 0.0        # flat ground
+    assert eval_obs(5.05, 0.08, 1.5, 0.0)[0] == 0.0       # descending drop
+    assert eval_obs(3.05, 0.08, 1.5, 1.0)[0] == 0.0       # stair tile excluded
+    assert eval_obs(1.06, 0.01, 0.0, 0.0, contact_r=1.0)[0] == 0.0  # planted flat stance foot: 0!
+
+    # Swinging foot approaching 4cm plank: pure upward vertical gradient
+    r_sw, g_fp, g_fv = eval_obs(1.06, 0.06, 1.5, 0.0, contact_r=0.0)
+    assert r_sw < -0.005
+    assert float(g_fp[0, 1, 2]) > 0.0
+    assert abs(float(g_fp[0, 1, 0])) == 0.0 and abs(float(g_fp[0, 1, 1])) == 0.0
+    assert g_fv is None or torch.allclose(g_fv, torch.zeros_like(g_fv), atol=1e-7)
+
+    # Wall impact (contact=1, z=3.6cm) & backward wall rebound (vx=-0.5): MUST STILL FIRE (no shutoff loophole!)
+    r_hit, g_hit, _ = eval_obs(1.08, 0.036, 0.0, 0.0, contact_r=1.0)
+    r_reb, g_reb, _ = eval_obs(1.08, 0.036, -0.5, 0.0, contact_r=1.0)
+    assert r_hit < -0.01 and float(g_hit[0, 1, 2]) > 0.0
+    assert r_reb < -0.01 and float(g_reb[0, 1, 2]) > 0.0
