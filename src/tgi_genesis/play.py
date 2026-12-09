@@ -1,8 +1,9 @@
-"""Interactive keyboard-controlled playground for TGI Genesis on a 9-zone 2.5D obstacle park.
+"""Interactive keyboard-controlled playground for TGI Genesis on a 10-zone 2.5D obstacle park.
 
 Includes all 6 demo terrains (gaps_35cm, stones_20cm, box_20cm, mattress, rough_10cm, stairs_20x35)
-plus descending stairs, 25cm box, 4-sided pyramid stairs, 15-degree slopes, and a stepped pit —
-all connected on one seamless walkable park with instant 1-9 zone teleports and arrow-key control.
+plus descending stairs, 25cm box, 4-sided pyramid stairs, 15-degree slopes, a stepped pit, and a
+dedicated hurdles / thin-planks lane — all connected on one seamless walkable park with instant
+1-9 & 0 zone teleports and arrow-key control.
 
 Usage:
     uv run python -m tgi_genesis.play \
@@ -62,21 +63,22 @@ class ParkZone:
 
 @dataclass
 class ParkTerrain:
-    """Unified park heightfield (physics + perception) plus compliant mattress pad specs."""
+    """Unified park heightfield (physics + perception) plus compliant mattress pads & crisp hurdle boxes."""
 
     phys_heights: np.ndarray  # (NX, NY) float32 heightfield for Genesis Terrain (mattress pocket recessed)
-    hm_heights: np.ndarray  # (NX, NY) float32 heightfield for policy HeightMap (mattress top at z=0.16)
+    hm_heights: np.ndarray  # (NX, NY) float32 heightfield for policy HeightMap (mattress top + hurdles included)
     lava_mask: np.ndarray  # (NX, NY) float32 mask for deep pits under gaps/stones
     origin_xy: tuple[float, float]
     res: float
     mattress_pads: list[tuple[tuple[float, float, float], tuple[float, float, float]]]
+    hurdle_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]]
     zones: list[ParkZone]
 
 
 def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
-    """Build a 30 m x 22 m seamless 9-zone 2.5D obstacle park containing all 6 demo terrains + extras."""
+    """Build a 30 m x 25.5 m seamless 10-zone 2.5D obstacle park containing all demo terrains + hurdles."""
     x_min, x_max = -4.0, 26.0
-    y_min, y_max = -11.0, 11.0
+    y_min, y_max = -14.5, 11.0
     nx = int(round((x_max - x_min) / res)) + 1
     ny = int(round((y_max - y_min) / res)) + 1
     xs = x_min + np.arange(nx, dtype=np.float32) * res
@@ -206,6 +208,31 @@ def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
     phys_h[m_mat] = -0.15
     hm_h[m_mat] = mat_h
 
+    # ------------------------------------------------------------------
+    # FAR-RIGHT LANE (y in [-12.6, -9.4], center y = -11.0):
+    #   [0] Hurdles & Thin Planks: crisp 90-deg rigid boxes (4cm planks 6..15cm, 12cm ridges, double hurdles, curb)
+    #   Kept flat in phys_h and spawned as exact gs.morphs.Box entities; synced to hm_h for policy HeightMap.
+    # ------------------------------------------------------------------
+    hy_c, hy_w = -11.0, 3.2
+    hy0, hy1 = hy_c - 0.5 * hy_w, hy_c + 0.5 * hy_w
+    hurdle_specs = [
+        (1.60, 0.04, 0.06),  # 4cm thin plank, 6cm tall
+        (3.00, 0.04, 0.08),  # 4cm thin plank, 8cm tall
+        (4.40, 0.04, 0.10),  # 4cm thin plank, 10cm tall (benchmark)
+        (5.80, 0.04, 0.12),  # 4cm thin plank, 12cm tall
+        (7.20, 0.04, 0.15),  # 4cm thin plank, 15cm tall
+        (8.80, 0.12, 0.10),  # 12cm narrow ridge, 10cm tall
+        (10.40, 0.12, 0.14),  # 12cm narrow ridge, 14cm tall
+        (12.00, 0.04, 0.10),  # double rapid 4cm planks (80cm spacing)
+        (12.80, 0.04, 0.10),
+        (14.40, 0.20, 0.12),  # 20cm curb, 12cm tall
+    ]
+    hurdle_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+    for cx_h, w_h, z_h in hurdle_specs:
+        hurdle_boxes.append(((cx_h, hy_c, 0.5 * z_h), (w_h, hy_w, z_h)))
+        m_h = (np.abs(xx - cx_h) <= 0.5 * w_h + 1e-5) & (yy >= hy0) & (yy <= hy1)
+        hm_h[m_h] = np.maximum(hm_h[m_h], z_h)
+
     zones = [
         ParkZone("1", "Flat Plaza", (0.0, 0.0, 0.0), (-4.0, 2.0), (-3.5, 3.5)),
         ParkZone("2", "Stairs Up/Down (18x28cm)", (1.0, 0.0, 0.0), (2.0, 11.2), (-2.5, 2.5)),
@@ -216,6 +243,7 @@ def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
         ParkZone("7", "Pyramid Stairs (15x30cm)", (19.6, 6.0, 0.0), (18.2, 25.5), (3.5, 8.5)),
         ParkZone("8", "Soft Mattress", (1.0, -6.0, 0.0), (1.0, 6.5), (-8.5, -3.5)),
         ParkZone("9", "Slopes 15deg & Stepped Pit", (7.0, -6.0, 0.0), (6.5, 25.5), (-8.5, -3.5)),
+        ParkZone("0", "Hurdles & Thin Planks", (0.0, hy_c, 0.0), (-1.5, 17.5), (-13.5, -8.5)),
     ]
 
     return ParkTerrain(
@@ -225,6 +253,7 @@ def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
         origin_xy=(x_min, y_min),
         res=res,
         mattress_pads=mat_pads,
+        hurdle_boxes=hurdle_boxes,
         zones=zones,
     )
 
@@ -315,10 +344,11 @@ def _register_viewer_keybinds(viewer, ctrl: KeyboardController, num_zones: int) 
         ]
     )
 
-    digit_keys = (Key._1, Key._2, Key._3, Key._4, Key._5, Key._6, Key._7, Key._8, Key._9)
+    digit_keys = (Key._1, Key._2, Key._3, Key._4, Key._5, Key._6, Key._7, Key._8, Key._9, Key._0)
     for idx in range(min(num_zones, len(digit_keys))):
+        key_label = "0" if idx == 9 else str(idx + 1)
         binds.append(
-            Keybind(f"play_zone_{idx + 1}", digit_keys[idx], KeyAction.PRESS, callback=ctrl.request_teleport, args=(idx,))
+            Keybind(f"play_zone_{key_label}", digit_keys[idx], KeyAction.PRESS, callback=ctrl.request_teleport, args=(idx,))
         )
 
     viewer.register_keybinds(*binds, overwrite=True)
@@ -434,6 +464,15 @@ def run_play(
             surface=gs.surfaces.Rough(color=(0.24, 0.56, 0.74, 1.0), roughness=0.88) if vis else None,
         )
 
+        hurdle_surface = gs.surfaces.Rough(color=(0.86, 0.34, 0.16, 1.0), roughness=0.72) if vis else None
+        hurdle_entities = [
+            scene.add_entity(
+                gs.morphs.Box(pos=hpos, size=hsz, fixed=True, visualization=vis),
+                surface=hurdle_surface,
+            )
+            for hpos, hsz in park.hurdle_boxes
+        ]
+
         use_visual = vis and vis_mjcf_path is not None
         robot = scene.add_entity(
             gs.morphs.MJCF(file=G1_MJCF_PATH, align=False, visualization=vis and not use_visual),
@@ -452,6 +491,8 @@ def run_play(
         mattress_entity.set_dofs_kv([350.0] * len(pad_dofs), pad_dofs)
         mattress_entity.control_dofs_position(torch.zeros((1, len(pad_dofs)), device=device), pad_dofs)
         mattress_entity.set_friction(1.0)
+        for he in hurdle_entities:
+            he.set_friction(1.0)
 
         joint_names = list(G1_JOINT_NAMES)
         joints = [robot.get_joint(n) for n in joint_names]
@@ -495,7 +536,7 @@ def run_play(
         xi = torch.zeros(1, XI_DIM, device=device)
         xi[:, 0] = 1.0
         a_prev = torch.zeros(1, NUM_JOINTS, device=device)
-        current_zone = max(0, min(len(park.zones) - 1, start_zone - 1))
+        current_zone = next((i for i, z in enumerate(park.zones) if z.key == str(start_zone)), 0)
 
         def place_robot(zone_idx: int) -> None:
             nonlocal a_prev, current_zone
@@ -527,7 +568,7 @@ def run_play(
             print("  Arrow Up/Down : Forward / Backward   |  Arrow Left/Right : Turn Left / Right", flush=True)
             print("  Q / E         : Strafe Left / Right  |  = / - (or ] / [) : Speed Up / Down", flush=True)
             print("  Space         : Stop                 |  C : Toggle Cruise  |  R : Reset", flush=True)
-            print("  P             : Toggle Scan Overlay  |  1-9 : Teleport to Terrain Zone", flush=True)
+            print("  P             : Toggle Scan Overlay  |  1-9, 0 : Teleport to Terrain Zone", flush=True)
             for z in park.zones:
                 print(f"    [{z.key}] {z.name:28s}  spawn=({z.spawn_xyz[0]:4.1f}, {z.spawn_xyz[1]:+4.1f})", flush=True)
             print("=============================================\n", flush=True)
@@ -593,7 +634,12 @@ def run_play(
             px, py, pz = float(pos_t[0].item()), float(pos_t[1].item()), float(pos_t[2].item())
             gz = float(hm.query(pos_t[:2].view(1, 2)).item())
             # Auto-recover if fallen or out of park bounds
-            out_of_bounds = px < park.origin_xy[0] + 0.5 or px > 25.5 or abs(py) > 10.5
+            out_of_bounds = (
+                px < park.origin_xy[0] + 0.5
+                or px > 25.5
+                or py < park.origin_xy[1] + 0.5
+                or py > 10.5
+            )
             fell = float(state[1][0, 2, 2].item()) < math.cos(0.75) or (pz - gz < 0.28)
             if (fell or out_of_bounds) and headless_steps <= 0:
                 place_robot(current_zone)
@@ -633,13 +679,13 @@ def run_play(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Interactive keyboard play on the 9-zone 2.5D obstacle park.")
+    parser = argparse.ArgumentParser(description="Interactive keyboard play on the 10-zone 2.5D obstacle park.")
     parser.add_argument("--config", default="config_amp.json")
     parser.add_argument("--checkpoint", required=True, help="Path to trained checkpoint (e.g. runs/.../last.pt).")
     parser.add_argument("--device", default=None)
     parser.add_argument("--visual-mjcf", default=None, help="Optional realistic visual G1 MJCF.")
     parser.add_argument("--speed", type=float, default=0.6, help="Initial forward walk speed in m/s.")
-    parser.add_argument("--zone", type=int, default=1, help="Starting zone 1..9 (default: 1 = Flat Plaza).")
+    parser.add_argument("--zone", type=int, default=1, help="Starting zone 1..9 or 0=Hurdles (default: 1 = Flat Plaza).")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--headless-steps", type=int, default=0, help="Run N steps without GUI (for smoke testing).")
     args = parser.parse_args(argv)
