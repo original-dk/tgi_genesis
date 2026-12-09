@@ -136,27 +136,71 @@ class GenesisLocoSim:
                 diffuse_texture=gs.textures.ImageTexture(image_array=tex),
                 roughness=0.85,
             )
-        self.terrain_entity = self.scene.add_entity(
-            gs.morphs.Terrain(
-                height_field=phys_h,
-                horizontal_scale=phys_r,
-                vertical_scale=1.0,
-                uv_scale=1.0,
-                pos=(self.terrain_grid.origin_xy[0], self.terrain_grid.origin_xy[1], 0.0),
-                visualization=vis,
-            ),
-            material=gs.materials.Rigid(
-                sdf_min_res=16,
-                sdf_max_res=16,
-                sdf_cell_size=10.0,
-                needs_coup=False,
-            ),
-            surface=terrain_surface,
-        )
-        # Rigid-vs-terrain collision reads ``terrain_hf`` directly (func_contact_mpr_terrain) and never uses
-        # the 3D volumetric SDF grid. Replace the terrain's multi-million-face ``sdf_mesh`` with its 12-face
-        # bounding box so ``SDF(rigid_solver)`` skips the >10 min / >20 GB libigl SDF pre-processing.
-        self._replace_terrain_sdf_mesh_with_bbox()
+        if not vis:
+            # Headless training never renders the terrain mesh and Genesis RigidSolver collides directly
+            # against ``entity.terrain_hf`` (func_contact_mpr_terrain). Bypassing the multi-million-face
+            # trimesh & Qhull convex-hull construction keeps 2cm full-terrain builds at ~7s / <2GB RAM
+            # with bit-for-bit identical physics.
+            import trimesh
+            from genesis.utils import terrain as gt
+
+            orig_to_mesh = gt.convert_heightfield_to_watertight_trimesh
+
+            def _bbox_mesh(hf_raw, horizontal_scale, vertical_scale, surface, slope_threshold=None, uv_scale=None):
+                nr, nc = hf_raw.shape
+                x1 = max((nr - 1) * horizontal_scale, 1e-2)
+                y1 = max((nc - 1) * horizontal_scale, 1e-2)
+                z_lo = float(hf_raw.min() * vertical_scale) - 1.0
+                z_hi = max(float(hf_raw.max() * vertical_scale), z_lo + 1.05)
+                box = trimesh.creation.box(
+                    extents=(x1, y1, max(z_hi - z_lo, 1e-2)),
+                    transform=trimesh.transformations.translation_matrix((0.5 * x1, 0.5 * y1, 0.5 * (z_lo + z_hi))),
+                )
+                return box, box
+
+            gt.convert_heightfield_to_watertight_trimesh = _bbox_mesh
+            try:
+                self.terrain_entity = self.scene.add_entity(
+                    gs.morphs.Terrain(
+                        height_field=phys_h,
+                        horizontal_scale=phys_r,
+                        vertical_scale=1.0,
+                        uv_scale=1.0,
+                        pos=(self.terrain_grid.origin_xy[0], self.terrain_grid.origin_xy[1], 0.0),
+                        visualization=False,
+                    ),
+                    material=gs.materials.Rigid(
+                        sdf_min_res=16,
+                        sdf_max_res=16,
+                        sdf_cell_size=10.0,
+                        needs_coup=False,
+                    ),
+                    surface=terrain_surface,
+                )
+            finally:
+                gt.convert_heightfield_to_watertight_trimesh = orig_to_mesh
+        else:
+            self.terrain_entity = self.scene.add_entity(
+                gs.morphs.Terrain(
+                    height_field=phys_h,
+                    horizontal_scale=phys_r,
+                    vertical_scale=1.0,
+                    uv_scale=1.0,
+                    pos=(self.terrain_grid.origin_xy[0], self.terrain_grid.origin_xy[1], 0.0),
+                    visualization=vis,
+                ),
+                material=gs.materials.Rigid(
+                    sdf_min_res=16,
+                    sdf_max_res=16,
+                    sdf_cell_size=10.0,
+                    needs_coup=False,
+                ),
+                surface=terrain_surface,
+            )
+            # Rigid-vs-terrain collision reads ``terrain_hf`` directly (func_contact_mpr_terrain) and never uses
+            # the 3D volumetric SDF grid. Replace the terrain's multi-million-face ``sdf_mesh`` with its 12-face
+            # bounding box so ``SDF(rigid_solver)`` skips the >10 min / >20 GB libigl SDF pre-processing.
+            self._replace_terrain_sdf_mesh_with_bbox()
 
         use_visual_robot = vis and visual_mjcf is not None
         self.robot = self.scene.add_entity(
