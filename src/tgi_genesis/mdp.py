@@ -312,13 +312,13 @@ class MDP:
         }
         self.critic_dim = INV_DIM + terrain.wm_dim + 2 + 6 + 3 + XI_NORM_DIM + terrain.critic_dim
         self.extra_dim = EXTRA_OBS_DIM
-        # Anti-aliased per-foot forward swing-corridor scan: 8 bins over [0.04, 0.36]m,
-        # 2cm longitudinal sub-sampling (2 sub-points/bin) x 3 lateral offsets = 6 pts/bin -> amax.
-        bin_lo = 0.04 + 0.04 * torch.arange(CORRIDOR_BINS, device=device, dtype=torch.float32)
-        sub_d = torch.stack((bin_lo + 0.01, bin_lo + 0.03), dim=-1)  # (8, 2) at 2cm spacing
-        sub_l = torch.tensor((-0.04, 0.0, 0.04), device=device)
-        self.corr_d = sub_d.unsqueeze(-1).expand(CORRIDOR_BINS, 2, 3).reshape(CORRIDOR_BINS, 6)
-        self.corr_l = sub_l.view(1, 1, 3).expand(CORRIDOR_BINS, 2, 3).reshape(CORRIDOR_BINS, 6)
+        # Anti-aliased foveated per-foot forward swing-corridor scan: 8 bins over [0.04, 0.60]m
+        # ([4..8, 8..12, 12..16, 16..20, 20..28, 28..36, 36..48, 48..60] cm),
+        # 2cm uniform longitudinal sub-sampling (28 pts: 0.05..0.59m) x 3 lateral offsets = 84 pts/foot -> bin amax.
+        sub_d = 0.05 + 0.02 * torch.arange(28, device=device, dtype=torch.float32)  # (28,)
+        sub_l = torch.tensor((-0.04, 0.0, 0.04), device=device)  # (3,)
+        self.corr_d = sub_d.unsqueeze(-1).expand(28, 3)
+        self.corr_l = sub_l.unsqueeze(0).expand(28, 3)
         # Precompute one-sided max neighbor slope on heightmap (catches 1-node 4cm thin planks cleanly, unlike central diff)
         h_grid = terrain.hm.h
         h_pad = torch.nn.functional.pad(h_grid[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
@@ -459,7 +459,7 @@ class MDP:
             drift_w = (yaw2 @ xy_drift.unsqueeze(-1)).squeeze(-1).unsqueeze(-2)
             fp_xy = fp_xy + drift_w
 
-        d_shape = (1,) * (fp_xy.ndim - 1) + (CORRIDOR_BINS, 6, 1)
+        d_shape = (1,) * (fp_xy.ndim - 1) + (28, 3, 1)
         pts = (
             fp_xy.unsqueeze(-2).unsqueeze(-2)
             + self.corr_d.view(d_shape) * u_dir.unsqueeze(-2).unsqueeze(-2)
@@ -484,12 +484,12 @@ class MDP:
         forward_speed = (ctx["fv"][..., :2] * direction).sum(-1)
         swing = (forward_speed > 0.3) & (ctx["gap_min"] > 0.015)
         valid = (kind > 0) & (rise > 0.025) & swing[..., None, None]
-        # Search longitudinal bins before feet and lateral sub-samples.
+        # Search longitudinal 2cm steps before feet and lateral sub-samples (4 steps = 8 cm).
         ordered = valid.transpose(-3, -2).flatten(-3)
         first = ordered.int().argmax(-1, keepdim=True)
         first_kind = kind.transpose(-3, -2).flatten(-3).gather(-1, first).squeeze(-1).long()
         first_rise = rise.transpose(-3, -2).flatten(-3).gather(-1, first).squeeze(-1)
-        distance_bin = first.squeeze(-1) // (2 * 6 * 2)
+        distance_bin = first.squeeze(-1) // (4 * 2 * 3)
         height_bin = (first_rise / 0.02).round().long().clamp(0, 15)
         bucket = 2 * (16 * distance_bin + height_bin) + first_kind
         moving = command[..., :2].norm(dim=-1) > 0.2
@@ -504,10 +504,19 @@ class MDP:
         noise: bool = True,
         command: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """16-dim anti-aliased per-foot swing-corridor profile: h_max(d) - max(h_under, min_sole_z) over [0.04..0.36]m."""
+        """16-dim anti-aliased foveated swing-corridor profile: h_max(d) - max(h_under, min_sole_z) over [0.04..0.60]m."""
         pts, fp_xy, _ = self._corridor_points(state, ctx, xy_drift, command)
         min_sole_z = ctx["fp"][..., 2].detach().amin(dim=-1, keepdim=True)  # (..., 1)
-        h_bin = self.terrain.hm.query_nearest(pts).amax(dim=-1)  # (..., 2, 8)
+        h_sub = self.terrain.hm.query_nearest(pts).amax(dim=-1)  # (..., 2, 28)
+        lead = h_sub.shape[:-1]
+        h_bin = torch.cat(
+            (
+                h_sub[..., 0:8].reshape(*lead, 4, 2).amax(dim=-1),    # 4..8, 8..12, 12..16, 16..20 cm
+                h_sub[..., 8:16].reshape(*lead, 2, 4).amax(dim=-1),   # 20..28, 28..36 cm
+                h_sub[..., 16:28].reshape(*lead, 2, 6).amax(dim=-1),  # 36..48, 48..60 cm
+            ),
+            dim=-1,
+        )  # (..., 2, 8)
         h_under = self.terrain.hm.query_nearest(fp_xy)  # (..., 2)
         # Reference = max(ground under this foot, lowest foot):
         # 0 on flat ground (no -sole_z press-down), no pit explosion on stepping stones, no stairs-down crosstalk.

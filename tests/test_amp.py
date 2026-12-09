@@ -368,13 +368,19 @@ def test_corridor_scan_invariants_expansion_and_hurdle_terrain():
         assert not corr.requires_grad, "corridor_scan must be pure detached perception"
         return corr
 
-    # 1) 4cm thin plank (+10cm) anti-aliasing sweep across every 1cm offset (0% Nyquist aliasing!)
+    # 1) 4cm thin plank (+10cm) anti-aliasing sweep across every 1cm offset over [4..60]cm (0% Nyquist aliasing!)
     h_bar = torch.zeros(120, 40)
-    h_bar[55:56, :] = 0.10  # x = 1.20m
-    for step_cm in range(88, 115):
+    h_bar[55:56, :] = 0.10  # x = 1.20m (nearest-neighbor band [1.18, 1.22]m)
+    for step_cm in range(62, 115):
         fx = step_cm / 100.0
         c = eval_corr(h_bar, (fx, 0.10, 0.00), (fx, -0.10, 0.02))
         assert float(c[0].max()) >= 0.099 and float(c[1].max()) >= 0.099, f"Missed 4cm plank at fx={fx:.2f}m"
+    # Verify exact foveated bin mapping: near 4cm bins [4..20], mid 8cm bins [20..36], far 12cm bins [36..60]
+    c_far = eval_corr(h_bar, (0.65, 0.10, 0.00), (0.78, -0.10, 0.00))  # L d=55cm (bin 7), R d=42cm (bin 6)
+    assert float(c_far[0, 7]) >= 0.099 and float(c_far[0, :7].abs().max()) < 1e-6
+    assert float(c_far[1, 6]) >= 0.099 and float(c_far[1, :6].abs().max()) < 1e-6 and float(c_far[1, 7].abs()) < 1e-6
+    c_mid = eval_corr(h_bar, (0.88, 0.10, 0.00), (0.96, -0.10, 0.00))  # L d=32cm (bin 5), R d=24cm (bin 4)
+    assert float(c_mid[0, 5]) >= 0.099 and float(c_mid[1, 4]) >= 0.099
 
     # 2) Pure flat ground with swing foot lifted to 8cm -> identically 0.0 (zero -sole_z press-down!)
     c_flat = eval_corr(torch.zeros(120, 40), (0.80, 0.10, 0.00), (0.85, -0.10, 0.08))
