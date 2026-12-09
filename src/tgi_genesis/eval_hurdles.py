@@ -105,13 +105,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--seconds", type=float, default=4.9)
     parser.add_argument("--offsets", nargs="+", type=float, default=[0.0, 0.05, 0.1, 0.15, 0.2, 0.25])
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--balance-corridor-gain", action="store_true", help="Test the corridor first-layer gain correction.")
     args = parser.parse_args(argv)
     if min(args.speed, args.height, args.seconds) <= 0 or not all(-0.5 <= x <= 1.0 for x in args.offsets):
         parser.error("Use positive speed, height and duration and starting offsets between -0.5 m and 1 m.")
     config = load_config(args.config, restore_training_config=False)
     torch.set_num_threads(config.num_threads)
     res = float(config.terrain.get("hm_res", 0.04))
-    report = {"height_m": args.height, "speed_mps": args.speed, "front_x_m": FRONT_X, "checkpoints": []}
+    report = {
+        "height_m": args.height, "speed_mps": args.speed, "front_x_m": FRONT_X,
+        "balance_corridor_gain": args.balance_corridor_gain, "checkpoints": [],
+    }
     for checkpoint in args.checkpoint:
         summary = {"checkpoint": str(Path(checkpoint).resolve()), "widths": {}}
         for width in (0.04, 0.12):
@@ -123,6 +127,7 @@ def main(argv: list[str] | None = None) -> None:
                     start_zone=0, headless_steps=max(1, round(args.seconds / CONTROL_DT)), speed=args.speed,
                     park=_board_park(res, args.height, width, offset),
                     on_control_step=probe.control_step, on_physics_step=probe.physics_step,
+                    balance_corridor_gain=args.balance_corridor_gain,
                 )
                 trials.append({"start_offset_m": offset, **probe.result(), **end})
             summary["widths"][f"{width:.2f}"] = {

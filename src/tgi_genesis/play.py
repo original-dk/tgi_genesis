@@ -33,6 +33,7 @@ from .g1 import (
     CONTACT_BODIES,
     CONTROL_DT,
     DECIMATION,
+    EXTRA_OBS_DIM,
     G1_JOINT_NAMES,
     G1_MJCF_PATH,
     NUM_JOINTS,
@@ -383,6 +384,7 @@ def run_play(
     park: ParkTerrain | None = None,
     on_control_step: Callable | None = None,
     on_physics_step: Callable | None = None,
+    balance_corridor_gain: bool = False,
 ) -> dict[str, float | int | bool]:
     import genesis as gs
     import trimesh
@@ -392,6 +394,9 @@ def run_play(
     device = torch.device(dev_name)
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     policy, fpm, use_fpm = _load_models(ckpt, device)
+    if balance_corridor_gain and policy.extra_dim != EXTRA_OBS_DIM:
+        raise ValueError("Corridor gain balancing requires a checkpoint with the 16-dimensional corridor scan.")
+    policy.balance_corridor_gain = balance_corridor_gain
     saved_cfg = ckpt["config"]
 
     if not gs._initialized:
@@ -700,6 +705,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--zone", type=int, default=1, help="Starting zone 1..9 or 0=Hurdles (default: 1 = Flat Plaza).")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--headless-steps", type=int, default=0, help="Run N steps without GUI (for smoke testing).")
+    parser.add_argument("--balance-corridor-gain", action="store_true", help="Test the corridor first-layer gain correction.")
     args = parser.parse_args(argv)
     run_play(
         config_path=args.config,
@@ -710,6 +716,7 @@ def main(argv: list[str] | None = None) -> None:
         start_zone=args.zone,
         seed=args.seed,
         headless_steps=args.headless_steps,
+        balance_corridor_gain=args.balance_corridor_gain,
     )
 
 

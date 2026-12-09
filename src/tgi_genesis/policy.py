@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from .common import RunningNorm, mlp, run_mlp
-from .g1 import FOOTHOLD_SCAN_DIM, NUM_JOINTS, PROPRIO_DIM
+from .g1 import CORRIDOR_BINS, CORRIDOR_SCAN_DIM, EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, NUM_JOINTS, PROPRIO_DIM
 
 
 class Policy(nn.Module):
@@ -23,6 +23,7 @@ class Policy(nn.Module):
         self.history_length = history_length
         self.obs_dim = obs_dim
         self.extra_dim = extra_dim
+        self.balance_corridor_gain = False
         self.network = mlp(obs_dim * history_length + extra_dim, list(hidden_dims), NUM_JOINTS)
         with torch.no_grad():
             self.network[-1].weight.mul_(0.01)
@@ -38,11 +39,46 @@ class Policy(nn.Module):
         if self.extra_dim and extra is not None:
             self.extra_norm.update(extra[..., : self.extra_dim])
 
+    def _corridor_gain_delta(self, corridor: torch.Tensor) -> torch.Tensor:
+        """Boost short positive runs toward a four-bin reference in the first linear layer."""
+        heights = corridor.unflatten(-1, (2, CORRIDOR_BINS)).float()
+        bins = torch.arange(CORRIDOR_BINS, device=heights.device)
+        raised = heights > 0.025
+        starts = raised & ~torch.roll(raised, shifts=1, dims=-1)
+        starts[..., 0] = raised[..., 0]
+        run_start = torch.where(starts, bins, -1).cummax(dim=-1).values
+        members = (run_start.unsqueeze(-2) == bins[:, None]) & raised.unsqueeze(-2)
+        run_heights = torch.where(members, heights.unsqueeze(-2), 0.0)
+
+        # Divide by the learned std so the comparison uses the checkpoint's effective weights.
+        std = self.extra_norm.std()[-CORRIDOR_SCAN_DIM:].unflatten(-1, (2, CORRIDOR_BINS)).float()
+        weight = self.network[0].weight[:, -CORRIDOR_SCAN_DIM:].float().unflatten(-1, (2, CORRIDOR_BINS))
+        effective = weight / std
+        actual = torch.einsum("...fsb,hfb->...fsh", run_heights, effective)
+        offset = bins[None, :] - bins[:, None]
+        reference = torch.einsum("sb,hfb->fsh", ((offset >= 0) & (offset < 4)).to(effective.dtype), effective)
+        reference_norm = reference.norm(dim=-1) * run_heights.amax(dim=-1)
+        actual_norm = actual.norm(dim=-1)
+        gain = (reference_norm / actual_norm.clamp_min(1e-6)).clamp(1.0, 2.0)
+        short = (members.sum(dim=-1) < 4) & (actual_norm > 1e-6)
+        gain_delta = torch.where(short, gain - 1.0, 0.0)
+        bin_delta = (run_heights * gain_delta.unsqueeze(-1)).sum(dim=-2)
+        return (bin_delta / std).flatten(-2)
+
     def forward(self, obs_hist: torch.Tensor, extra: torch.Tensor | None = None) -> torch.Tensor:
         features = self.obs_norm(obs_hist).flatten(-2)
         if self.extra_dim:
             assert extra is not None
-            features = torch.cat((features, self.extra_norm(extra[..., : self.extra_dim])), dim=-1)
+            extra = extra[..., : self.extra_dim]
+            normalized = self.extra_norm(extra)
+            if self.balance_corridor_gain and self.extra_dim == EXTRA_OBS_DIM:
+                # This is an additive change to the original linear contribution of raised bins only.
+                delta = self._corridor_gain_delta(extra[..., -CORRIDOR_SCAN_DIM:])
+                normalized = torch.cat((
+                    normalized[..., :-CORRIDOR_SCAN_DIM],
+                    normalized[..., -CORRIDOR_SCAN_DIM:] + delta.to(normalized.dtype),
+                ), dim=-1)
+            features = torch.cat((features, normalized), dim=-1)
         return run_mlp(self.network, features)
 
 
