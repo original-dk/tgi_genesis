@@ -90,6 +90,7 @@ class GenesisLocoSim:
             flat_only=bool(terrain_cfg.get("flat_only", False)),
             stairs_only=bool(terrain_cfg.get("stairs_only", False)),
             hurdle_only=bool(terrain_cfg.get("hurdle_only", False)),
+            thin_plank_only=bool(terrain_cfg.get("thin_plank_only", False)),
             hurdle_cols=int(terrain_cfg.get("hurdle_cols", 0)),
             track_hurdles=terrain_cfg.get("hurdle_replay", "off") != "off",
         )

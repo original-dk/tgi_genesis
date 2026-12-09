@@ -164,8 +164,9 @@ def _random_rough_tile(
 def _hurdles_tile(
     nx: int, ny: int, res: float, difficulty: float, rng: np.random.Generator,
     hurdle_kind: np.ndarray | None = None,
+    thin_only: bool = False,
 ) -> tuple[np.ndarray, float]:
-    """Concentric vertical hurdles (4cm thin planks & 12cm ridges) around a 2m x 2m flat spawn platform."""
+    """Concentric vertical hurdles (4cm thin planks & optional 12cm ridges) around a 2m x 2m flat spawn platform."""
     xx, yy = _tile_coords(nx, ny, res)
     sx, sy = (nx - 1) * res, (ny - 1) * res
     cx, cy = sx / 2.0, sy / 2.0
@@ -176,7 +177,7 @@ def _hurdles_tile(
     thin_first = bool(rng.integers(2))
     for k, base_r in enumerate((1.15, 1.70, 2.25, 2.80, 3.35)):
         r0 = base_r + float(rng.uniform(-0.06, 0.06))
-        thin = (k % 2 == 0) == thin_first
+        thin = True if thin_only else ((k % 2 == 0) == thin_first)
         w = 0.04 if thin else 0.12
         if r0 + w <= max_r:
             strip = (d >= r0) & (d <= r0 + w + 1e-5)
@@ -359,6 +360,8 @@ def _build_tile(
         tile, center_z = _random_rough_tile(nx, ny, res, difficulty, rng)
     elif terrain_name == "hurdles":
         tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind)
+    elif terrain_name == "thin_hurdles":
+        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind, thin_only=True)
     elif terrain_name == "hf_pyramid_slope":
         tile, center_z = _pyramid_slope_tile(nx, ny, res, difficulty, inverted=False)
     elif terrain_name == "hf_pyramid_slope_inv":
@@ -432,6 +435,7 @@ def generate_terrain_grid(
     flat_only: bool = False,
     stairs_only: bool = False,
     hurdle_only: bool = False,
+    thin_plank_only: bool = False,
     hurdle_cols: int = 0,
     track_hurdles: bool = False,
 ) -> TerrainGrid:
@@ -453,6 +457,12 @@ def generate_terrain_grid(
         n_dn = num_cols - n_flat - n_up
         col_type = np.array([0] * n_dn + [1] * n_up + [2] * n_flat, dtype=np.int64)
         proportions = np.array([n_dn, n_up, n_flat], dtype=np.float32) / float(num_cols)
+    elif thin_plank_only:
+        terrain_names = ["thin_hurdles", "flat"]
+        n_flat = max(1, round(0.3 * num_cols))
+        n_thin = max(1, num_cols - n_flat)
+        col_type = np.array([0] * n_thin + [1] * n_flat, dtype=np.int64)
+        proportions = np.array([n_thin, n_flat], dtype=np.float32) / float(len(col_type))
     elif hurdle_only:
         terrain_names = ["hurdles", "random_rough", "flat"]
         n_flat = max(1, round(0.3 * num_cols))

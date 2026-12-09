@@ -404,10 +404,16 @@ def test_corridor_scan_invariants_expansion_and_hurdle_terrain():
     ex_118 = torch.randn(5, EXTRA_OBS_DIM)
     torch.testing.assert_close(pi_new(obs, ex_118), pi_old(obs, ex_118[..., :FOOTHOLD_SCAN_DIM]), atol=1e-6, rtol=1e-6)
 
-    # 6) hurdle_only (50% hurdles + 20% rough + 30% flat) and optional full-terrain hurdle_cols
+    # 6) hurdle_only (50% hurdles + 20% rough + 30% flat), thin_plank_only (70% 4cm thin + 30% flat), and full-terrain hurdle_cols
     g_h = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=4, num_cols=10, hm_res=0.04, hurdle_only=True)
     assert g_h.terrain_names == ("hurdles", "random_rough", "flat")
     assert list(g_h.col_type).count(0) == 5 and list(g_h.col_type).count(1) == 2 and list(g_h.col_type).count(2) == 3
+    g_thin = generate_terrain_grid(
+        size=(8.0, 8.0), border_width=2.0, num_rows=2, num_cols=10, hm_res=0.04, thin_plank_only=True, track_hurdles=True
+    )
+    assert g_thin.terrain_names == ("thin_hurdles", "flat")
+    assert list(g_thin.col_type).count(0) == 7 and list(g_thin.col_type).count(1) == 3
+    assert torch.from_numpy(g_thin.hurdle_kind).unique().tolist() == [0, 1]
     g_full = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=2, num_cols=20, hm_res=0.04, hurdle_cols=2)
     assert len(g_full.col_type) == 23 and "hurdles" in g_full.terrain_names
 
