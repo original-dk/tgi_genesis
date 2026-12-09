@@ -92,6 +92,8 @@ class GenesisLocoSim:
             hurdle_only=bool(terrain_cfg.get("hurdle_only", False)),
             thin_plank_only=bool(terrain_cfg.get("thin_plank_only", False)),
             hurdle_cols=int(terrain_cfg.get("hurdle_cols", 0)),
+            hurdle_max_h=float(terrain_cfg.get("hurdle_max_h", 0.12)),
+            phys_res=float(terrain_cfg["phys_res"]) if terrain_cfg.get("phys_res") is not None else None,
             track_hurdles=terrain_cfg.get("hurdle_replay", "off") != "off",
         )
 
@@ -122,19 +124,22 @@ class GenesisLocoSim:
             show_viewer=False,
         )
 
+        phys_h = self.terrain_grid.phys_heights if self.terrain_grid.phys_heights is not None else self.terrain_grid.heights
+        phys_r = self.terrain_grid.phys_res if self.terrain_grid.phys_res is not None else self.terrain_grid.res
         terrain_surface = None
         if vis:
-            tex = build_terrain_texture(
-                self.terrain_grid.heights, self.terrain_grid.lava_mask, self.terrain_grid.res
-            )
+            vis_lava = self.terrain_grid.lava_mask
+            if vis_lava.shape != phys_h.shape:
+                vis_lava = np.repeat(np.repeat(vis_lava, 2, axis=0), 2, axis=1)[: phys_h.shape[0], : phys_h.shape[1]]
+            tex = build_terrain_texture(phys_h, vis_lava, phys_r)
             terrain_surface = gs.surfaces.Rough(
                 diffuse_texture=gs.textures.ImageTexture(image_array=tex),
                 roughness=0.85,
             )
         self.terrain_entity = self.scene.add_entity(
             gs.morphs.Terrain(
-                height_field=self.terrain_grid.heights,
-                horizontal_scale=self.terrain_grid.res,
+                height_field=phys_h,
+                horizontal_scale=phys_r,
                 vertical_scale=1.0,
                 uv_scale=1.0,
                 pos=(self.terrain_grid.origin_xy[0], self.terrain_grid.origin_xy[1], 0.0),

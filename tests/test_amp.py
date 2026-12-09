@@ -409,11 +409,31 @@ def test_corridor_scan_invariants_expansion_and_hurdle_terrain():
     assert g_h.terrain_names == ("hurdles", "random_rough", "flat")
     assert list(g_h.col_type).count(0) == 5 and list(g_h.col_type).count(1) == 2 and list(g_h.col_type).count(2) == 3
     g_thin = generate_terrain_grid(
-        size=(8.0, 8.0), border_width=2.0, num_rows=2, num_cols=10, hm_res=0.04, thin_plank_only=True, track_hurdles=True
+        size=(8.0, 8.0),
+        border_width=2.0,
+        num_rows=4,
+        num_cols=6,
+        hm_res=0.04,
+        phys_res=0.02,
+        hurdle_max_h=0.16,
+        thin_plank_only=True,
+        track_hurdles=True,
     )
     assert g_thin.terrain_names == ("thin_hurdles", "flat")
-    assert list(g_thin.col_type).count(0) == 7 and list(g_thin.col_type).count(1) == 3
+    assert list(g_thin.col_type).count(0) == 4 and list(g_thin.col_type).count(1) == 2
     assert torch.from_numpy(g_thin.hurdle_kind).unique().tolist() == [0, 1]
+    assert g_thin.heights.max() > 0.14  # hurdle_max_h=0.16 reaches >14cm on top difficulty row
+    assert g_thin.phys_res == 0.02 and g_thin.phys_heights is not None
+    assert g_thin.phys_heights.shape == (2 * g_thin.heights.shape[0] - 1, 2 * g_thin.heights.shape[1] - 1)
+    # Every 1-node 4cm thin plank [0, h, 0] becomes an exact 4cm flat top [0, h, h, h, 0] on the 2cm physics grid
+    mid_j = 50 + 100  # center of col 0 (thin_hurdles)
+    peak_i = int(g_thin.heights[:, mid_j].argmax())
+    peak_h = float(g_thin.heights[peak_i, mid_j])
+    assert g_thin.phys_heights[2 * peak_i - 2, 2 * mid_j] == 0.0
+    assert g_thin.phys_heights[2 * peak_i - 1, 2 * mid_j] == peak_h
+    assert g_thin.phys_heights[2 * peak_i, 2 * mid_j] == peak_h
+    assert g_thin.phys_heights[2 * peak_i + 1, 2 * mid_j] == peak_h
+    assert g_thin.phys_heights[2 * peak_i + 2, 2 * mid_j] == 0.0
     g_full = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=2, num_cols=20, hm_res=0.04, hurdle_cols=2)
     assert len(g_full.col_type) == 23 and "hurdles" in g_full.terrain_names
 

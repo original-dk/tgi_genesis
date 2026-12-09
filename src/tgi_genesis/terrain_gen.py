@@ -28,6 +28,8 @@ class TerrainGrid:
     proportions: np.ndarray  # (num_types,) float32
     stair_mask: np.ndarray | None = None  # (NX, NY) float32 in {0, 1} for pyramid_stairs / pyramid_stairs_inv
     hurdle_kind: np.ndarray | None = None  # uint8, 1 = 4 cm plank, 2 = 12 cm ridge
+    phys_heights: np.ndarray | None = None  # Optional finer physics heightfield (e.g. 2cm flat-top planks)
+    phys_res: float | None = None  # Resolution of phys_heights (defaults to res)
 
     def to_heightmap(
         self,
@@ -161,16 +163,36 @@ def _random_rough_tile(
     return z.astype(np.float32), 0.0
 
 
+def _upsample_flat_top_2x(h: np.ndarray, step_thresh: float = 0.03) -> np.ndarray:
+    """2x-refine a heightfield (e.g. 4cm -> 2cm) preserving exact flat tops on thin planks/steps & smooth ramps."""
+    nx, ny = h.shape
+    out = np.empty((2 * nx - 1, 2 * ny - 1), dtype=np.float32)
+    out[0::2, 0::2] = h
+    # X-midpoints: take max across steep edges (>3cm) so a 1-node 4cm plank becomes a crisp 4cm flat top + 81-deg wall
+    hx0, hx1 = h[:-1, :], h[1:, :]
+    out[1::2, 0::2] = np.where(np.abs(hx1 - hx0) > step_thresh, np.maximum(hx0, hx1), 0.5 * (hx0 + hx1))
+    # Y-midpoints
+    hy0, hy1 = h[:, :-1], h[:, 1:]
+    out[0::2, 1::2] = np.where(np.abs(hy1 - hy0) > step_thresh, np.maximum(hy0, hy1), 0.5 * (hy0 + hy1))
+    # Cell-center midpoints (2x2 corners)
+    c00, c10, c01, c11 = h[:-1, :-1], h[1:, :-1], h[:-1, 1:], h[1:, 1:]
+    c_max = np.maximum(np.maximum(c00, c10), np.maximum(c01, c11))
+    c_min = np.minimum(np.minimum(c00, c10), np.minimum(c01, c11))
+    out[1::2, 1::2] = np.where((c_max - c_min) > step_thresh, c_max, 0.25 * (c00 + c10 + c01 + c11))
+    return out
+
+
 def _hurdles_tile(
     nx: int, ny: int, res: float, difficulty: float, rng: np.random.Generator,
     hurdle_kind: np.ndarray | None = None,
     thin_only: bool = False,
+    max_h: float = 0.12,
 ) -> tuple[np.ndarray, float]:
     """Concentric vertical hurdles (4cm thin planks & optional 12cm ridges) around a 2m x 2m flat spawn platform."""
     xx, yy = _tile_coords(nx, ny, res)
     sx, sy = (nx - 1) * res, (ny - 1) * res
     cx, cy = sx / 2.0, sy / 2.0
-    h = float(0.04 + difficulty * (0.12 - 0.04))
+    h = float(0.04 + difficulty * (max_h - 0.04))
     d = np.maximum(np.abs(xx - cx), np.abs(yy - cy))
     z = np.zeros((nx, ny), dtype=np.float32)
     max_r = min(cx, cy) - 0.30
@@ -345,6 +367,7 @@ def _build_tile(
     difficulty: float,
     rng: np.random.Generator,
     hurdle_kind: np.ndarray | None = None,
+    hurdle_max_h: float = 0.12,
 ) -> tuple[np.ndarray, float, np.ndarray | None]:
     lava: np.ndarray | None = None
     if terrain_name == "flat":
@@ -359,9 +382,9 @@ def _build_tile(
     elif terrain_name == "random_rough":
         tile, center_z = _random_rough_tile(nx, ny, res, difficulty, rng)
     elif terrain_name == "hurdles":
-        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind)
+        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind, max_h=hurdle_max_h)
     elif terrain_name == "thin_hurdles":
-        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind, thin_only=True)
+        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind, thin_only=True, max_h=hurdle_max_h)
     elif terrain_name == "hf_pyramid_slope":
         tile, center_z = _pyramid_slope_tile(nx, ny, res, difficulty, inverted=False)
     elif terrain_name == "hf_pyramid_slope_inv":
@@ -437,6 +460,8 @@ def generate_terrain_grid(
     hurdle_only: bool = False,
     thin_plank_only: bool = False,
     hurdle_cols: int = 0,
+    hurdle_max_h: float = 0.12,
+    phys_res: float | None = None,
     track_hurdles: bool = False,
 ) -> TerrainGrid:
     """Generate a curriculum grid of 2.5D terrains at resolution ``hm_res``."""
@@ -495,6 +520,7 @@ def generate_terrain_grid(
             tile, center_z, lava = _build_tile(
                 t_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng,
                 hurdle_kind[region] if hurdle_kind is not None else None,
+                hurdle_max_h=hurdle_max_h,
             )
             heights[region] = tile
             if lava is not None:
@@ -505,6 +531,15 @@ def generate_terrain_grid(
             center_x = origin_x + (x0 + tile_nx / 2.0) * hm_res
             center_y = origin_y + (y0 + tile_ny / 2.0) * hm_res
             terrain_origins[row, col] = (center_x, center_y, center_z)
+
+    p_heights: np.ndarray | None = None
+    p_res: float | None = None
+    if phys_res is not None and phys_res < hm_res - 1e-6:
+        ratio = round(hm_res / phys_res)
+        if ratio != 2 or abs(hm_res / 2.0 - phys_res) > 1e-6:
+            raise ValueError(f"phys_res must equal hm_res or hm_res/2, got phys_res={phys_res}, hm_res={hm_res}")
+        p_heights = _upsample_flat_top_2x(heights)
+        p_res = float(phys_res)
 
     return TerrainGrid(
         heights=heights,
@@ -518,4 +553,6 @@ def generate_terrain_grid(
         proportions=proportions,
         stair_mask=stair_mask,
         hurdle_kind=hurdle_kind,
+        phys_heights=p_heights,
+        phys_res=p_res,
     )

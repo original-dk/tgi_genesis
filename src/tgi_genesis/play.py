@@ -67,20 +67,22 @@ class ParkZone:
 class ParkTerrain:
     """Unified park heightfield (physics + perception) plus compliant mattress pads & crisp hurdle boxes."""
 
-    phys_heights: np.ndarray  # (NX, NY) float32 heightfield for Genesis Terrain (mattress pocket recessed)
-    hm_heights: np.ndarray  # (NX, NY) float32 heightfield for policy HeightMap (mattress top + hurdles included)
+    phys_heights: np.ndarray  # (NX, NY) float32 heightfield for Genesis Terrain (mattress recessed, blue hurdles baked)
+    hm_heights: np.ndarray  # (NX, NY) float32 heightfield for policy HeightMap (mattress top + all hurdles included)
     lava_mask: np.ndarray  # (NX, NY) float32 mask for deep pits under gaps/stones
+    blue_hurdle_mask: np.ndarray  # (NX, NY) float32 mask for 80% training-style heightfield hurdles (rendered blue)
     origin_xy: tuple[float, float]
     res: float
     mattress_pads: list[tuple[tuple[float, float, float], tuple[float, float, float]]]
     hurdle_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]]
+    hurdle_info: list[tuple[float, float, float, str]]  # (cx, width, height, "BLUE_HF" | "ORANGE_BOX")
     zones: list[ParkZone]
 
 
 def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
-    """Build a 30 m x 25.5 m seamless 10-zone 2.5D obstacle park containing all demo terrains + hurdles."""
+    """Build a 30 m x 26 m seamless 10-zone 2.5D obstacle park containing all demo terrains + hurdles."""
     x_min, x_max = -4.0, 26.0
-    y_min, y_max = -14.5, 11.0
+    y_min, y_max = -15.0, 11.0
     nx = int(round((x_max - x_min) / res)) + 1
     ny = int(round((y_max - y_min) / res)) + 1
     xs = x_min + np.arange(nx, dtype=np.float32) * res
@@ -211,29 +213,48 @@ def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
     hm_h[m_mat] = mat_h
 
     # ------------------------------------------------------------------
-    # FAR-RIGHT LANE (y in [-12.6, -9.4], center y = -11.0):
-    #   [0] Hurdles & Thin Planks: crisp 90-deg rigid boxes (4cm planks 6..15cm, 12cm ridges, double hurdles, curb)
-    #   Kept flat in phys_h and spawned as exact gs.morphs.Box entities; synced to hm_h for policy HeightMap.
+    # FAR-RIGHT LANE (y in [-13.6, -8.8], center y = -11.2, width = 4.8 m):
+    #   [0] Randomized Thin-Plank Comparison Lane:
+    #       - 80% BLUE   : training-style gs.morphs.Terrain heightfield thin planks (4cm grid sloped triangles)
+    #       - 20% ORANGE : true 90-deg vertical rigid gs.morphs.Box thin planks
     # ------------------------------------------------------------------
-    hy_c, hy_w = -11.0, 3.2
+    blue_mask = np.zeros((nx, ny), dtype=np.float32)
+    hy_c, hy_w = -11.2, 4.8
     hy0, hy1 = hy_c - 0.5 * hy_w, hy_c + 0.5 * hy_w
-    hurdle_specs = [
-        (1.60, 0.04, 0.06),  # 4cm thin plank, 6cm tall
-        (3.00, 0.04, 0.08),  # 4cm thin plank, 8cm tall
-        (4.40, 0.04, 0.10),  # 4cm thin plank, 10cm tall (benchmark)
-        (5.80, 0.04, 0.12),  # 4cm thin plank, 12cm tall
-        (7.20, 0.04, 0.15),  # 4cm thin plank, 15cm tall
-        (8.80, 0.12, 0.10),  # 12cm narrow ridge, 10cm tall
-        (10.40, 0.12, 0.14),  # 12cm narrow ridge, 14cm tall
-        (12.00, 0.04, 0.10),  # double rapid 4cm planks (80cm spacing)
-        (12.80, 0.04, 0.10),
-        (14.40, 0.20, 0.12),  # 20cm curb, 12cm tall
-    ]
+    n_hurdles = 10
+    is_orange = np.array([False] * 8 + [True] * 2, dtype=bool)
+    rng.shuffle(is_orange)
+    blue_heights = np.array([0.10, 0.10, 0.12, 0.12, 0.12, 0.12, 0.14, 0.15], dtype=np.float32)
+    orange_heights = np.array([0.12, 0.12], dtype=np.float32)
+    rng.shuffle(blue_heights)
+    rng.shuffle(orange_heights)
+    b_idx = o_idx = 0
     hurdle_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
-    for cx_h, w_h, z_h in hurdle_specs:
-        hurdle_boxes.append(((cx_h, hy_c, 0.5 * z_h), (w_h, hy_w, z_h)))
+    hurdle_info: list[tuple[float, float, float, str]] = []
+    cx_cursor = 1.60
+    for idx_h in range(n_hurdles):
+        if idx_h > 0:
+            cx_cursor += float(rng.uniform(1.32, 1.68))
+        # Snap center to exact 4cm grid node so both heightfield & Box align cleanly to hm_heights
+        cx_h = round((cx_cursor - x_min) / res) * res + x_min
+        w_h = 0.04
+        if bool(is_orange[idx_h]):
+            z_h = float(orange_heights[o_idx])
+            o_idx += 1
+        else:
+            z_h = float(blue_heights[b_idx])
+            b_idx += 1
         m_h = (np.abs(xx - cx_h) <= 0.5 * w_h + 1e-5) & (yy >= hy0) & (yy <= hy1)
         hm_h[m_h] = np.maximum(hm_h[m_h], z_h)
+        if bool(is_orange[idx_h]):
+            hurdle_boxes.append(((cx_h, hy_c, 0.5 * z_h), (w_h, hy_w, z_h)))
+            hurdle_info.append((cx_h, w_h, z_h, "ORANGE_BOX"))
+        else:
+            phys_h[m_h] = np.maximum(phys_h[m_h], z_h)
+            # Paint ridge crest + both 4cm triangular ramp faces bright blue
+            m_blue = (np.abs(xx - cx_h) <= 0.5 * w_h + res + 1e-5) & (yy >= hy0) & (yy <= hy1)
+            blue_mask[m_blue] = 1.0
+            hurdle_info.append((cx_h, w_h, z_h, "BLUE_HF"))
 
     zones = [
         ParkZone("1", "Flat Plaza", (0.0, 0.0, 0.0), (-4.0, 2.0), (-3.5, 3.5)),
@@ -245,17 +266,19 @@ def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
         ParkZone("7", "Pyramid Stairs (15x30cm)", (19.6, 6.0, 0.0), (18.2, 25.5), (3.5, 8.5)),
         ParkZone("8", "Soft Mattress", (1.0, -6.0, 0.0), (1.0, 6.5), (-8.5, -3.5)),
         ParkZone("9", "Slopes 15deg & Stepped Pit", (7.0, -6.0, 0.0), (6.5, 25.5), (-8.5, -3.5)),
-        ParkZone("0", "Hurdles & Thin Planks", (0.0, hy_c, 0.0), (-1.5, 17.5), (-13.5, -8.5)),
+        ParkZone("0", "Hurdles (80% Blue HF / 20% Orange Box)", (0.0, hy_c, 0.0), (-1.5, 20.5), (-14.2, -8.5)),
     ]
 
     return ParkTerrain(
         phys_heights=phys_h,
         hm_heights=hm_h,
         lava_mask=lava,
+        blue_hurdle_mask=blue_mask,
         origin_xy=(x_min, y_min),
         res=res,
         mattress_pads=mat_pads,
         hurdle_boxes=hurdle_boxes,
+        hurdle_info=hurdle_info,
         zones=zones,
     )
 
@@ -442,6 +465,10 @@ def run_play(
         terrain_surface = None
         if vis:
             tex = build_terrain_texture(park.phys_heights, park.lava_mask, res)
+            blue_uv = np.transpose(park.blue_hurdle_mask > 0.5, (1, 0))[::-1]
+            if np.any(blue_uv):
+                tex = tex.copy()
+                tex[blue_uv] = np.array([45, 130, 235], dtype=np.uint8)
             terrain_surface = gs.surfaces.Rough(
                 diffuse_texture=gs.textures.ImageTexture(image_array=tex),
                 roughness=0.85,
@@ -583,7 +610,10 @@ def run_play(
             print("  Space         : Stop                 |  C : Toggle Cruise  |  R : Reset", flush=True)
             print("  P             : Toggle Scan Overlay  |  1-9, 0 : Teleport to Terrain Zone", flush=True)
             for z in park.zones:
-                print(f"    [{z.key}] {z.name:28s}  spawn=({z.spawn_xyz[0]:4.1f}, {z.spawn_xyz[1]:+4.1f})", flush=True)
+                print(f"    [{z.key}] {z.name:38s}  spawn=({z.spawn_xyz[0]:4.1f}, {z.spawn_xyz[1]:+5.1f})", flush=True)
+            print("  Zone [0] Hurdles (80% BLUE = training sloped heightfield, 20% ORANGE = 90-deg Box):", flush=True)
+            for idx_h, (cx_h, w_h, z_h, kind_h) in enumerate(park.hurdle_info, 1):
+                print(f"    #{idx_h:02d}  x={cx_h:5.2f}m  w={w_h*100:2.0f}cm  h={z_h*100:2.0f}cm  [{kind_h}]", flush=True)
             print("=============================================\n", flush=True)
 
         step_count = 0
