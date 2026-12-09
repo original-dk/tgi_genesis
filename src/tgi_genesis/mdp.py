@@ -374,6 +374,7 @@ class MDP:
         sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * g[:, 0] + foot_rot_w[..., 2, 1:2] * g[:, 1]
         gap = sole_z - heights
         ctx["gap_min"] = gap.gather(-1, gap.detach().argmin(-1, keepdim=True)).squeeze(-1)
+        ctx["sole_min_z"] = sole_z.gather(-1, sole_z.detach().argmin(-1, keepdim=True)).squeeze(-1)
         ctx["flat"] = ((gap - gap.mean(-1, keepdim=True)).clamp(-0.05, 0.05) ** 2).mean(-1)
         ctx["edge"] = terrain.hm.query_edge(pts).mean(-1)
         return ctx
@@ -601,9 +602,11 @@ class MDP:
         if cf.w_foot_colli != 0.0:
             # BPTT-adapted Foot-collision penalty (arXiv:2603.07928v2 Eq. 4-6):
             # detach horizontal approach velocity & distance factor (blocks v_xy->0 braking shortcut),
-            # multiply by differentiable vertical clearance relu(h_obs + margin - sole_z) for pure upward sole_z gradient.
+            # multiply by differentiable vertical clearance relu(h_obs + margin - sole_min_z) so BPTT
+            # lifts the lowest sole point (toe/heel under AMP pitch) without braking.
             fp_xy = ctx["fp"][..., :2].detach()
-            sole_z_d = ctx["fp"][..., 2].detach()
+            sole_min_z = ctx.get("sole_min_z", ctx["fp"][..., 2])
+            sole_z_d = sole_min_z.detach()
             vxy_d = foot_vel_w[..., :2].detach()
             vnorm_d = vxy_d.norm(dim=-1)
             cmd_xy = command[..., :2].detach()
@@ -645,7 +648,7 @@ class MDP:
             idx_star = score.argmax(dim=-1, keepdim=True)
             w_star = (valid * p_colli * d_colli).gather(-1, idx_star).squeeze(-1).detach()
             h_star = h_pts.gather(-1, idx_star).squeeze(-1).detach()
-            r_foot_colli = (w_star * torch.relu(h_star + cf.foot_colli_margin - ctx["fp"][..., 2])).sum(-1) * active
+            r_foot_colli = (w_star * torch.relu(h_star + cf.foot_colli_margin - sole_min_z)).sum(-1) * active
         else:
             r_foot_colli = torch.zeros_like(r_clearance)
         r_slip = ((foot_vel_w[..., :2] ** 2).sum(-1) * contact).sum(-1) * active
