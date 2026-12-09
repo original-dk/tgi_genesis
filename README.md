@@ -34,6 +34,18 @@ uv run python -m tgi_genesis.train --config config.json --resume runs/tgi_g1_25d
 uv run python -m tgi_genesis.evaluate --config config.json --checkpoint runs/tgi_g1_25d/last.pt
 ```
 
+## 薄厚板对照实验
+
+两组从同一 checkpoint 续训，沿用同一 MLP、奖励和训练地形。实验组只替换策略想象起点里的宽度比例。在相同的前缘距离分组（8 cm）和相对高度分组（2 cm）内，从回放中取另一种板的接近帧来配平薄厚数量，保留该组的总样本数。没有可匹配样本时保留原始抽样。两组都记录原始接近帧和采样起点，便于核对配平实际生效了多少次。
+
+```bash
+uv run python -m tgi_genesis.train --config config_amp.json --resume runs/tgi_g1_25d_amp_wgan_v51_sole_min_z_colli/last.pt --iterations 39000 --hurdle-replay observe --log-dir runs/tgi_g051_hurdle_control
+uv run python -m tgi_genesis.train --config config_amp.json --resume runs/tgi_g1_25d_amp_wgan_v51_sole_min_z_colli/last.pt --iterations 39000 --hurdle-replay balanced --log-dir runs/tgi_g051_hurdle_balanced
+uv run python -m tgi_genesis.eval_hurdles --device cpu --checkpoint runs/tgi_g051_hurdle_control/last.pt --checkpoint runs/tgi_g051_hurdle_balanced/last.pt --output runs/tgi_g051_hurdle_comparison.json
+```
+
+评估使用同一个前缘位置的 4 cm 和 12 cm 刚体板，默认板高 10 cm、速度 0.6 m/s，并在六个配对起步偏移下记录是否通过、前缘是否受到至少 30 N 的反向足部接触力、板上反向冲量及采样到的足底越过前缘净空。
+
 运行测试：
 
 ```bash

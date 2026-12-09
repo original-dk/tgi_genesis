@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 
+from tgi_genesis.buffer import ReplayBuffer
 from tgi_genesis.heightmap import TerrainFeatures
 from tgi_genesis.sgs import SuccessGuidedSampler
 from tgi_genesis.terrain_gen import generate_terrain_grid
@@ -79,3 +80,28 @@ def test_sgs_sampler_preserves_group_prior_and_neighbor_bound():
 
     draws = sgs.sample(128)
     assert draws.shape == (128,) and (draws >= 0).all() and (draws < num_configs).all()
+
+
+def test_hurdle_labels_preserve_terrain_geometry():
+    kwargs = {"num_rows": 2, "num_cols": 4, "border_width": 0.4, "hurdle_only": True, "seed": 3}
+    original = generate_terrain_grid(**kwargs)
+    tracked = generate_terrain_grid(**kwargs, track_hurdles=True)
+    torch.testing.assert_close(torch.from_numpy(tracked.heights), torch.from_numpy(original.heights))
+    kinds = torch.from_numpy(tracked.hurdle_kind)
+    assert kinds.unique().tolist() == [0, 1, 2]
+    assert (torch.from_numpy(tracked.heights)[kinds > 0] > 0).all()
+
+
+def test_hurdle_replay_balances_width_within_groups_only():
+    buffer = ReplayBuffer(2, 8, "cpu", hurdle_replay="balanced", seed=5)
+    fields = {name: tensor[0].clone() for name, tensor in buffer.data.items()}
+    fields["hurdle_bucket"] = torch.tensor([1, 1, 1, 1, 2, 0, 3, 3], dtype=torch.uint8)
+    buffer.add(fields)
+    ages = torch.zeros(14, dtype=torch.long)
+    envs = torch.tensor([0] * 8 + [4] * 2 + [5] + [6] * 3)
+    buffer._balance_hurdle_starts(ages, envs)
+    labels = buffer.data["hurdle_bucket"][buffer._row(ages), envs]
+    assert torch.bincount(labels.long(), minlength=5).tolist() == [1, 5, 5, 3, 0]
+    counts = buffer.take_hurdle_metrics()
+    assert counts["hurdle_thin_frames"] == 6 and counts["hurdle_thick_frames"] == 1
+    assert counts["hurdle_rebalanced_starts"] == 3

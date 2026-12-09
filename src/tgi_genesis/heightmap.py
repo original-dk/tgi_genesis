@@ -51,9 +51,12 @@ class HeightMap:
 
     def query_nearest(self, xy: torch.Tensor) -> torch.Tensor:
         """Nearest-node terrain height at world xy (..., 2)."""
+        return self.h[self.nearest_indices(xy)]
+
+    def nearest_indices(self, xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         i = ((xy[..., 0] - self.ox) / self.res).round().long().clamp(0, self.nx - 1)
         j = ((xy[..., 1] - self.oy) / self.res).round().long().clamp(0, self.ny - 1)
-        return self.h[i, j]
+        return i, j
 
     def build_support_field(self, window: float = 0.5, hole_depth: float = 0.25, sigma: float = 0.05) -> None:
         """Smooth map in [0, 1]: 1 on supportable surface, blurred by Gaussian(sigma) for gradient guidance."""

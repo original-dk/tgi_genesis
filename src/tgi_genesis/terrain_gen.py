@@ -27,6 +27,7 @@ class TerrainGrid:
     terrain_names: tuple[str, ...]
     proportions: np.ndarray  # (num_types,) float32
     stair_mask: np.ndarray | None = None  # (NX, NY) float32 in {0, 1} for pyramid_stairs / pyramid_stairs_inv
+    hurdle_kind: np.ndarray | None = None  # uint8, 1 = 4 cm plank, 2 = 12 cm ridge
 
     def to_heightmap(
         self,
@@ -161,7 +162,8 @@ def _random_rough_tile(
 
 
 def _hurdles_tile(
-    nx: int, ny: int, res: float, difficulty: float, rng: np.random.Generator
+    nx: int, ny: int, res: float, difficulty: float, rng: np.random.Generator,
+    hurdle_kind: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     """Concentric vertical hurdles (4cm thin planks & 12cm ridges) around a 2m x 2m flat spawn platform."""
     xx, yy = _tile_coords(nx, ny, res)
@@ -174,9 +176,13 @@ def _hurdles_tile(
     thin_first = bool(rng.integers(2))
     for k, base_r in enumerate((1.15, 1.70, 2.25, 2.80, 3.35)):
         r0 = base_r + float(rng.uniform(-0.06, 0.06))
-        w = 0.04 if ((k % 2 == 0) == thin_first) else 0.12
+        thin = (k % 2 == 0) == thin_first
+        w = 0.04 if thin else 0.12
         if r0 + w <= max_r:
-            z = np.where((d >= r0) & (d <= r0 + w + 1e-5), h, z)
+            strip = (d >= r0) & (d <= r0 + w + 1e-5)
+            z[strip] = h
+            if hurdle_kind is not None:
+                hurdle_kind[strip] = 1 if thin else 2
     platform = (np.abs(xx - cx) <= 1.0) & (np.abs(yy - cy) <= 1.0)
     z = np.where(platform, 0.0, z)
     return z.astype(np.float32), 0.0
@@ -337,6 +343,7 @@ def _build_tile(
     res: float,
     difficulty: float,
     rng: np.random.Generator,
+    hurdle_kind: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float, np.ndarray | None]:
     lava: np.ndarray | None = None
     if terrain_name == "flat":
@@ -351,7 +358,7 @@ def _build_tile(
     elif terrain_name == "random_rough":
         tile, center_z = _random_rough_tile(nx, ny, res, difficulty, rng)
     elif terrain_name == "hurdles":
-        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng)
+        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind)
     elif terrain_name == "hf_pyramid_slope":
         tile, center_z = _pyramid_slope_tile(nx, ny, res, difficulty, inverted=False)
     elif terrain_name == "hf_pyramid_slope_inv":
@@ -426,6 +433,7 @@ def generate_terrain_grid(
     stairs_only: bool = False,
     hurdle_only: bool = False,
     hurdle_cols: int = 0,
+    track_hurdles: bool = False,
 ) -> TerrainGrid:
     """Generate a curriculum grid of 2.5D terrains at resolution ``hm_res``."""
     rng = np.random.default_rng(seed)
@@ -461,6 +469,7 @@ def generate_terrain_grid(
     heights = np.zeros((total_nx, total_ny), dtype=np.float32)
     lava_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
     stair_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
+    hurdle_kind = np.zeros((total_nx, total_ny), dtype=np.uint8) if track_hurdles else None
 
     origin_x = -(num_rows * sx) / 2.0 - border_n * hm_res
     origin_y = -(actual_cols * sy) / 2.0 - border_n * hm_res
@@ -470,11 +479,14 @@ def generate_terrain_grid(
         difficulty = (row + 0.5) / max(num_rows, 1)
         for col in range(actual_cols):
             t_name = terrain_names[int(col_type[col])]
-            tile, center_z, lava = _build_tile(t_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
-
             x0 = border_n + row * tile_nx
             y0 = border_n + col * tile_ny
-            heights[x0 : x0 + tile_nx + 1, y0 : y0 + tile_ny + 1] = tile
+            region = (slice(x0, x0 + tile_nx + 1), slice(y0, y0 + tile_ny + 1))
+            tile, center_z, lava = _build_tile(
+                t_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng,
+                hurdle_kind[region] if hurdle_kind is not None else None,
+            )
+            heights[region] = tile
             if lava is not None:
                 lava_mask[x0 : x0 + tile_nx + 1, y0 : y0 + tile_ny + 1] = lava
             if t_name in STAIR_TERRAINS:
@@ -495,4 +507,5 @@ def generate_terrain_grid(
         terrain_names=tuple(terrain_names),
         proportions=proportions,
         stair_mask=stair_mask,
+        hurdle_kind=hurdle_kind,
     )

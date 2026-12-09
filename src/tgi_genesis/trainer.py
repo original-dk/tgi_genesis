@@ -126,7 +126,12 @@ class Trainer:
         )
         self.opt_v = make_optimizer("adam", self.critic, float(wm_cfg["lr"]))
 
-        self.buffer = ReplayBuffer(config.buffer_steps, config.num_envs, self.device)
+        hurdle_replay = config.terrain.get("hurdle_replay", "off")
+        kind = self.sim.terrain_grid.hurdle_kind
+        self.hurdle_kind = torch.from_numpy(kind).to(self.device) if kind is not None else None
+        self.buffer = ReplayBuffer(
+            config.buffer_steps, config.num_envs, self.device, hurdle_replay=hurdle_replay, seed=config.seed
+        )
         amp_prior_cfg = getattr(config, "amp_prior", {"enabled": False})
         self.amp_trainer = (
             AMPTrainer(AMPConfig(**amp_prior_cfg), self.device) if amp_prior_cfg.get("enabled", False) else None
@@ -195,7 +200,7 @@ class Trainer:
         return self.amp_trainer.ramp(iteration) if self.amp_trainer is not None else 0.0
 
     @torch.no_grad()
-    def observe_sim(self, use_fpm: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    def observe_sim(self, use_fpm: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         state = self.sim.state()
         cmd = self.sim.command()
         reset_mask = self.sim.ep_len == 0
@@ -212,13 +217,17 @@ class Trainer:
             footholds = bootstrap_footholds(self.sim.N, self.device)
         ctx = self.mdp.context(state)
         extra = self.mdp.perceive(state, ctx, footholds, self.xy_drift, self.z_drift, noise=True, command=cmd)
-        return obs, extra
+        bucket = (
+            self.mdp.hurdle_replay_bucket(state, ctx, cmd, self.hurdle_kind)
+            if self.hurdle_kind is not None else None
+        )
+        return obs, extra, bucket
 
     @torch.no_grad()
     def collect(self, num_steps: int, use_fpm: bool) -> None:
         wm = self.world_model
         for _ in range(num_steps):
-            obs, extra = self.observe_sim(use_fpm)
+            obs, extra, bucket = self.observe_sim(use_fpm)
             action_isaac = self.policy(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
             action_mj = torch.nan_to_num(action_mj, nan=0.0, posinf=0.0, neginf=0.0)
@@ -229,6 +238,8 @@ class Trainer:
             self.updates.timer.record("collect_physics")
 
             self.policy.update_norms(obs, extra)
+            if bucket is not None:
+                transition["hurdle_bucket"] = bucket
             self.buffer.add(transition)
             s0 = unflatten_state(transition["s"])
             s1 = unflatten_state(transition["s1"])
@@ -474,6 +485,7 @@ class Trainer:
                 last_log_wall = now
                 last_log_iter = self.iteration
                 metrics.update(self.sim.sgs_stats())
+                metrics.update(self.buffer.take_hurdle_metrics())
                 metrics.update(self.updates.timer.report())
                 formatted = ", ".join(
                     f'"{k}": {v:.{4 if ("loss" in k or "rate" in k) else 3}f}' if isinstance(v, float) else f'"{k}": {v}'

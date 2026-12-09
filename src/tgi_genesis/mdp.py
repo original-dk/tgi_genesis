@@ -434,18 +434,14 @@ class MDP:
     def system_state(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
         return system_state(state, command, self.default_q_isaac, self.jmap)
 
-    def _corridor_scan(
+    def _corridor_points(
         self,
         state: tuple[torch.Tensor, ...],
         ctx: dict,
-        xy_drift: torch.Tensor | None = None,
-        z_drift: torch.Tensor | None = None,
-        noise: bool = True,
-        command: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """16-dim anti-aliased per-foot swing-corridor profile: h_max(d) - max(h_under, min_sole_z) over [0.04..0.36]m."""
+        xy_drift: torch.Tensor | None,
+        command: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         fp_xy = ctx["fp"][..., :2].detach()  # (..., 2, 2)
-        min_sole_z = ctx["fp"][..., 2].detach().amin(dim=-1, keepdim=True)  # (..., 1)
         yaw2 = yaw_mat(state[1].detach())[..., :2, :2]
         fwd_w = yaw2[..., :, 0]  # torso forward heading (..., 2)
         if command is not None:
@@ -469,6 +465,48 @@ class MDP:
             + self.corr_d.view(d_shape) * u_dir.unsqueeze(-2).unsqueeze(-2)
             + self.corr_l.view(d_shape) * u_lat.unsqueeze(-2).unsqueeze(-2)
         )
+        return pts, fp_xy, u_dir
+
+    def hurdle_replay_bucket(
+        self, state: tuple[torch.Tensor, ...], ctx: dict, command: torch.Tensor, kind_grid: torch.Tensor
+    ) -> torch.Tensor:
+        """Label the nearest raised plank ahead of an advancing airborne foot.
+
+        Adjacent labels share an 8 cm distance bin and a 2 cm rise bin, with thin first.
+        Zero is an ordinary replay frame. Labels are sampled from clean geometry.
+        """
+        pts, fp_xy, direction = self._corridor_points(state, ctx, None, command)
+        hm = self.terrain.hm
+        indices = hm.nearest_indices(pts)
+        kind = kind_grid[indices]
+        h_under = hm.query_nearest(fp_xy)
+        rise = hm.h[indices] - h_under[..., None, None]
+        forward_speed = (ctx["fv"][..., :2] * direction).sum(-1)
+        swing = (forward_speed > 0.3) & (ctx["gap_min"] > 0.015)
+        valid = (kind > 0) & (rise > 0.025) & swing[..., None, None]
+        # Search longitudinal bins before feet and lateral sub-samples.
+        ordered = valid.transpose(-3, -2).flatten(-3)
+        first = ordered.int().argmax(-1, keepdim=True)
+        first_kind = kind.transpose(-3, -2).flatten(-3).gather(-1, first).squeeze(-1).long()
+        first_rise = rise.transpose(-3, -2).flatten(-3).gather(-1, first).squeeze(-1)
+        distance_bin = first.squeeze(-1) // (2 * 6 * 2)
+        height_bin = (first_rise / 0.02).round().long().clamp(0, 15)
+        bucket = 2 * (16 * distance_bin + height_bin) + first_kind
+        moving = command[..., :2].norm(dim=-1) > 0.2
+        return torch.where(moving & ordered.any(-1), bucket, 0)
+
+    def _corridor_scan(
+        self,
+        state: tuple[torch.Tensor, ...],
+        ctx: dict,
+        xy_drift: torch.Tensor | None = None,
+        z_drift: torch.Tensor | None = None,
+        noise: bool = True,
+        command: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """16-dim anti-aliased per-foot swing-corridor profile: h_max(d) - max(h_under, min_sole_z) over [0.04..0.36]m."""
+        pts, fp_xy, _ = self._corridor_points(state, ctx, xy_drift, command)
+        min_sole_z = ctx["fp"][..., 2].detach().amin(dim=-1, keepdim=True)  # (..., 1)
         h_bin = self.terrain.hm.query_nearest(pts).amax(dim=-1)  # (..., 2, 8)
         h_under = self.terrain.hm.query_nearest(fp_xy)  # (..., 2)
         # Reference = max(ground under this foot, lowest foot):
@@ -624,10 +662,9 @@ class MDP:
                 + (self.fc_d * self.fc_sin).view(p_shape) * u_lat.unsqueeze(-2)
             )
             hm = self.terrain.hm
-            i_fc = ((pts_fc[..., 0] - hm.ox) / hm.res).round().long().clamp(0, hm.nx - 1)
-            j_fc = ((pts_fc[..., 1] - hm.oy) / hm.res).round().long().clamp(0, hm.ny - 1)
-            h_pts = hm.h[i_fc, j_fc]
-            s_pts = self.hm_slope[i_fc, j_fc]
+            indices = hm.nearest_indices(pts_fc)
+            h_pts = hm.h[indices]
+            s_pts = self.hm_slope[indices]
             h_under = hm.query_nearest(fp_xy)
             # If airborne foot stalls right against a vertical wall (d <= 14cm), keep firing via cmd_spd fallback
             stalled_air = ((vnorm_d < 0.15) & (ctx["clear"].detach() > 0.02) & (cmd_spd_d.unsqueeze(-1) > 0.05)).float()

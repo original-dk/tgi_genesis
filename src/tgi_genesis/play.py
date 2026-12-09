@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import math
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -379,6 +380,9 @@ def run_play(
     start_zone: int = 1,
     seed: int = 42,
     headless_steps: int = 0,
+    park: ParkTerrain | None = None,
+    on_control_step: Callable | None = None,
+    on_physics_step: Callable | None = None,
 ) -> dict[str, float | int | bool]:
     import genesis as gs
     import trimesh
@@ -393,8 +397,9 @@ def run_play(
     if not gs._initialized:
         gs.init(backend=gs.cuda if device.type == "cuda" else gs.cpu, logging_level="warning")
 
-    res = float(config.terrain.get("hm_res", 0.04))
-    park = build_obstacle_park(res=res, seed=seed)
+    if park is None:
+        park = build_obstacle_park(res=float(config.terrain.get("hm_res", 0.04)), seed=seed)
+    res = park.res
     vis = headless_steps <= 0
     vis_mjcf_path = _auto_visual_mjcf(visual_mjcf) if vis else None
 
@@ -458,11 +463,13 @@ def run_play(
                     transform=trimesh.transformations.translation_matrix(0.5 * (lo + hi)),
                 )
 
-        mattress_xml = _write_mattress_mjcf(park.mattress_pads)
-        mattress_entity = scene.add_entity(
-            gs.morphs.MJCF(file=str(mattress_xml), align=False, visualization=vis),
-            surface=gs.surfaces.Rough(color=(0.24, 0.56, 0.74, 1.0), roughness=0.88) if vis else None,
-        )
+        mattress_entity = None
+        if park.mattress_pads:
+            mattress_xml = _write_mattress_mjcf(park.mattress_pads)
+            mattress_entity = scene.add_entity(
+                gs.morphs.MJCF(file=str(mattress_xml), align=False, visualization=vis),
+                surface=gs.surfaces.Rough(color=(0.24, 0.56, 0.74, 1.0), roughness=0.88) if vis else None,
+            )
 
         hurdle_surface = gs.surfaces.Rough(color=(0.86, 0.34, 0.16, 1.0), roughness=0.72) if vis else None
         hurdle_entities = [
@@ -486,11 +493,12 @@ def run_play(
         )
         scene.build(n_envs=1, env_spacing=(0.0, 0.0))
 
-        pad_dofs = [j.dofs_idx_local[0] for j in mattress_entity.joints if j.dofs_idx_local]
-        mattress_entity.set_dofs_kp([5500.0] * len(pad_dofs), pad_dofs)
-        mattress_entity.set_dofs_kv([350.0] * len(pad_dofs), pad_dofs)
-        mattress_entity.control_dofs_position(torch.zeros((1, len(pad_dofs)), device=device), pad_dofs)
-        mattress_entity.set_friction(1.0)
+        if mattress_entity is not None:
+            pad_dofs = [j.dofs_idx_local[0] for j in mattress_entity.joints if j.dofs_idx_local]
+            mattress_entity.set_dofs_kp([5500.0] * len(pad_dofs), pad_dofs)
+            mattress_entity.set_dofs_kv([350.0] * len(pad_dofs), pad_dofs)
+            mattress_entity.control_dofs_position(torch.zeros((1, len(pad_dofs)), device=device), pad_dofs)
+            mattress_entity.set_friction(1.0)
         for he in hurdle_entities:
             he.set_friction(1.0)
 
@@ -612,11 +620,15 @@ def run_play(
             obs = mdp.proprio(state, a_prev, cmd, xi, noise=False)
             fh = fpm(mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(1, device)
             extra = mdp.perceive(state, ctx, fh, noise=False, command=cmd)
+            if on_control_step is not None:
+                on_control_step(state, ctx, mdp.terrain.foot_grid)
             action_mj = mdp.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
 
             robot.control_dofs_position(default_q + action_scale * action_mj, dof_idx)
             for _ in range(DECIMATION):
                 scene.step()
+                if on_physics_step is not None:
+                    on_physics_step(robot, hurdle_entities)
             a_prev = action_mj.clone()
 
             if visual_robot is not None:
