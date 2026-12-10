@@ -242,7 +242,7 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.terrain["phys_res"] == 0.02
     assert cfg.reward["w_foot_colli"] == -40.0
     assert cfg.reward["foot_colli_dist"] == 0.45
-    assert cfg.reward["hurdle_minimal_reward"] is True
+    assert cfg.reward["minimal_reward"] is True
     assert cfg.amp_prior["style_scale"] == 15.0
     assert cfg.amp_prior["terrain_min"] == 0.35
     assert cfg.amp_prior["terrain_scale"] == 0.03
@@ -691,7 +691,7 @@ def test_hurdle_minimal_reward_standing_amp_and_base_jam_fix():
         foot_colli_dist=0.45,
         foot_colli_margin=0.05,
         foot_colli_slope=0.8,
-        hurdle_minimal_reward=True,
+        minimal_reward=True,
     )
     mdp = MDP(kin, TerrainFeatures(hm, dev, use_terrain_id=True), default_q, G1_JOINT_NAMES, lo, hi, action_scale, rcfg)
 
@@ -723,8 +723,8 @@ def test_hurdle_minimal_reward_standing_amp_and_base_jam_fix():
     wf_cross, _, _ = mdp.amp_expert_weights(ctx_cross, terrain_min=0.35, r_foot_colli=r_fc_cross, foot_colli_scale=0.05)
     assert 0.35 <= float(wf_cross[0]) < 0.50
 
-    # 3) hurdle_minimal_reward masks out r_clearance/r_foothold/r_flat/r_overspeed and r_upright/r_gait/r_torso_roll/r_pose
-    #    on hurdles, leaving ONLY (r_lin+r_ang+r_foot_colli+r_edge) & (r_impact+r_action_rate+r_slip+r_limits)
+    # 3) minimal_reward masks out r_clearance/r_foothold/r_flat/r_overspeed and r_upright/r_gait/r_torso_roll/r_pose
+    #    everywhere, leaving ONLY (r_lin+r_ang+r_foot_colli+r_edge) & (r_impact+r_action_rate+r_slip+r_limits)
     ctx_h = mdp.context(st_hurdle)
     ctx_h["ff"] = torch.zeros(1, 2)
     ctx_h["edge"] = torch.zeros(1, 2)
@@ -739,6 +739,16 @@ def test_hurdle_minimal_reward_standing_amp_and_base_jam_fix():
     # Exact match: r_lin=1 (+2.0), r_ang=1 (+2.0), r_foot_colli=0, r_edge=0 -> task = +4.0; reg = 0.0
     assert abs(float(task_h[0]) - 4.0) < 1e-4, f"Expected minimal hurdle task=4.0, got {float(task_h[0])}"
     assert abs(float(reg_h[0])) < 1e-4, f"Expected minimal hurdle reg=0.0, got {float(reg_h[0])}"
+
+    # 3b) minimal_reward applies on flat tiles too (no terrain_id gating)
+    st_flat = (torch.tensor([[-0.50, 0.0, 0.78]]), *st_hurdle[1:])
+    ctx_f = mdp.context(st_flat)
+    assert int(ctx_f["tid"][0]) == TERRAIN_NAME_TO_ID["flat"]
+    for k in ("ff", "edge", "flat", "unsup", "gap_min", "fv"):
+        ctx_f[k] = ctx_h[k]
+    ctx_f["fp"] = torch.tensor([[[-0.70, 0.10, 0.0], [-0.70, -0.10, 0.0]]])
+    task_f, reg_f = mdp.reward_components(st_flat, ctx_f, c, a, a, cmd, dt=1.0)
+    assert abs(float(task_f[0]) - 4.0) < 1e-4 and abs(float(reg_f[0])) < 1e-4
 
     # 4) Zero horizontal foot velocity -> r_foot_colli is strictly 0 (stalled_air removed)
     ctx_still = mdp.context(st_hurdle)

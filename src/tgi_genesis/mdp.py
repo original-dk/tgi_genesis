@@ -28,7 +28,6 @@ from .g1 import (
     SCAN_RES,
     SCAN_SIZE,
     TERRAIN_EXTRA_OBS_DIM,
-    TERRAIN_NAME_TO_ID,
     XI_NORM_DIM,
     JointMap,
     match_values,
@@ -83,7 +82,7 @@ class RewardConfig:
     term_angle: float = 0.7
     term_height: float = 0.3
     term_hole: float = 0.3
-    hurdle_minimal_reward: bool = False
+    minimal_reward: bool = False
 
 
 def unflatten_state(flat: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -783,17 +782,16 @@ class MDP:
             + cf.w_torso_roll_rate * r_torso_roll_rate
             + r_extra
         )
-        if cf.hurdle_minimal_reward and "tid" in ctx:
-            is_hurdle = ctx["tid"] == TERRAIN_NAME_TO_ID["hurdles"]
-            task_hurdle = cf.w_lin * r_lin + cf.w_ang * r_ang + cf.w_foot_colli * r_foot_colli + cf.w_edge * r_edge
-            reg_hurdle = (
+        if cf.minimal_reward:
+            # Minimal reward set on ALL terrain (no terrain_id gating): task = lin + ang + foot_colli + edge,
+            # reg = impact + action_rate + slip + limits; style/posture are left to AMP.
+            task = cf.w_lin * r_lin + cf.w_ang * r_ang + cf.w_foot_colli * r_foot_colli + cf.w_edge * r_edge
+            reg = (
                 cf.w_impact * r_impact
                 + cf.w_action_rate * r_action_rate
                 + cf.w_slip * r_slip
                 + cf.w_limits * r_limits
             )
-            task = torch.where(is_hurdle, task_hurdle, task)
-            reg = torch.where(is_hurdle, reg_hurdle, reg)
         return task * dt, reg * dt
 
     def reward(

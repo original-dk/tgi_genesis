@@ -152,7 +152,7 @@
     "foot_colli_dist": 0.45,
     "foot_colli_margin": 0.05,
     "foot_colli_slope": 0.8,
-    "hurdle_minimal_reward": true,
+    "minimal_reward": true,
     "w_slip": -0.1,
     "w_body_ang_vel": -0.05,
     "w_gait": 0.25,
