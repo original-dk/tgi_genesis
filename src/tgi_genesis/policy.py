@@ -32,7 +32,7 @@ class Policy(nn.Module):
         self.extra_norm = RunningNorm(max(extra_dim, 1))
         if extra_dim > FOOTHOLD_SCAN_DIM:
             with torch.no_grad():
-                self.extra_norm.var[FOOTHOLD_SCAN_DIM:].fill_(0.05**2)
+                self.extra_norm.var[FOOTHOLD_SCAN_DIM : min(extra_dim, EXTRA_OBS_DIM)].fill_(0.05**2)
 
     def update_norms(self, obs: torch.Tensor, extra: torch.Tensor | None) -> None:
         self.obs_norm.update(obs)
@@ -51,8 +51,11 @@ class Policy(nn.Module):
         run_heights = torch.where(members, heights.unsqueeze(-2), 0.0)
 
         # Divide by the learned std so the comparison uses the checkpoint's effective weights.
-        std = self.extra_norm.std()[-CORRIDOR_SCAN_DIM:].unflatten(-1, (2, CORRIDOR_BINS)).float()
-        weight = self.network[0].weight[:, -CORRIDOR_SCAN_DIM:].float().unflatten(-1, (2, CORRIDOR_BINS))
+        std = self.extra_norm.std()[FOOTHOLD_SCAN_DIM:EXTRA_OBS_DIM].unflatten(-1, (2, CORRIDOR_BINS)).float()
+        corr_start = self.obs_dim * self.history_length + FOOTHOLD_SCAN_DIM
+        weight = self.network[0].weight[:, corr_start : corr_start + CORRIDOR_SCAN_DIM].float().unflatten(
+            -1, (2, CORRIDOR_BINS)
+        )
         effective = weight / std
         actual = torch.einsum("...fsb,hfb->...fsh", run_heights, effective)
         offset = bins[None, :] - bins[:, None]
@@ -71,12 +74,13 @@ class Policy(nn.Module):
             assert extra is not None
             extra = extra[..., : self.extra_dim]
             normalized = self.extra_norm(extra)
-            if self.balance_corridor_gain and self.extra_dim == EXTRA_OBS_DIM:
+            if self.balance_corridor_gain and self.extra_dim >= EXTRA_OBS_DIM:
                 # This is an additive change to the original linear contribution of raised bins only.
-                delta = self._corridor_gain_delta(extra[..., -CORRIDOR_SCAN_DIM:])
+                delta = self._corridor_gain_delta(extra[..., FOOTHOLD_SCAN_DIM:EXTRA_OBS_DIM])
                 normalized = torch.cat((
-                    normalized[..., :-CORRIDOR_SCAN_DIM],
-                    normalized[..., -CORRIDOR_SCAN_DIM:] + delta.to(normalized.dtype),
+                    normalized[..., :FOOTHOLD_SCAN_DIM],
+                    normalized[..., FOOTHOLD_SCAN_DIM:EXTRA_OBS_DIM] + delta.to(normalized.dtype),
+                    normalized[..., EXTRA_OBS_DIM:],
                 ), dim=-1)
             features = torch.cat((features, normalized), dim=-1)
         return run_mlp(self.network, features)

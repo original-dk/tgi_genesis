@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from .config import load_config
-from .g1 import CONTACT_BODIES, CONTROL_DT, PHYSICS_DT
+from .g1 import CONTACT_BODIES, CONTROL_DT, PHYSICS_DT, TERRAIN_NAME_TO_ID
 from .play import ParkTerrain, ParkZone, run_play
 
 FRONT_X = 1.58
@@ -28,7 +28,19 @@ def _board_park(res: float, height: float, width: float, offset: float) -> ParkT
     perception = np.where(inside_x[:, None] & inside_y[None, :], height, 0).astype(np.float32)
     board = ((FRONT_X + width / 2, 0.0, height / 2), (width, 2 * HALF_SPAN, height))
     zone = ParkZone("0", "Single board", (offset, 0.0, 0.0), (-1.0, 5.0), (-HALF_SPAN, HALF_SPAN))
-    return ParkTerrain(ground, perception, np.zeros_like(ground), origin, res, [], [board], [zone])
+    tid = np.full(ground.shape, TERRAIN_NAME_TO_ID["hurdles"], dtype=np.int64)
+    return ParkTerrain(
+        ground,
+        perception,
+        np.zeros_like(ground),
+        origin,
+        res,
+        [],
+        [board],
+        [(FRONT_X + width / 2, width, height)],
+        [zone],
+        terrain_id=tid,
+    )
 
 
 class BoardMeasurements:

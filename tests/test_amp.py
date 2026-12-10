@@ -222,9 +222,11 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     old_cfg["reward"]["impact_n"] = 360.0
     old_cfg["terrain"]["stones_share"] = 0.4
     old_cfg["amp_prior"]["terrain_min"] = 1.0
+    old_cfg["policy"].pop("terrain_id", None)
     torch.save({"config": old_cfg}, ckpt_path)
 
     cfg = load_config(REPO_ROOT / "config_amp.json", resume=str(ckpt_path), restore_training_config=True)
+    assert cfg.policy["terrain_id"] is True
     assert cfg.reward["w_torso_roll"] == -5.0
     assert cfg.reward["w_torso_roll_rate"] == -0.25
     assert cfg.reward["w_dev_waist"] == -0.15
@@ -234,12 +236,17 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["impact_n"] == 360.0
     assert cfg.reward["impact_n_down"] == 450.0
     assert cfg.amp_prior["stairs_down_weight"] == 1.0
-    assert cfg.terrain["stones_share"] == 0.3
-    assert cfg.terrain["hurdle_cols"] == 4
+    assert cfg.terrain["stones_share"] == 0.6
+    assert cfg.terrain["thin_plank_only"] is True
+    assert cfg.terrain["hurdle_cols"] == 0
     assert cfg.terrain["phys_res"] == 0.02
+    assert cfg.reward["w_foot_colli"] == -40.0
+    assert cfg.reward["foot_colli_dist"] == 0.45
+    assert cfg.reward["hurdle_minimal_reward"] is True
     assert cfg.amp_prior["style_scale"] == 15.0
     assert cfg.amp_prior["terrain_min"] == 0.35
     assert cfg.amp_prior["terrain_scale"] == 0.03
+    assert cfg.amp_prior["foot_colli_scale"] == 0.05
 
 
 def test_stair_datasets_and_multi_expert_amp_routing():
@@ -551,5 +558,195 @@ def test_bptt_foot_collision_penalty_invariants_and_gradients():
         h_bar12, (0.80, 0.10, 0.0), (1.04, -0.10, 0.152), (0, 0, 0), (1.2, 0, 0), clear_lr=(0.0, 0.152), pitch_r_deg=0.0
     )
     assert d_level == 0.0 and gz_lv == 0.0 and gp_lv == 0.0
+
+
+def test_terrain_id_conditioning_for_wm_actor_critic_and_lossless_resume():
+    from tgi_genesis.g1 import (
+        CONTACT_BODIES,
+        EXTRA_OBS_DIM,
+        NUM_TERRAIN_IDS,
+        PROPRIO_DIM,
+        SOLE_HALF,
+        TERRAIN_EXTRA_OBS_DIM,
+        TERRAIN_NAME_TO_ID,
+        XI_NORM_DIM,
+        mirror_scan,
+    )
+    from tgi_genesis.mdp import INV_DIM
+    from tgi_genesis.policy import Critic, Policy
+    from tgi_genesis.terrain_gen import generate_terrain_grid
+    from tgi_genesis.trainer import Trainer
+    from tgi_genesis.world_model import ImpulseWorldModel
+
+    dev = torch.device("cpu")
+    # 1) Full terrain grid stamps exact canonical terrain IDs per tile (and thin_hurdles maps to hurdles)
+    grid = generate_terrain_grid(
+        size=(4.0, 4.0), border_width=1.0, num_rows=2, num_cols=14, hm_res=0.04, stones_share=0.3, hurdle_cols=4, seed=0
+    )
+    hm = grid.to_heightmap(dev)
+    for col, t_idx in enumerate(grid.col_type):
+        t_name = grid.terrain_names[int(t_idx)]
+        cx, cy = float(grid.terrain_origins[0, col, 0]), float(grid.terrain_origins[0, col, 1])
+        got_id = int(hm.query_terrain_id(torch.tensor([[cx, cy]]))[0])
+        assert got_id == TERRAIN_NAME_TO_ID[t_name], f"col {col} ({t_name}): expected {TERRAIN_NAME_TO_ID[t_name]}, got {got_id}"
+    g_thin = generate_terrain_grid(size=(4.0, 4.0), border_width=1.0, num_rows=1, num_cols=2, hm_res=0.04, thin_plank_only=True)
+    hm_thin = g_thin.to_heightmap(dev)
+    c0 = torch.from_numpy(g_thin.terrain_origins[0:1, 0, :2])
+    assert int(hm_thin.query_terrain_id(c0)[0]) == TERRAIN_NAME_TO_ID["hurdles"]
+
+    # 2) WM, Critic, and Policy all receive the 12-dim one-hot terrain ID
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+    tf_off = TerrainFeatures(hm, dev, use_terrain_id=False)
+    tf_on = TerrainFeatures(hm, dev, use_terrain_id=True)
+    assert tf_on.wm_dim == tf_off.wm_dim + NUM_TERRAIN_IDS
+
+    mdp_off = MDP(kin, tf_off, default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+    mdp_on = MDP(kin, tf_on, default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+    assert mdp_on.critic_dim == mdp_off.critic_dim + NUM_TERRAIN_IDS
+    assert mdp_on.extra_dim == TERRAIN_EXTRA_OBS_DIM == EXTRA_OBS_DIM + NUM_TERRAIN_IDS
+
+    hurdle_col = int((grid.col_type == grid.terrain_names.index("hurdles")).nonzero()[0][0])
+    hx, hy = float(grid.terrain_origins[0, hurdle_col, 0]), float(grid.terrain_origins[0, hurdle_col, 1])
+    st = (
+        torch.tensor([[hx, hy, 0.78]]),
+        torch.eye(3).unsqueeze(0),
+        torch.tensor([[0.6, 0.0, 0.0]]),
+        torch.zeros(1, 3),
+        default_q.unsqueeze(0),
+        torch.zeros(1, NUM_JOINTS),
+    )
+    cmd = torch.tensor([[0.6, 0.0, 0.0]])
+    fh = torch.tensor([[[0.2, 0.1], [0.2, -0.1]]])
+    ctx_off = mdp_off.context(st)
+    ctx_on = mdp_on.context(st)
+    ex_off = mdp_off.perceive(st, ctx_off, fh, noise=False, command=cmd)
+    ex_on = mdp_on.perceive(st, ctx_on, fh, noise=False, command=cmd)
+    assert ex_on.shape == (1, TERRAIN_EXTRA_OBS_DIM)
+    torch.testing.assert_close(ex_on[:, :EXTRA_OBS_DIM], ex_off)
+    assert int(ex_on[0, EXTRA_OBS_DIM:].argmax()) == TERRAIN_NAME_TO_ID["hurdles"]
+    assert int(ctx_on["tf"][0, tf_off.wm_dim :].argmax()) == TERRAIN_NAME_TO_ID["hurdles"]
+
+    # 3) mirror_scan preserves the 12-dim terrain ID symmetrically and is an exact involution
+    raw = torch.randn(4, TERRAIN_EXTRA_OBS_DIM)
+    mir = mirror_scan(raw)
+    torch.testing.assert_close(mir[:, EXTRA_OBS_DIM:], raw[:, EXTRA_OBS_DIM:])
+    torch.testing.assert_close(mirror_scan(mir), raw)
+
+    # 4) Lossless zero-init resume expansion from terrain_id=False -> True on WM, Policy, and Critic
+    mask = kin.joint_mask(CONTACT_BODIES)
+    wm_old = ImpulseWorldModel(tf_off.wm_dim, (64, 64), mask, SOLE_HALF)
+    wm_new = ImpulseWorldModel(tf_on.wm_dim, (64, 64), mask, SOLE_HALF)
+    assert Trainer._load_expanded_input_state(wm_new, wm_old.state_dict(), "input_normalizer", INV_DIM + tf_off.wm_dim)
+    q_tgt = default_q.unsqueeze(0)
+    xi_n = torch.zeros(1, XI_NORM_DIM)
+    s_old, l_old, f_old, _ = wm_old.step_full(st, ctx_off["tf"], q_tgt, q_tgt, xi_n, ctx_off["geo"])
+    s_new, l_new, f_new, _ = wm_new.step_full(st, ctx_on["tf"], q_tgt, q_tgt, xi_n, ctx_on["geo"])
+    torch.testing.assert_close(s_new[0], s_old[0], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(l_new, l_old, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(f_new, f_old, atol=1e-6, rtol=1e-6)
+
+    pi_old = Policy(PROPRIO_DIM, 1, (64, 32), extra_dim=EXTRA_OBS_DIM)
+    pi_new = Policy(PROPRIO_DIM, 1, (64, 32), extra_dim=TERRAIN_EXTRA_OBS_DIM)
+    assert Trainer._load_policy_state(pi_new, pi_old.state_dict())
+    obs = torch.randn(1, 1, PROPRIO_DIM)
+    torch.testing.assert_close(pi_new(obs, ex_on), pi_old(obs, ex_off), atol=1e-6, rtol=1e-6)
+
+    c_old = Critic(mdp_off.critic_dim, (64, 32))
+    c_new = Critic(mdp_on.critic_dim, (64, 32))
+    assert Trainer._load_expanded_input_state(c_new, c_old.state_dict(), "norm", INV_DIM + tf_off.wm_dim)
+    ct = torch.tensor([[1.0, 0.0]])
+    cf_old = mdp_off.critic_features(st, ctx_off, ct, cmd, xi_n)
+    cf_new = mdp_on.critic_features(st, ctx_on, ct, cmd, xi_n)
+    torch.testing.assert_close(c_new(cf_new), c_old(cf_old), atol=1e-6, rtol=1e-6)
+
+
+def test_hurdle_minimal_reward_standing_amp_and_base_jam_fix():
+    from tgi_genesis.g1 import TERRAIN_NAME_TO_ID
+    from tgi_genesis.mdp import RewardConfig
+
+    # 1) Standing clip A026 is packed into amp_g1_wgan_locomotion.npz
+    raw = np.load(DATASET_PATH)
+    clip_names = [str(c) for c in raw["clip_names"]]
+    assert any("step_rotate_idle_000_002__A026.csv" in c for c in clip_names)
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+    action_scale = torch.full((NUM_JOINTS,), ACTION_SCALE, device=dev)
+
+    # Build a heightmap with flat ground on x < 0 (tid=flat) and a 10cm thin plank at x=1.20 (tid=hurdles)
+    h_grid = torch.zeros(120, 40)
+    h_grid[55:56, :] = 0.10  # x = 1.20m
+    tid_grid = torch.zeros(120, 40, dtype=torch.long)
+    tid_grid[40:, :] = TERRAIN_NAME_TO_ID["hurdles"]  # x >= 0.60m is hurdles
+    hm = HeightMap(h_grid, (-1.0, -0.8), 0.04, stair=torch.zeros_like(h_grid), terrain_id=tid_grid)
+    hm.build_support_field()
+    hm.build_edge_field()
+
+    rcfg = RewardConfig(
+        w_foot_colli=-40.0,
+        foot_colli_dist=0.45,
+        foot_colli_margin=0.05,
+        foot_colli_slope=0.8,
+        hurdle_minimal_reward=True,
+    )
+    mdp = MDP(kin, TerrainFeatures(hm, dev, use_terrain_id=True), default_q, G1_JOINT_NAMES, lo, hi, action_scale, rcfg)
+
+    # 2) amp_expert_weights coupled with r_foot_colli: stays 1.0 between planks (r_fc=0) and decays smoothly toward
+    #    terrain_min=0.35 ONLY when r_foot_colli is active during a crossing!
+    st_hurdle = (
+        torch.tensor([[0.90, 0.0, 0.78]]),  # base_scan [0.60, 1.20] sees plank (relief>0), yet w_flat stays 1.0 when r_fc=0
+        torch.eye(3).unsqueeze(0),
+        torch.tensor([[0.6, 0.0, 0.0]]),
+        torch.zeros(1, 3),
+        default_q.unsqueeze(0),
+        torch.zeros(1, NUM_JOINTS),
+    )
+    cmd = torch.tensor([[0.6, 0.0, 0.0]])
+    ctx_far = mdp.context(st_hurdle)
+    ctx_far["fp"] = torch.tensor([[[0.70, 0.10, 0.0], [0.70, -0.10, 0.0]]])  # 50cm away -> r_fc=0
+    ctx_far["fv"] = torch.tensor([[[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]]])
+    r_fc_far = mdp.foot_collision_penalty(st_hurdle, ctx_far, cmd)
+    assert float(r_fc_far[0]) == 0.0
+    wf_far, _, _ = mdp.amp_expert_weights(ctx_far, terrain_min=0.35, r_foot_colli=r_fc_far, foot_colli_scale=0.05)
+    assert float(wf_far[0]) > 0.99
+
+    ctx_cross = mdp.context(st_hurdle)
+    ctx_cross["fp"] = torch.tensor([[[0.70, 0.10, 0.0], [1.02, -0.10, 0.03]]])  # 18cm before x=1.20 plank
+    ctx_cross["sole_min_z"] = torch.tensor([[0.0, 0.03]])
+    ctx_cross["fv"] = torch.tensor([[[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]]])
+    r_fc_cross = mdp.foot_collision_penalty(st_hurdle, ctx_cross, cmd)
+    assert float(r_fc_cross[0]) > 0.10
+    wf_cross, _, _ = mdp.amp_expert_weights(ctx_cross, terrain_min=0.35, r_foot_colli=r_fc_cross, foot_colli_scale=0.05)
+    assert 0.35 <= float(wf_cross[0]) < 0.50
+
+    # 3) hurdle_minimal_reward masks out r_clearance/r_foothold/r_flat/r_overspeed and r_upright/r_gait/r_torso_roll/r_pose
+    #    on hurdles, leaving ONLY (r_lin+r_ang+r_foot_colli+r_edge) & (r_impact+r_action_rate+r_slip+r_limits)
+    ctx_h = mdp.context(st_hurdle)
+    ctx_h["ff"] = torch.zeros(1, 2)
+    ctx_h["edge"] = torch.zeros(1, 2)
+    ctx_h["flat"] = torch.ones(1, 2)
+    ctx_h["unsup"] = torch.ones(1, 2, 2)
+    ctx_h["gap_min"] = torch.zeros(1, 2)
+    ctx_h["fp"] = torch.tensor([[[0.70, 0.10, 0.0], [0.70, -0.10, 0.0]]])  # 50cm away -> r_foot_colli = 0
+    ctx_h["fv"] = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+    a = torch.zeros(1, NUM_JOINTS)
+    c = torch.tensor([[1.0, 0.0]])
+    task_h, reg_h = mdp.reward_components(st_hurdle, ctx_h, c, a, a, cmd, dt=1.0)
+    # Exact match: r_lin=1 (+2.0), r_ang=1 (+2.0), r_foot_colli=0, r_edge=0 -> task = +4.0; reg = 0.0
+    assert abs(float(task_h[0]) - 4.0) < 1e-4, f"Expected minimal hurdle task=4.0, got {float(task_h[0])}"
+    assert abs(float(reg_h[0])) < 1e-4, f"Expected minimal hurdle reg=0.0, got {float(reg_h[0])}"
+
+    # 4) Zero horizontal foot velocity -> r_foot_colli is strictly 0 (stalled_air removed)
+    ctx_still = mdp.context(st_hurdle)
+    ctx_still["fp"] = torch.tensor([[[0.70, 0.10, 0.0], [1.08, -0.10, 0.03]]])
+    ctx_still["sole_min_z"] = torch.tensor([[0.0, 0.03]])
+    ctx_still["fv"] = torch.zeros(1, 2, 3)
+    assert float(mdp.foot_collision_penalty(st_hurdle, ctx_still, cmd)[0]) == 0.0
+
+
 
 

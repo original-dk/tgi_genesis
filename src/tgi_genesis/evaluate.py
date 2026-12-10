@@ -47,7 +47,8 @@ def _build_mdp(sim: GenesisLocoSim, config, saved_cfg: dict, device: torch.devic
         field_hole=float(config.terrain["field_hole"]),
     )
     kin = G1Kinematics(sim.kin_model, sim.joint_names, device)
-    terrain = TerrainFeatures(hm, device)
+    use_terrain_id = bool(saved_cfg.get("policy", {}).get("terrain_id", False))
+    terrain = TerrainFeatures(hm, device, use_terrain_id=use_terrain_id)
     lo, hi = sim.soft_limits
     reward_cfg = RewardConfig(**saved_cfg["reward"])
     mdp = MDP(kin, terrain, sim.default_q, sim.joint_names, lo, hi, sim.action_scale, reward_cfg)

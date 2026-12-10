@@ -13,11 +13,8 @@ from .g1 import (
     ANG_VEL_NOISE,
     ANG_VEL_SCALE,
     BOOTSTRAP_FOOTHOLDS,
-    CORRIDOR_BINS,
     CORRIDOR_NOISE,
-    CORRIDOR_SCAN_DIM,
     EXTRA_OBS_DIM,
-    FOOTHOLD_SCAN_DIM,
     GRAV_NOISE,
     LIN_VEL_NOISE,
     NUM_JOINTS,
@@ -30,6 +27,8 @@ from .g1 import (
     SCAN_OFFSET,
     SCAN_RES,
     SCAN_SIZE,
+    TERRAIN_EXTRA_OBS_DIM,
+    TERRAIN_NAME_TO_ID,
     XI_NORM_DIM,
     JointMap,
     match_values,
@@ -84,6 +83,7 @@ class RewardConfig:
     term_angle: float = 0.7
     term_height: float = 0.3
     term_hole: float = 0.3
+    hurdle_minimal_reward: bool = False
 
 
 def unflatten_state(flat: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -311,7 +311,8 @@ class MDP:
             for key in ("std_standing", "std_walking", "std_running")
         }
         self.critic_dim = INV_DIM + terrain.wm_dim + 2 + 6 + 3 + XI_NORM_DIM + terrain.critic_dim
-        self.extra_dim = EXTRA_OBS_DIM
+        self.use_terrain_id = terrain.use_terrain_id
+        self.extra_dim = TERRAIN_EXTRA_OBS_DIM if self.use_terrain_id else EXTRA_OBS_DIM
         # Anti-aliased foveated per-foot forward swing-corridor scan: 8 bins over [0.04, 0.60]m
         # ([4..8, 8..12, 12..16, 16..20, 20..28, 28..36, 36..48, 48..60] cm),
         # 2cm uniform longitudinal sub-sampling (28 pts: 0.05..0.59m) x 3 lateral offsets = 84 pts/foot -> bin amax.
@@ -331,7 +332,7 @@ class MDP:
         )
         # 30-deg cone ({-15, 0, +15} deg) x 2cm longitudinal rays over [0.06, foot_colli_dist]m (arXiv:2603.07928v2 Eq. 4-6)
         fc_dist = max(float(self.cfg.foot_colli_dist), 0.14)
-        n_fc_d = max(2, int(round((fc_dist - 0.06) / 0.02)) + 1)
+        n_fc_d = max(2, round((fc_dist - 0.06) / 0.02) + 1)
         fc_d = torch.linspace(0.06, fc_dist, n_fc_d, device=device)
         fc_ang = torch.tensor((-15.0, 0.0, 15.0), device=device) * (math.pi / 180.0)
         dd_fc, aa_fc = torch.meshgrid(fc_d, fc_ang, indexing="ij")
@@ -340,7 +341,6 @@ class MDP:
         self.fc_sin = torch.sin(aa_fc).flatten()
         d_unsafe_toe = max(fc_dist - 0.10, 0.04)
         self.fc_d_factor = (1.0 - (self.fc_d - 0.10).clamp(min=0.0) / d_unsafe_toe).clamp(min=0.0)
-        self.fc_near_wall = (self.fc_d <= 0.14).float()
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -366,6 +366,7 @@ class MDP:
         terrain = self.terrain
         base_pts = terrain._points(base_pos_w[..., :2], terrain._yaw2(base_rot_mat_w), terrain.base_grid)
         ctx["base_lava"] = terrain.hm.query_lava(base_pts).amax(dim=-1)
+        ctx["tid"] = terrain.hm.query_terrain_id(base_pos_w[..., :2])
         if terrain.hm.stair is not None:
             ctx["is_stair"] = terrain.hm.query_stair(base_pos_w[..., :2])
         pts = terrain._points(foot_pos_w[..., :2], terrain._yaw2(foot_rot_w), terrain.foot_grid)
@@ -408,6 +409,7 @@ class MDP:
         ctx: dict[str, torch.Tensor] = {
             "tf": self.wm_terrain(state),
             "base_lava": terrain.hm.query_lava(base_pts).amax(dim=-1),
+            "tid": terrain.hm.query_terrain_id(base_pos_w[..., :2]),
         }
         if terrain.hm.stair is not None:
             ctx["is_stair"] = terrain.hm.query_stair(base_pos_w[..., :2])
@@ -540,6 +542,9 @@ class MDP:
             state[0], state[1], ctx["torso_p"], ctx["torso_R"], footholds, xy_drift, z_drift, noise=noise
         )
         corr_scan = self._corridor_scan(state, ctx, xy_drift, z_drift, noise=noise, command=command)
+        if self.use_terrain_id:
+            tid_oh = self.terrain.hm.query_terrain_onehot(state[0][..., :2])
+            return torch.cat((fh_scan, corr_scan, tid_oh), dim=-1)
         return torch.cat((fh_scan, corr_scan), dim=-1)
 
     def joint_target(self, action_mj: torch.Tensor) -> torch.Tensor:
@@ -561,14 +566,28 @@ class MDP:
         v_b = mv3(base_rot_mat_w.transpose(-1, -2), base_lin_vel_w)
         return torch.exp(-((command[..., :2] - v_b[..., :2]) ** 2).sum(-1) / self.cfg.std_lin**2)
 
-    def amp_terrain_gate(self, ctx: dict, min_weight: float = 1.0, scale: float = 0.05) -> torch.Tensor:
-        """Detached terrain gate in [min_weight, 1.0]: 1.0 on flat ground, decays on stairs/rough/gaps."""
+    def amp_terrain_gate(
+        self,
+        ctx: dict,
+        min_weight: float = 1.0,
+        scale: float = 0.05,
+        *,
+        r_foot_colli: torch.Tensor | None = None,
+        foot_colli_scale: float = 0.0,
+    ) -> torch.Tensor:
+        """Detached AMP gate in [min_weight, 1.0]: decays via ``r_foot_colli`` when configured, else base relief."""
         tf = ctx["tf"]
-        if min_weight >= 1.0 or scale <= 0.0:
+        if min_weight >= 1.0:
+            return torch.ones_like(tf[..., 0])
+        if foot_colli_scale > 0.0 and r_foot_colli is not None:
+            gate = torch.exp(-r_foot_colli.detach() / float(foot_colli_scale))
+            return float(min_weight) + (1.0 - float(min_weight)) * gate
+        if scale <= 0.0:
             return torch.ones_like(tf[..., 0])
         nb = self.terrain.base_grid.shape[0]
         relief = tf[..., 1 : 1 + nb].detach().std(dim=-1)
-        return float(min_weight) + (1.0 - float(min_weight)) * torch.exp(-((relief / float(scale)) ** 2))
+        gate = torch.exp(-((relief / float(scale)) ** 2))
+        return float(min_weight) + (1.0 - float(min_weight)) * gate
 
     def amp_expert_weights(
         self,
@@ -577,6 +596,9 @@ class MDP:
         terrain_scale: float = 0.03,
         slope_threshold: float = 0.06,
         slope_width: float = 0.03,
+        *,
+        r_foot_colli: torch.Tensor | None = None,
+        foot_colli_scale: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Detached terrain routing weights ``(w_flat, w_up, w_down)`` for multi-expert AMP."""
         tf = ctx["tf"]
@@ -584,11 +606,11 @@ class MDP:
         nb = nx * ny
         base_scan = tf[..., 1 : 1 + nb].detach().reshape(*tf.shape[:-1], nx, ny)
         relief = base_scan.std(dim=(-2, -1))
-        if terrain_scale > 0.0:
-            flat_raw = torch.exp(-((relief / float(terrain_scale)) ** 2))
-        else:
-            flat_raw = torch.ones_like(relief)
-        non_flat = 1.0 - flat_raw
+        non_flat = (
+            1.0 - torch.exp(-((relief / float(terrain_scale)) ** 2))
+            if terrain_scale > 0.0
+            else torch.zeros_like(relief)
+        )
         front_dz = base_scan[..., 4:, :].mean(dim=(-2, -1)) - base_scan[..., :3, :].mean(dim=(-2, -1))
         up_act = torch.sigmoid((front_dz - float(slope_threshold)) / float(slope_width))
         down_act = torch.sigmoid((-front_dz - float(slope_threshold)) / float(slope_width))
@@ -601,8 +623,64 @@ class MDP:
         w_down = stair_gate * non_flat * down_act * no_lava
         rem = (1.0 - w_up - w_down).clamp(min=0.0)
         t_min = float(terrain_min)
-        w_flat = rem * (t_min + (1.0 - t_min) * flat_raw)
+        colli_gate = (
+            torch.exp(-r_foot_colli.detach() / float(foot_colli_scale))
+            if (foot_colli_scale > 0.0 and r_foot_colli is not None)
+            else 1.0
+        )
+        w_flat = rem * (t_min + (1.0 - t_min) * colli_gate)
         return w_flat, w_up, w_down
+
+    def foot_collision_penalty(
+        self,
+        state: tuple[torch.Tensor, ...],
+        ctx: dict,
+        command: torch.Tensor,
+    ) -> torch.Tensor:
+        """Unweighted BPTT-adapted foot-collision penalty (>= 0); differentiable w.r.t. ``sole_min_z``."""
+        cf = self.cfg
+        speed = command[..., :2].norm(dim=-1) + command[..., 2].abs()
+        active = (speed > cf.cmd_threshold).float()
+        if cf.w_foot_colli == 0.0:
+            return torch.zeros_like(active)
+        base_rot_mat_w = state[1]
+        foot_vel_w = ctx["fv"]
+        fp_xy = ctx["fp"][..., :2].detach()
+        sole_min_z = ctx.get("sole_min_z", ctx["fp"][..., 2])
+        sole_z_d = sole_min_z.detach()
+        vxy_d = foot_vel_w[..., :2].detach()
+        vnorm_d = vxy_d.norm(dim=-1)
+        cmd_xy = command[..., :2].detach()
+        cmd_spd_d = cmd_xy.norm(dim=-1)
+        u_cmd_b = cmd_xy / cmd_spd_d.clamp(min=1e-4).unsqueeze(-1)
+        u_cmd_w = (yaw_mat(base_rot_mat_w.detach())[..., :2, :2] @ u_cmd_b.unsqueeze(-1)).squeeze(-1)
+        u_cmd_w = u_cmd_w.unsqueeze(-2).expand_as(vxy_d)
+        u_vel = vxy_d / vnorm_d.clamp(min=1e-4).unsqueeze(-1)
+        u_v = torch.where((vnorm_d >= 0.10).unsqueeze(-1), u_vel, u_cmd_w)
+        u_lat = torch.stack((-u_v[..., 1], u_v[..., 0]), dim=-1)
+        p_shape = (1,) * (fp_xy.ndim - 1) + (-1, 1)
+        pts_fc = (
+            fp_xy.unsqueeze(-2)
+            + (self.fc_d * self.fc_cos).view(p_shape) * u_v.unsqueeze(-2)
+            + (self.fc_d * self.fc_sin).view(p_shape) * u_lat.unsqueeze(-2)
+        )
+        hm = self.terrain.hm
+        indices = hm.nearest_indices(pts_fc)
+        h_pts = hm.h[indices]
+        s_pts = self.hm_slope[indices]
+        h_under = hm.query_nearest(fp_xy)
+        p_colli = (vnorm_d.unsqueeze(-1) * self.fc_cos.view(p_shape[:-1])).clamp(min=0.0)
+        d_colli = self.fc_d_factor.view(p_shape[:-1])
+        valid = (
+            (s_pts > cf.foot_colli_slope)
+            & (h_pts > (h_under.unsqueeze(-1) + 0.025))
+            & ((h_pts + cf.foot_colli_margin) > sole_z_d.unsqueeze(-1))
+        ).float()
+        score = valid * p_colli * d_colli * torch.relu(h_pts + cf.foot_colli_margin - sole_z_d.unsqueeze(-1))
+        idx_star = score.argmax(dim=-1, keepdim=True)
+        w_star = (valid * p_colli * d_colli).gather(-1, idx_star).squeeze(-1).detach()
+        h_star = h_pts.gather(-1, idx_star).squeeze(-1).detach()
+        return (w_star * torch.relu(h_star + cf.foot_colli_margin - sole_min_z)).sum(-1) * active
 
     def reward_components(
         self,
@@ -613,6 +691,8 @@ class MDP:
         last_action: torch.Tensor,
         command: torch.Tensor,
         dt: float,
+        *,
+        r_foot_colli: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(task_reward, reg_reward)`` scaled by ``dt`` whose sum equals ``reward(...)``."""
         cf = self.cfg
@@ -646,57 +726,8 @@ class MDP:
 
         foot_vxy = foot_vel_w[..., :2].norm(dim=-1)
         r_clearance = (torch.relu(cf.clearance_target - ctx["gap_min"]) * foot_vxy).sum(-1) * active
-        if cf.w_foot_colli != 0.0:
-            # BPTT-adapted Foot-collision penalty (arXiv:2603.07928v2 Eq. 4-6):
-            # detach horizontal approach velocity & distance factor (blocks v_xy->0 braking shortcut),
-            # multiply by differentiable vertical clearance relu(h_obs + margin - sole_min_z) so BPTT
-            # lifts the lowest sole point (toe/heel under AMP pitch) without braking.
-            fp_xy = ctx["fp"][..., :2].detach()
-            sole_min_z = ctx.get("sole_min_z", ctx["fp"][..., 2])
-            sole_z_d = sole_min_z.detach()
-            vxy_d = foot_vel_w[..., :2].detach()
-            vnorm_d = vxy_d.norm(dim=-1)
-            cmd_xy = command[..., :2].detach()
-            cmd_spd_d = cmd_xy.norm(dim=-1)
-            u_cmd_b = cmd_xy / cmd_spd_d.clamp(min=1e-4).unsqueeze(-1)
-            u_cmd_w = (yaw_mat(base_rot_mat_w.detach())[..., :2, :2] @ u_cmd_b.unsqueeze(-1)).squeeze(-1)
-            u_cmd_w = u_cmd_w.unsqueeze(-2).expand_as(vxy_d)
-            u_vel = vxy_d / vnorm_d.clamp(min=1e-4).unsqueeze(-1)
-            u_v = torch.where((vnorm_d >= 0.10).unsqueeze(-1), u_vel, u_cmd_w)
-            u_lat = torch.stack((-u_v[..., 1], u_v[..., 0]), dim=-1)
-            p_shape = (1,) * (fp_xy.ndim - 1) + (-1, 1)
-            pts_fc = (
-                fp_xy.unsqueeze(-2)
-                + (self.fc_d * self.fc_cos).view(p_shape) * u_v.unsqueeze(-2)
-                + (self.fc_d * self.fc_sin).view(p_shape) * u_lat.unsqueeze(-2)
-            )
-            hm = self.terrain.hm
-            indices = hm.nearest_indices(pts_fc)
-            h_pts = hm.h[indices]
-            s_pts = self.hm_slope[indices]
-            h_under = hm.query_nearest(fp_xy)
-            # If airborne foot stalls right against a vertical wall (d <= 14cm), keep firing via cmd_spd fallback
-            stalled_air = ((vnorm_d < 0.15) & (ctx["clear"].detach() > 0.02) & (cmd_spd_d.unsqueeze(-1) > 0.05)).float()
-            v_fallback = cmd_spd_d.clamp(max=0.6).unsqueeze(-1).expand_as(vnorm_d)
-            v_eff = vnorm_d.unsqueeze(-1) + (
-                (v_fallback - vnorm_d).clamp(min=0.0).unsqueeze(-1)
-                * stalled_air.unsqueeze(-1)
-                * self.fc_near_wall.view(p_shape[:-1])
-            )
-            p_colli = (v_eff * self.fc_cos.view(p_shape[:-1])).clamp(min=0.0)
-            d_colli = self.fc_d_factor.view(p_shape[:-1])
-            valid = (
-                (s_pts > cf.foot_colli_slope)
-                & (h_pts > (h_under.unsqueeze(-1) + 0.025))
-                & ((h_pts + cf.foot_colli_margin) > sole_z_d.unsqueeze(-1))
-            ).float()
-            score = valid * p_colli * d_colli * torch.relu(h_pts + cf.foot_colli_margin - sole_z_d.unsqueeze(-1))
-            idx_star = score.argmax(dim=-1, keepdim=True)
-            w_star = (valid * p_colli * d_colli).gather(-1, idx_star).squeeze(-1).detach()
-            h_star = h_pts.gather(-1, idx_star).squeeze(-1).detach()
-            r_foot_colli = (w_star * torch.relu(h_star + cf.foot_colli_margin - sole_min_z)).sum(-1) * active
-        else:
-            r_foot_colli = torch.zeros_like(r_clearance)
+        if r_foot_colli is None:
+            r_foot_colli = self.foot_collision_penalty(state, ctx, command)
         r_slip = ((foot_vel_w[..., :2] ** 2).sum(-1) * contact).sum(-1) * active
         r_bav = (base_ang_vel_w[..., :2] ** 2).sum(-1)
 
@@ -752,6 +783,17 @@ class MDP:
             + cf.w_torso_roll_rate * r_torso_roll_rate
             + r_extra
         )
+        if cf.hurdle_minimal_reward and "tid" in ctx:
+            is_hurdle = ctx["tid"] == TERRAIN_NAME_TO_ID["hurdles"]
+            task_hurdle = cf.w_lin * r_lin + cf.w_ang * r_ang + cf.w_foot_colli * r_foot_colli + cf.w_edge * r_edge
+            reg_hurdle = (
+                cf.w_impact * r_impact
+                + cf.w_action_rate * r_action_rate
+                + cf.w_slip * r_slip
+                + cf.w_limits * r_limits
+            )
+            task = torch.where(is_hurdle, task_hurdle, task)
+            reg = torch.where(is_hurdle, reg_hurdle, reg)
         return task * dt, reg * dt
 
     def reward(
@@ -763,8 +805,12 @@ class MDP:
         last_action: torch.Tensor,
         command: torch.Tensor,
         dt: float,
+        *,
+        r_foot_colli: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        task, reg = self.reward_components(state, ctx, contact, action, last_action, command, dt)
+        task, reg = self.reward_components(
+            state, ctx, contact, action, last_action, command, dt, r_foot_colli=r_foot_colli
+        )
         return task + reg
 
     def lava_hit(self, foot_pos_w: torch.Tensor, clear: torch.Tensor) -> torch.Tensor:

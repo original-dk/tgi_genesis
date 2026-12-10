@@ -414,7 +414,18 @@ def run_demo(
             vis_joint_qpos_idx = [visual_robot.get_joint(n).qs_idx_local[0] for n in joint_names]
             vis_qpos = visual_robot.get_qpos().clone()
 
-        hm = HeightMap(torch.from_numpy(heights_np).to(device), origin_xy, res)
+        demo_tid_map = {
+            "stairs": "pyramid_stairs",
+            "rough": "random_rough",
+            "box": "boxes",
+            "stones": "stepping_stones",
+            "gaps": "stepping_stones_flat",
+        }
+        tid_name = next((v for k, v in demo_tid_map.items() if k in demo_spec.lower()), "flat")
+        from .g1 import EXTRA_OBS_DIM, TERRAIN_NAME_TO_ID
+
+        tid_t = torch.full(heights_np.shape, TERRAIN_NAME_TO_ID[tid_name], dtype=torch.long, device=device)
+        hm = HeightMap(torch.from_numpy(heights_np).to(device), origin_xy, res, terrain_id=tid_t)
         hm.build_support_field(
             window=float(config.terrain["field_window"]), hole_depth=float(config.terrain["field_hole"])
         )
@@ -425,7 +436,17 @@ def run_demo(
         lo, hi = kin.soft_joint_limits(0.9)
         action_scale = torch.full((NUM_JOINTS,), ACTION_SCALE, device=device)
         reward_cfg = RewardConfig(**saved_cfg["reward"])
-        mdp = MDP(kin, TerrainFeatures(hm, device), default_q, joint_names, lo, hi, action_scale, reward_cfg)
+        use_terrain_id = policy.extra_dim > EXTRA_OBS_DIM or bool(saved_cfg.get("policy", {}).get("terrain_id", False))
+        mdp = MDP(
+            kin,
+            TerrainFeatures(hm, device, use_terrain_id=use_terrain_id),
+            default_q,
+            joint_names,
+            lo,
+            hi,
+            action_scale,
+            reward_cfg,
+        )
 
         xi = torch.zeros(1, XI_DIM, device=device)
         xi[:, 0] = 1.0

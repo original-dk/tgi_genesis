@@ -38,6 +38,7 @@ from .g1 import (
     G1_MJCF_PATH,
     NUM_JOINTS,
     PHYSICS_DT,
+    TERRAIN_NAME_TO_ID,
     XI_DIM,
     default_joint_pos_list,
     joint_armature,
@@ -76,6 +77,7 @@ class ParkTerrain:
     hurdle_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]]
     hurdle_info: list[tuple[float, float, float]]  # (cx, width, height)
     zones: list[ParkZone]
+    terrain_id: np.ndarray | None = None  # (NX, NY) int64 canonical terrain type ID
 
 
 def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
@@ -251,6 +253,24 @@ def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
         ParkZone("0", "Hurdles & Thin Planks", (0.0, hy_c, 0.0), (-1.5, 18.5), (-14.2, -8.5)),
     ]
 
+    tid = np.zeros((nx, ny), dtype=np.int64)
+
+    def set_tid(x0: float, x1: float, y0: float, y1: float, name: str) -> None:
+        m = (xx >= x0) & (xx <= x1) & (yy >= y0) & (yy <= y1)
+        tid[m] = TERRAIN_NAME_TO_ID[name]
+
+    set_tid(1.0, top_x1, -2.5, 2.5, "pyramid_stairs")
+    set_tid(top_x1, 11.2, -2.5, 2.5, "pyramid_stairs_inv")
+    set_tid(11.2, 18.2, -2.5, 2.5, "random_rough")
+    set_tid(18.2, 25.5, -2.5, 2.5, "boxes")
+    set_tid(0.5, 10.6, 3.5, 8.5, "stepping_stones_flat")
+    set_tid(10.6, 18.2, 3.5, 8.5, "stepping_stones")
+    set_tid(18.2, 25.5, 3.5, 8.5, "pyramid_stairs")
+    set_tid(7.0, 12.4, -8.5, -3.5, "hf_pyramid_slope")
+    set_tid(12.4, 16.0, -8.5, -3.5, "hf_pyramid_slope_inv")
+    set_tid(16.0, 23.5, -8.5, -3.5, "pit_step")
+    set_tid(-1.5, 18.5, -14.2, -8.5, "hurdles")
+
     return ParkTerrain(
         phys_heights=phys_h,
         hm_heights=hm_h,
@@ -261,6 +281,7 @@ def build_obstacle_park(res: float = 0.04, seed: int = 42) -> ParkTerrain:
         hurdle_boxes=hurdle_boxes,
         hurdle_info=hurdle_info,
         zones=zones,
+        terrain_id=tid,
     )
 
 
@@ -398,7 +419,7 @@ def run_play(
     device = torch.device(dev_name)
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     policy, fpm, use_fpm = _load_models(ckpt, device)
-    if balance_corridor_gain and policy.extra_dim != EXTRA_OBS_DIM:
+    if balance_corridor_gain and policy.extra_dim < EXTRA_OBS_DIM:
         raise ValueError("Corridor gain balancing requires a checkpoint with the 16-dimensional corridor scan.")
     policy.balance_corridor_gain = balance_corridor_gain
     saved_cfg = ckpt["config"]
@@ -537,6 +558,7 @@ def run_play(
             park.origin_xy,
             res,
             lava=torch.from_numpy(park.lava_mask).to(device),
+            terrain_id=torch.from_numpy(park.terrain_id).to(device) if park.terrain_id is not None else None,
         )
         hm.build_support_field(
             window=float(config.terrain["field_window"]), hole_depth=float(config.terrain["field_hole"])
@@ -548,7 +570,17 @@ def run_play(
         action_scale = torch.full((NUM_JOINTS,), ACTION_SCALE, device=device)
         valid_rfields = {f.name for f in fields(RewardConfig)}
         reward_cfg = RewardConfig(**{k: v for k, v in saved_cfg["reward"].items() if k in valid_rfields})
-        mdp = MDP(kin, TerrainFeatures(hm, device), default_q, joint_names, lo, hi, action_scale, reward_cfg)
+        use_terrain_id = policy.extra_dim > EXTRA_OBS_DIM or bool(saved_cfg.get("policy", {}).get("terrain_id", False))
+        mdp = MDP(
+            kin,
+            TerrainFeatures(hm, device, use_terrain_id=use_terrain_id),
+            default_q,
+            joint_names,
+            lo,
+            hi,
+            action_scale,
+            reward_cfg,
+        )
 
         xi = torch.zeros(1, XI_DIM, device=device)
         xi[:, 0] = 1.0

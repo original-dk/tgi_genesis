@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from .g1 import NUM_TERRAIN_IDS
 from .rotations import yaw_mat
 
 NOMINAL_HEIGHT = 0.75
@@ -35,6 +36,7 @@ class HeightMap:
         res: float,
         lava: torch.Tensor | None = None,
         stair: torch.Tensor | None = None,
+        terrain_id: torch.Tensor | None = None,
     ):
         self.h = heights.float()
         self.ox, self.oy = float(origin_xy[0]), float(origin_xy[1])
@@ -42,6 +44,7 @@ class HeightMap:
         self.nx, self.ny = self.h.shape
         self.lava = lava.float().to(self.h.device) if lava is not None else None
         self.stair = stair.float().to(self.h.device) if stair is not None else None
+        self.terrain_id = terrain_id.long().to(self.h.device) if terrain_id is not None else None
         self.support: torch.Tensor | None = None
         self.edge: torch.Tensor | None = None
 
@@ -102,6 +105,16 @@ class HeightMap:
             return torch.zeros_like(xy[..., 0])
         return _bilinear_sample(self.stair, xy, self.ox, self.oy, self.res)
 
+    def query_terrain_id(self, xy: torch.Tensor) -> torch.Tensor:
+        """Nearest-node canonical terrain type ID in [0, NUM_TERRAIN_IDS - 1] (0 = flat if unset)."""
+        if self.terrain_id is None:
+            return torch.zeros(xy.shape[:-1], dtype=torch.long, device=self.h.device)
+        return self.terrain_id[self.nearest_indices(xy.detach())].clamp(0, NUM_TERRAIN_IDS - 1)
+
+    def query_terrain_onehot(self, xy: torch.Tensor) -> torch.Tensor:
+        """Detached NUM_TERRAIN_IDS-dim one-hot terrain type indicator at world xy."""
+        return F.one_hot(self.query_terrain_id(xy), NUM_TERRAIN_IDS).float()
+
 
 class TerrainFeatures:
     """Terrain lookups around pelvis and soles for world model, rewards, terminations, and critic."""
@@ -113,8 +126,9 @@ class TerrainFeatures:
     CRITIC_X = (-0.5, 0.9, 8)
     CRITIC_Y = (-0.4, 0.4, 5)
 
-    def __init__(self, heightmap: HeightMap, device: str | torch.device):
+    def __init__(self, heightmap: HeightMap, device: str | torch.device, *, use_terrain_id: bool = False):
         self.hm = heightmap
+        self.use_terrain_id = bool(use_terrain_id)
         self.foot_grid = self._rect(self.FOOT_X, self.FOOT_Y, device)
         self.base_grid = self._rect(self.BASE_X, self.BASE_Y, device)
         self.foot_center = (self.FOOT_X[2] // 2) * self.FOOT_Y[2] + self.FOOT_Y[2] // 2
@@ -122,7 +136,7 @@ class TerrainFeatures:
         self.hole_grid = self._rect((-0.3, 0.3, 5), (-0.3, 0.3, 5), device)
         nf = self.foot_grid.shape[0]
         nb = self.base_grid.shape[0]
-        self.wm_dim = 1 + nb + 2 * (1 + nf)
+        self.wm_dim = 1 + nb + 2 * (1 + nf) + (NUM_TERRAIN_IDS if self.use_terrain_id else 0)
         self.critic_dim = self.critic_grid.shape[0]
 
     @staticmethod
@@ -178,6 +192,8 @@ class TerrainFeatures:
         unsupported = torch.stack((unsupported_sole, unsupported_field), dim=-1)
 
         features = torch.cat((pelvis_height, base_scan, clearance, rel.flatten(-2)), dim=-1)
+        if self.use_terrain_id:
+            features = torch.cat((features, self.hm.query_terrain_onehot(base_pos_w[..., :2])), dim=-1)
         return features, clearance, roughness, unsupported
 
     def foot_contact_geometry(self, foot_pos_w: torch.Tensor, foot_rot_w: torch.Tensor) -> dict[str, torch.Tensor]:

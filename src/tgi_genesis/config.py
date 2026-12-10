@@ -68,8 +68,9 @@ def load_config(path: str | Path = "config.json", resume: str | None = None, *, 
         )
         runtime_config = {name: values[name] for name in runtime_fields}
         merged_policy = dict(saved_config.get("policy", {}))
-        if "corridor_scan" in values.get("policy", {}):
-            merged_policy["corridor_scan"] = values["policy"]["corridor_scan"]
+        for pkey in ("corridor_scan", "terrain_id"):
+            if pkey in values.get("policy", {}):
+                merged_policy[pkey] = values["policy"][pkey]
         values = {**values, **saved_config, **runtime_config, "policy": merged_policy}
 
     config = SimpleNamespace(**values)

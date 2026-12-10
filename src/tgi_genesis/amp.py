@@ -39,6 +39,7 @@ class AMPConfig:
     track_lo: float = 0.25
     terrain_min: float = 1.0
     terrain_scale: float = 0.05
+    foot_colli_scale: float = 0.0
     slope_threshold: float = 0.06
     slope_width: float = 0.03
     stairs_down_weight: float = 1.0

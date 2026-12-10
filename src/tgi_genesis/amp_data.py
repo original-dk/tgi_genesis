@@ -34,6 +34,7 @@ DEFAULT_BONES_SEED_CLIPS: tuple[str, ...] = (
     "221010/walk_arc_cw_loop_001__A046.csv",
     "221010/turn_walk_360_002__A046.csv",
     "221010/idle_turn_360_001__A046.csv",
+    "220714/step_rotate_idle_000_002__A026.csv",
     "220713/jog_forward_start_001__A021.csv",
     "220713/jog_forward_loop_001__A021.csv",
     "220713/jog_forward_stop_001__A021.csv",

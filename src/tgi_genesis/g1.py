@@ -187,6 +187,24 @@ CORRIDOR_BINS = 8
 CORRIDOR_SCAN_DIM = 2 * CORRIDOR_BINS  # 16 (per-foot forward swing-corridor max-height profile)
 CORRIDOR_NOISE = 0.02
 EXTRA_OBS_DIM = FOOTHOLD_SCAN_DIM + CORRIDOR_SCAN_DIM  # 118
+TERRAIN_ID_NAMES = (
+    "flat",
+    "pyramid_stairs",
+    "pyramid_stairs_inv",
+    "boxes",
+    "random_rough",
+    "hf_pyramid_slope",
+    "hf_pyramid_slope_inv",
+    "pit",
+    "stepping_stones",
+    "stepping_stones_flat",
+    "pit_step",
+    "hurdles",
+)
+NUM_TERRAIN_IDS = len(TERRAIN_ID_NAMES)  # 12
+TERRAIN_NAME_TO_ID = {name: idx for idx, name in enumerate(TERRAIN_ID_NAMES)}
+TERRAIN_NAME_TO_ID["thin_hurdles"] = TERRAIN_NAME_TO_ID["hurdles"]
+TERRAIN_EXTRA_OBS_DIM = EXTRA_OBS_DIM + NUM_TERRAIN_IDS  # 130
 POLICY_OBS_DIM = PROPRIO_DIM + FOOTHOLD_SCAN_DIM  # 201
 BOOTSTRAP_FOOTHOLDS = ((0.0, 0.1), (0.0, -0.1))
 
@@ -319,7 +337,10 @@ def mirror_scan(scan: torch.Tensor) -> torch.Tensor:
         mirrored.append(torch.cat((source[..., 0:1], -source[..., 1:2], patch), dim=-1))
     out = torch.cat(mirrored, dim=-1)
     if scan.shape[-1] > FOOTHOLD_SCAN_DIM:
-        corr = scan[..., FOOTHOLD_SCAN_DIM:]
+        corr = scan[..., FOOTHOLD_SCAN_DIM:EXTRA_OBS_DIM]
         half = corr.shape[-1] // 2
         out = torch.cat((out, corr[..., half:], corr[..., :half]), dim=-1)
+    if scan.shape[-1] > EXTRA_OBS_DIM:
+        # Terrain type one-hot ID is left-right symmetric.
+        out = torch.cat((out, scan[..., EXTRA_OBS_DIM:]), dim=-1)
     return out

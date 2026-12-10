@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from .g1 import TERRAIN_NAME_TO_ID
 from .heightmap import HeightMap
 
 LAVA_DZ = 0.10
@@ -30,6 +31,7 @@ class TerrainGrid:
     hurdle_kind: np.ndarray | None = None  # uint8, 1 = 4 cm plank, 2 = 12 cm ridge
     phys_heights: np.ndarray | None = None  # Optional finer physics heightfield (e.g. 2cm flat-top planks)
     phys_res: float | None = None  # Resolution of phys_heights (defaults to res)
+    terrain_id: np.ndarray | None = None  # (NX, NY) int64 canonical terrain type ID
 
     def to_heightmap(
         self,
@@ -45,6 +47,11 @@ class TerrainGrid:
             stair=(
                 torch.from_numpy(self.stair_mask).to(device=device, dtype=torch.float32)
                 if self.stair_mask is not None
+                else None
+            ),
+            terrain_id=(
+                torch.from_numpy(self.terrain_id).to(device=device, dtype=torch.long)
+                if self.terrain_id is not None
                 else None
             ),
         )
@@ -421,6 +428,7 @@ def generate_single_terrain(
     heights = np.zeros((total_nx, total_ny), dtype=np.float32)
     lava_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
     stair_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
+    terrain_id = np.zeros((total_nx, total_ny), dtype=np.int64)
 
     tile, center_z, lava = _build_tile(terrain_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
     heights[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = tile
@@ -428,6 +436,7 @@ def generate_single_terrain(
         lava_mask[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = lava
     if terrain_name in STAIR_TERRAINS:
         stair_mask[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = 1.0
+    terrain_id[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = TERRAIN_NAME_TO_ID[terrain_name]
 
     origin_x = -sx / 2.0 - border_n * hm_res
     origin_y = -sy / 2.0 - border_n * hm_res
@@ -443,6 +452,7 @@ def generate_single_terrain(
         terrain_names=(terrain_name,),
         proportions=np.array([1.0], dtype=np.float32),
         stair_mask=stair_mask,
+        terrain_id=terrain_id,
     )
 
 
@@ -504,6 +514,7 @@ def generate_terrain_grid(
     heights = np.zeros((total_nx, total_ny), dtype=np.float32)
     lava_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
     stair_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
+    terrain_id = np.zeros((total_nx, total_ny), dtype=np.int64)
     hurdle_kind = np.zeros((total_nx, total_ny), dtype=np.uint8) if track_hurdles else None
 
     origin_x = -(num_rows * sx) / 2.0 - border_n * hm_res
@@ -523,6 +534,7 @@ def generate_terrain_grid(
                 hurdle_max_h=hurdle_max_h,
             )
             heights[region] = tile
+            terrain_id[region] = TERRAIN_NAME_TO_ID[t_name]
             if lava is not None:
                 lava_mask[x0 : x0 + tile_nx + 1, y0 : y0 + tile_ny + 1] = lava
             if t_name in STAIR_TERRAINS:
@@ -555,4 +567,5 @@ def generate_terrain_grid(
         hurdle_kind=hurdle_kind,
         phys_heights=p_heights,
         phys_res=p_res,
+        terrain_id=terrain_id,
     )

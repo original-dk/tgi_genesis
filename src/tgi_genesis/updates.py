@@ -198,9 +198,11 @@ class TrainingUpdates:
         return next_state, next_ctx, torch.sigmoid(logits), action_mj, next_obs, next_extra, logp
 
     def reward_and_termination(self, state, ctx, contact, action, last_action, cmd):
+        r_fc = self.mdp.foot_collision_penalty(state, ctx, cmd)
         return (
-            self.mdp.reward(state, ctx, contact, action, last_action, cmd, self.dt),
+            self.mdp.reward(state, ctx, contact, action, last_action, cmd, self.dt, r_foot_colli=r_fc),
             self.mdp.soft_termination(state, ctx),
+            r_fc.detach(),
         )
 
     def critic_features(self, state, contact, cmd, xi_n, ctx=None):
@@ -216,9 +218,7 @@ class TrainingUpdates:
             return {}
         bs = max(int(cfg.batch_size), 1024)
         windows = self.buffer.sample_windows(bs, F, keys=("s", "s1", "cmd", "done"), recent=int(cfg.recent))
-        cmd_last = windows["cmd"][:, -1]
-        moving = (cmd_last[..., :2].norm(dim=-1) + cmd_last[..., 2].abs()) > 0.05
-        wt = ((windows["mask"][:, -1] > 0.5) & moving).float()
+        wt = (windows["mask"][:, -1] > 0.5).float()
         with torch.no_grad():
             s_last = unflatten_state(windows["s1"][:, -1])
             tf_last = self.mdp.amp_routing_context(s_last)
@@ -308,7 +308,7 @@ class TrainingUpdates:
         s_all = tuple(flat([st[i] for st in states]) for i in range(6))
         ctx_all = {k: flat([kt[k] for kt in ctxs]) for k in ctxs[0] if k != "geo"}
         cmd_all = cmd.unsqueeze(0).expand(horizon, -1, -1).flatten(0, 1)
-        rewards, dones = self.reward_and_termination(
+        rewards, dones, r_fc_all = self.reward_and_termination(
             s_all, ctx_all, flat(contacts), flat(actions), flat(prev_actions), cmd_all
         )
         rewards = rewards.view(horizon, batch_size)
@@ -319,17 +319,12 @@ class TrainingUpdates:
             seq = torch.cat((win0, imag_frames), dim=1)  # (B, F + H, 76)
             idx = torch.arange(1, horizon + 1, device=dev)[:, None] + torch.arange(F, device=dev)[None, :]
             wins = seq[:, idx]  # (B, H, F, 76)
-            moving = ((cmd_all[..., :2].norm(dim=-1) + cmd_all[..., 2].abs()) > 0.05).float().view(horizon, batch_size)
             if acfg.gate == "track_shift":
-                r_lin = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
-                gate = moving * (float(acfg.track_lo) + r_lin)
+                gate = float(acfg.track_lo) + self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
             elif acfg.gate == "track":
-                r_lin = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
-                gate = moving * r_lin
-            elif acfg.gate == "moving":
-                gate = moving
+                gate = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
             else:
-                gate = torch.ones_like(moving)
+                gate = torch.ones((horizon, batch_size), device=dev)
             if self.amp_trainer.has_stair_experts:
                 w_flat, w_up, w_down = self.mdp.amp_expert_weights(
                     ctx_all,
@@ -337,6 +332,8 @@ class TrainingUpdates:
                     float(acfg.terrain_scale),
                     float(acfg.slope_threshold),
                     float(acfg.slope_width),
+                    r_foot_colli=r_fc_all,
+                    foot_colli_scale=float(acfg.foot_colli_scale),
                 )
                 w_flat = w_flat.view(horizon, batch_size).transpose(0, 1)
                 w_up = w_up.view(horizon, batch_size).transpose(0, 1)
@@ -347,7 +344,11 @@ class TrainingUpdates:
             else:
                 style = self.amp_trainer.style_reward(wins).transpose(0, 1)  # (H, B) in (0, 1), BPTT through D!
                 tgate = self.mdp.amp_terrain_gate(
-                    ctx_all, float(acfg.terrain_min), float(acfg.terrain_scale)
+                    ctx_all,
+                    float(acfg.terrain_min),
+                    float(acfg.terrain_scale),
+                    r_foot_colli=r_fc_all,
+                    foot_colli_scale=float(acfg.foot_colli_scale),
                 ).view(horizon, batch_size)
                 styled = amp_ramp * gate * tgate * style
             if float(acfg.lerp) > 0.0:

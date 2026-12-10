@@ -23,10 +23,20 @@ from .amp import AMPConfig, AMPTrainer
 from .amp_data import AMP_FRAME_DIM
 from .buffer import ReplayBuffer
 from .foot_pred import FootholdPredictor, FPMTrainer
-from .g1 import CONTACT_BODIES, EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, SOLE_HALF, XY_DRIFT, Z_DRIFT
+from .g1 import (
+    CONTACT_BODIES,
+    EXTRA_OBS_DIM,
+    FOOTHOLD_SCAN_DIM,
+    NUM_TERRAIN_IDS,
+    PROPRIO_DIM,
+    SOLE_HALF,
+    TERRAIN_EXTRA_OBS_DIM,
+    XY_DRIFT,
+    Z_DRIFT,
+)
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
-from .mdp import MDP, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
+from .mdp import INV_DIM, MDP, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
 from .optimizers import MuonAdam, cosine_lr, make_optimizer, set_lr
 from .policy import Critic, Policy
 from .rotations import mv3
@@ -64,7 +74,9 @@ class Trainer:
             field_hole=float(terrain_cfg["field_hole"]),
         )
         kin = G1Kinematics(self.sim.kin_model, self.sim.joint_names, self.device)
-        terrain_features = TerrainFeatures(hm, self.device)
+        pi_cfg = config.policy
+        use_terrain_id = bool(pi_cfg.get("terrain_id", False))
+        terrain_features = TerrainFeatures(hm, self.device, use_terrain_id=use_terrain_id)
         lo, hi = self.sim.soft_limits
         reward_cfg = RewardConfig(**config.reward)
         self.mdp = MDP(
@@ -89,7 +101,6 @@ class Trainer:
         self.sim.extra_termination = extra_termination
 
         wm_cfg = config.world_model
-        pi_cfg = config.policy
         fpm_cfg = config.fpm
 
         self.world_model = ImpulseWorldModel(
@@ -98,7 +109,15 @@ class Trainer:
             kin.joint_mask(CONTACT_BODIES),
             SOLE_HALF,
         ).to(self.device)
-        policy_extra_dim = EXTRA_OBS_DIM if pi_cfg.get("corridor_scan", False) else FOOTHOLD_SCAN_DIM
+        use_corridor = bool(pi_cfg.get("corridor_scan", False))
+        if use_corridor and use_terrain_id:
+            policy_extra_dim = TERRAIN_EXTRA_OBS_DIM
+        elif use_corridor:
+            policy_extra_dim = EXTRA_OBS_DIM
+        elif use_terrain_id:
+            policy_extra_dim = FOOTHOLD_SCAN_DIM + NUM_TERRAIN_IDS
+        else:
+            policy_extra_dim = FOOTHOLD_SCAN_DIM
         self.policy = Policy(
             obs_dim=PROPRIO_DIM,
             history_length=1,
@@ -246,8 +265,16 @@ class Trainer:
 
             ctx1 = self.mdp.context(s1)
             ctx1["ff"] = transition["f1"].norm(dim=-1)
+            r_fc1 = self.mdp.foot_collision_penalty(s1, ctx1, transition["cmd"])
             task_r, reg_r = self.mdp.reward_components(
-                s1, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
+                s1,
+                ctx1,
+                transition["c1"],
+                transition["a"],
+                transition["a_prev"],
+                transition["cmd"],
+                self.sim.dt,
+                r_foot_colli=r_fc1,
             )
             ramp = self.amp_ramp(self.iteration)
             if self.amp_trainer is not None and self.amp_frame_hist is not None:
@@ -260,15 +287,12 @@ class Trainer:
                 if ramp > 0.0:
                     acfg = self.amp_trainer.cfg
                     cmd_t = transition["cmd"]
-                    moving = ((cmd_t[..., :2].norm(dim=-1) + cmd_t[..., 2].abs()) > 0.05).float()
                     if acfg.gate == "track_shift":
-                        gate = moving * (float(acfg.track_lo) + self.mdp.track_lin(s1, cmd_t))
+                        gate = float(acfg.track_lo) + self.mdp.track_lin(s1, cmd_t)
                     elif acfg.gate == "track":
-                        gate = moving * self.mdp.track_lin(s1, cmd_t)
-                    elif acfg.gate == "moving":
-                        gate = moving
+                        gate = self.mdp.track_lin(s1, cmd_t)
                     else:
-                        gate = torch.ones_like(moving)
+                        gate = torch.ones(cmd_t.shape[0], device=self.device)
                     if self.amp_trainer.has_stair_experts:
                         w_flat, w_up, w_down = self.mdp.amp_expert_weights(
                             ctx1,
@@ -276,12 +300,20 @@ class Trainer:
                             float(acfg.terrain_scale),
                             float(acfg.slope_threshold),
                             float(acfg.slope_width),
+                            r_foot_colli=r_fc1,
+                            foot_colli_scale=float(acfg.foot_colli_scale),
                         )
                         routed_style = self.amp_trainer.style_reward_multi(self.amp_frame_hist, w_flat, w_up, w_down)
                         styled = ramp * gate * routed_style
                     else:
                         style = self.amp_trainer.style_reward(self.amp_frame_hist)
-                        tgate = self.mdp.amp_terrain_gate(ctx1, float(acfg.terrain_min), float(acfg.terrain_scale))
+                        tgate = self.mdp.amp_terrain_gate(
+                            ctx1,
+                            float(acfg.terrain_min),
+                            float(acfg.terrain_scale),
+                            r_foot_colli=r_fc1,
+                            foot_colli_scale=float(acfg.foot_colli_scale),
+                        )
                         styled = ramp * gate * tgate * style
                     if float(acfg.lerp) > 0.0:
                         lerp = float(acfg.lerp)
@@ -542,8 +574,43 @@ class Trainer:
         print(f"Saved checkpoint: {ckpt_path}", flush=True)
 
     @staticmethod
+    def _load_expanded_input_state(
+        module: torch.nn.Module,
+        saved_sd: dict[str, torch.Tensor],
+        norm_prefix: str,
+        insert_at: int,
+    ) -> bool:
+        """Load module weights; if input dim expanded by inserting terrain ID columns at ``insert_at``, zero-init them."""
+        cur_w = module.network[0].weight
+        old_w = saved_sd["network.0.weight"]
+        if old_w.shape == cur_w.shape:
+            module.load_state_dict(saved_sd)
+            return False
+        add_dim = int(cur_w.shape[1] - old_w.shape[1])
+        if old_w.shape[0] != cur_w.shape[0] or add_dim <= 0 or insert_at > old_w.shape[1]:
+            raise ValueError(f"Incompatible input shape {tuple(old_w.shape)} -> {tuple(cur_w.shape)}.")
+        expanded = dict(saved_sd)
+        new_w = torch.zeros_like(cur_w)
+        new_w[:, :insert_at] = old_w[:, :insert_at].to(device=cur_w.device, dtype=cur_w.dtype)
+        new_w[:, insert_at + add_dim :] = old_w[:, insert_at:].to(device=cur_w.device, dtype=cur_w.dtype)
+        expanded["network.0.weight"] = new_w
+        mean_k, var_k = f"{norm_prefix}.mean", f"{norm_prefix}.var"
+        cur_mean = module.state_dict()[mean_k]
+        cur_var = module.state_dict()[var_k]
+        new_mean = torch.zeros_like(cur_mean)
+        new_mean[:insert_at] = saved_sd[mean_k][:insert_at].to(device=cur_mean.device, dtype=cur_mean.dtype)
+        new_mean[insert_at + add_dim :] = saved_sd[mean_k][insert_at:].to(device=cur_mean.device, dtype=cur_mean.dtype)
+        new_var = torch.ones_like(cur_var)
+        new_var[:insert_at] = saved_sd[var_k][:insert_at].to(device=cur_var.device, dtype=cur_var.dtype)
+        new_var[insert_at + add_dim :] = saved_sd[var_k][insert_at:].to(device=cur_var.device, dtype=cur_var.dtype)
+        expanded[mean_k] = new_mean
+        expanded[var_k] = new_var
+        module.load_state_dict(expanded)
+        return True
+
+    @staticmethod
     def _load_policy_state(module: Policy, saved_sd: dict[str, torch.Tensor]) -> bool:
-        """Load policy weights; if extra_dim expanded (e.g. 102 -> 118), zero-init new input columns."""
+        """Load policy weights; if extra_dim expanded (e.g. 102 -> 118 -> 130), zero-init new input columns."""
         cur_w = module.network[0].weight
         old_w = saved_sd["network.0.weight"]
         if old_w.shape == cur_w.shape:
@@ -563,7 +630,9 @@ class Trainer:
         new_mean = torch.zeros_like(module.extra_norm.mean)
         new_mean[:old_ex] = saved_sd["extra_norm.mean"].to(device=new_mean.device, dtype=new_mean.dtype)
         expanded["extra_norm.mean"] = new_mean
-        new_var = torch.full_like(module.extra_norm.var, 0.05**2)
+        new_var = torch.ones_like(module.extra_norm.var)
+        if module.extra_dim > FOOTHOLD_SCAN_DIM:
+            new_var[FOOTHOLD_SCAN_DIM : min(module.extra_dim, EXTRA_OBS_DIM)].fill_(0.05**2)
         new_var[:old_ex] = saved_sd["extra_norm.var"].to(device=new_var.device, dtype=new_var.dtype)
         expanded["extra_norm.var"] = new_var
         module.load_state_dict(expanded)
@@ -575,17 +644,23 @@ class Trainer:
             raise ValueError(
                 f"Checkpoint is at iteration {state['iteration']}; increase config.iterations to resume."
             )
-        self.world_model.load_state_dict(state["world_model"])
+        base_tf_end = INV_DIM + (
+            self.mdp.terrain.wm_dim - (NUM_TERRAIN_IDS if self.mdp.terrain.use_terrain_id else 0)
+        )
+        expanded_wm = self._load_expanded_input_state(
+            self.world_model, state["world_model"], "input_normalizer", base_tf_end
+        )
         expanded_pi = self._load_policy_state(self.policy, state["policy"])
         self._load_policy_state(self.policy_ema, state.get("policy_ema") or state["policy"])
-        self.critic.load_state_dict(state["critic"])
+        expanded_v = self._load_expanded_input_state(self.critic, state["critic"], "norm", base_tf_end)
         self.fpm.load_state_dict(state["fpm"])
-        for key, opt in (("opt_wm", self.opt_wm), ("opt_pi", self.opt_pi), ("opt_v", self.opt_v)):
-            if key == "opt_pi" and expanded_pi:
-                print(
-                    f"Expanded policy extra_dim -> {self.policy.extra_dim} (zero-init new weights; fresh opt_pi).",
-                    flush=True,
-                )
+        for key, opt, expanded in (
+            ("opt_wm", self.opt_wm, expanded_wm),
+            ("opt_pi", self.opt_pi, expanded_pi),
+            ("opt_v", self.opt_v, expanded_v),
+        ):
+            if expanded:
+                print(f"Expanded {key} input dim (zero-init new weights; fresh {key}).", flush=True)
                 continue
             if key in state:
                 opt.load_state_dict(state[key])
