@@ -186,13 +186,16 @@ class TrainingUpdates:
         )
         next_ctx = dict(self.mdp.context(next_state), ff=torch.sqrt((forces**2).sum(-1) + 1e-6))
         next_obs = self.mdp.proprio(next_state, action_mj, cmd, xi)
-        with torch.no_grad():
+        use_landing_reward = use_fpm and self.mdp.cfg.w_thin_plank_landing != 0.0
+        with torch.set_grad_enabled(torch.is_grad_enabled() and use_landing_reward):
             footholds = (
-                self.fpm(self.mdp.system_state(next_state, cmd).detach())
+                self.fpm(self.mdp.system_state(next_state, cmd))
                 if use_fpm
                 else bootstrap_footholds(obs.shape[0], self.device)
             )
-        next_extra = self.mdp.perceive(next_state, next_ctx, footholds, xy_d, z_d, command=cmd)
+        if use_landing_reward:
+            next_ctx["footholds_root"] = footholds
+        next_extra = self.mdp.perceive(next_state, next_ctx, footholds.detach(), xy_d, z_d, command=cmd)
         imag_noise = max(float(self.config.policy["imag_noise"]), 1e-6)
         logp = -((action_isaac.detach() - mu) ** 2).sum(-1) / (2.0 * imag_noise**2)
         return next_state, next_ctx, torch.sigmoid(logits), action_mj, next_obs, next_extra, logp

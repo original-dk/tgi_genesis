@@ -246,6 +246,8 @@ class Trainer:
 
             ctx1 = self.mdp.context(s1)
             ctx1["ff"] = transition["f1"].norm(dim=-1)
+            if use_fpm and self.mdp.cfg.w_thin_plank_landing != 0.0:
+                ctx1["footholds_root"] = self.fpm(self.mdp.system_state(s1, transition["cmd"]))
             task_r, reg_r = self.mdp.reward_components(
                 s1, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
             )
