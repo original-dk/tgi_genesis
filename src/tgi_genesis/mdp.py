@@ -61,6 +61,16 @@ class RewardConfig:
     foot_colli_dist: float = 0.30
     foot_colli_margin: float = 0.03
     foot_colli_slope: float = 0.8
+    # "dist": legacy foot-site rays with linear distance decay; "ttc": toe-origin rays weighted by time-to-collision
+    foot_colli_mode: str = "dist"
+    foot_colli_toe: float = 0.09  # toe offset ahead of the foot site along the approach direction (m)
+    foot_colli_ttc_full: float = 0.15  # full weight / full clearance requirement while ttc <= this (s)
+    foot_colli_ttc_max: float = 0.35  # weight and clearance ramp reach their floor at this ttc (s)
+    foot_colli_ramp_min: float = 0.5  # fraction of (h_obs + margin - h_under) still required at ttc_max
+    foot_colli_vfloor: float = 2.0  # airborne foot approach speed floor = vfloor * |cmd_xy| (lift-off planning)
+    # Stance-foot "toe parked against a vertical face" penalty (non-stair tiles only)
+    w_toe_wall: float = 0.0
+    toe_wall_dist: float = 0.08
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
@@ -341,6 +351,19 @@ class MDP:
         d_unsafe_toe = max(fc_dist - 0.10, 0.04)
         self.fc_d_factor = (1.0 - (self.fc_d - 0.10).clamp(min=0.0) / d_unsafe_toe).clamp(min=0.0)
         self.fc_near_wall = (self.fc_d <= 0.14).float()
+        # v0.5.6 "ttc" mode: 3-ray cone x 2cm samples over [0, foot_colli_dist]m measured from the TOE
+        n_ft_d = max(2, int(round(max(float(self.cfg.foot_colli_dist), 0.04) / 0.02)) + 1)
+        ft_d = torch.linspace(0.0, max(float(self.cfg.foot_colli_dist), 0.04), n_ft_d, device=device)
+        dd_ft, aa_ft = torch.meshgrid(ft_d, fc_ang, indexing="ij")
+        self.ft_d = dd_ft.flatten()
+        self.ft_cos = torch.cos(aa_ft).flatten()
+        self.ft_sin = torch.sin(aa_ft).flatten()
+        # Toe-wall stance scan: 1cm samples over [0, toe_wall_dist]m ahead of the toe x 3 lateral offsets
+        n_tw = max(2, int(round(max(float(self.cfg.toe_wall_dist), 0.02) / 0.01)) + 1)
+        tw_s = torch.linspace(0.0, max(float(self.cfg.toe_wall_dist), 0.02), n_tw, device=device)
+        ss_tw, ll_tw = torch.meshgrid(tw_s, torch.tensor((-0.03, 0.0, 0.03), device=device), indexing="ij")
+        self.tw_s = ss_tw.flatten()
+        self.tw_l = ll_tw.flatten()
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -604,6 +627,99 @@ class MDP:
         w_flat = rem * (t_min + (1.0 - t_min) * flat_raw)
         return w_flat, w_up, w_down
 
+    def _foot_colli_ttc(
+        self,
+        ctx: dict,
+        fp_xy: torch.Tensor,
+        sole_min_z: torch.Tensor,
+        vnorm_d: torch.Tensor,
+        cmd_spd_d: torch.Tensor,
+        u_v: torch.Tensor,
+        u_lat: torch.Tensor,
+        h_under: torch.Tensor,
+        contact: torch.Tensor,
+    ) -> torch.Tensor:
+        """v0.5.6 foot-collision cost (>= 0, summed over feet): toe-origin rays weighted by time-to-collision.
+
+        Rays start at the toe (foot site + ``foot_colli_toe`` along the approach direction). Each sample gets a
+        time-to-collision ``ttc = d_toe / v_app``; weight is 1 for ``ttc <= ttc_full`` and decays linearly to 0 at
+        ``ttc_max``. The required sole height ramps from ``h_obs + margin`` (near) down to
+        ``h_under + ramp_min * (h_obs + margin - h_under)`` (far) so the lift gradient starts early without demanding
+        full clearance half a stride away. Airborne feet get an approach-speed floor ``vfloor * |cmd|`` so the cost is
+        already active at lift-off. Only ``sole_min_z`` carries gradient (no v_xy braking shortcut).
+        """
+        cf = self.cfg
+        hm = self.terrain.hm
+        p_shape = (1,) * (fp_xy.ndim - 1) + (-1, 1)
+        sole_z_d = sole_min_z.detach()
+        toe_xy = fp_xy + float(cf.foot_colli_toe) * u_v
+        pts = (
+            toe_xy.unsqueeze(-2)
+            + (self.ft_d * self.ft_cos).view(p_shape) * u_v.unsqueeze(-2)
+            + (self.ft_d * self.ft_sin).view(p_shape) * u_lat.unsqueeze(-2)
+        )
+        indices = hm.nearest_indices(pts)
+        h_pts = hm.h[indices]
+        s_pts = self.hm_slope[indices]
+        fv3 = ctx["fv"].detach().norm(dim=-1)
+        airborne = (contact.detach() < 0.5) & ((fv3 > 0.15) | (ctx["clear"].detach() > 0.02))
+        v_floor = float(cf.foot_colli_vfloor) * cmd_spd_d.unsqueeze(-1).expand_as(vnorm_d)
+        v_ref = torch.where(airborne, torch.maximum(vnorm_d, v_floor), vnorm_d)
+        v_app = (v_ref.unsqueeze(-1) * self.ft_cos.view(p_shape[:-1])).clamp(min=0.0)
+        ttc = self.ft_d.view(p_shape[:-1]) / v_app.clamp(min=1e-3)
+        t_full = float(cf.foot_colli_ttc_full)
+        t_max = max(float(cf.foot_colli_ttc_max), t_full + 1e-3)
+        frac = ((ttc - t_full) / (t_max - t_full)).clamp(0.0, 1.0)
+        w_t = 1.0 - frac
+        ramp = 1.0 - (1.0 - float(cf.foot_colli_ramp_min)) * frac
+        hu = h_under.unsqueeze(-1)
+        req = hu + (h_pts + cf.foot_colli_margin - hu) * ramp
+        valid = (
+            (s_pts > cf.foot_colli_slope)
+            & (h_pts > hu + 0.025)
+            & (req > sole_z_d.unsqueeze(-1))
+            & (v_app > 1e-3)
+        ).float()
+        w = valid * v_app * w_t
+        score = w * torch.relu(req - sole_z_d.unsqueeze(-1))
+        idx_star = score.argmax(dim=-1, keepdim=True)
+        w_star = w.gather(-1, idx_star).squeeze(-1).detach()
+        req_star = req.gather(-1, idx_star).squeeze(-1).detach()
+        return (w_star * torch.relu(req_star - sole_min_z)).sum(-1)
+
+    def _toe_wall(self, ctx: dict, contact: torch.Tensor) -> torch.Tensor:
+        """Stance cost (>= 0, summed over feet) for a planted toe within ``toe_wall_dist`` of a vertical face ahead.
+
+        ``d`` is the distance from the toe to the first steep, raised heightmap cell along the foot heading; the cost
+        ``contact * relu(toe_wall_dist - d) / toe_wall_dist`` is differentiable w.r.t. the foot position (pushes the
+        foothold back from the plank root). Disabled on stair tiles where toes near risers are expected.
+        """
+        cf = self.cfg
+        hm = self.terrain.hm
+        dist = max(float(cf.toe_wall_dist), 1e-3)
+        fp_xy = ctx["fp"][..., :2]
+        fwd = ctx["rot"][..., 1:3, :2, 0].detach()
+        u = fwd / fwd.norm(dim=-1, keepdim=True).clamp(min=1e-4)
+        u_lat = torch.stack((-u[..., 1], u[..., 0]), dim=-1)
+        toe = fp_xy + float(cf.foot_colli_toe) * u
+        toe_d = toe.detach()
+        p_shape = (1,) * (fp_xy.ndim - 1) + (-1, 1)
+        pts = toe_d.unsqueeze(-2) + self.tw_s.view(p_shape) * u.unsqueeze(-2) + self.tw_l.view(p_shape) * u_lat.unsqueeze(-2)
+        indices = hm.nearest_indices(pts)
+        h_pts = hm.h[indices]
+        s_pts = self.hm_slope[indices]
+        h_under = hm.query_nearest(fp_xy.detach())
+        valid = (s_pts > cf.foot_colli_slope) & (h_pts > h_under.unsqueeze(-1) + 0.025)
+        s_all = self.tw_s.view(p_shape[:-1]).expand_as(h_pts)
+        s_star = torch.where(valid, s_all, torch.full_like(s_all, float("inf"))).amin(-1)
+        hit = torch.isfinite(s_star)
+        d = torch.where(hit, s_star, torch.zeros_like(s_star)) + ((toe_d - toe) * u).sum(-1)
+        cost = torch.relu(dist - d) / dist * hit.float()
+        is_stair = ctx.get("is_stair")
+        if is_stair is not None:
+            cost = cost * (1.0 - is_stair.detach().clamp(0.0, 1.0)).unsqueeze(-1)
+        return (contact * cost).sum(-1)
+
     def reward_components(
         self,
         state: tuple[torch.Tensor, ...],
@@ -665,38 +781,47 @@ class MDP:
             u_v = torch.where((vnorm_d >= 0.10).unsqueeze(-1), u_vel, u_cmd_w)
             u_lat = torch.stack((-u_v[..., 1], u_v[..., 0]), dim=-1)
             p_shape = (1,) * (fp_xy.ndim - 1) + (-1, 1)
-            pts_fc = (
-                fp_xy.unsqueeze(-2)
-                + (self.fc_d * self.fc_cos).view(p_shape) * u_v.unsqueeze(-2)
-                + (self.fc_d * self.fc_sin).view(p_shape) * u_lat.unsqueeze(-2)
-            )
             hm = self.terrain.hm
-            indices = hm.nearest_indices(pts_fc)
-            h_pts = hm.h[indices]
-            s_pts = self.hm_slope[indices]
             h_under = hm.query_nearest(fp_xy)
-            # If airborne foot stalls right against a vertical wall (d <= 14cm), keep firing via cmd_spd fallback
-            stalled_air = ((vnorm_d < 0.15) & (ctx["clear"].detach() > 0.02) & (cmd_spd_d.unsqueeze(-1) > 0.05)).float()
-            v_fallback = cmd_spd_d.clamp(max=0.6).unsqueeze(-1).expand_as(vnorm_d)
-            v_eff = vnorm_d.unsqueeze(-1) + (
-                (v_fallback - vnorm_d).clamp(min=0.0).unsqueeze(-1)
-                * stalled_air.unsqueeze(-1)
-                * self.fc_near_wall.view(p_shape[:-1])
-            )
-            p_colli = (v_eff * self.fc_cos.view(p_shape[:-1])).clamp(min=0.0)
-            d_colli = self.fc_d_factor.view(p_shape[:-1])
-            valid = (
-                (s_pts > cf.foot_colli_slope)
-                & (h_pts > (h_under.unsqueeze(-1) + 0.025))
-                & ((h_pts + cf.foot_colli_margin) > sole_z_d.unsqueeze(-1))
-            ).float()
-            score = valid * p_colli * d_colli * torch.relu(h_pts + cf.foot_colli_margin - sole_z_d.unsqueeze(-1))
-            idx_star = score.argmax(dim=-1, keepdim=True)
-            w_star = (valid * p_colli * d_colli).gather(-1, idx_star).squeeze(-1).detach()
-            h_star = h_pts.gather(-1, idx_star).squeeze(-1).detach()
-            r_foot_colli = (w_star * torch.relu(h_star + cf.foot_colli_margin - sole_min_z)).sum(-1) * active
+            if cf.foot_colli_mode == "ttc":
+                r_foot_colli = self._foot_colli_ttc(
+                    ctx, fp_xy, sole_min_z, vnorm_d, cmd_spd_d, u_v, u_lat, h_under, contact
+                ) * active
+            else:
+                pts_fc = (
+                    fp_xy.unsqueeze(-2)
+                    + (self.fc_d * self.fc_cos).view(p_shape) * u_v.unsqueeze(-2)
+                    + (self.fc_d * self.fc_sin).view(p_shape) * u_lat.unsqueeze(-2)
+                )
+                indices = hm.nearest_indices(pts_fc)
+                h_pts = hm.h[indices]
+                s_pts = self.hm_slope[indices]
+                # If airborne foot stalls right against a vertical wall (d <= 14cm), keep firing via cmd_spd fallback
+                stalled_air = ((vnorm_d < 0.15) & (ctx["clear"].detach() > 0.02) & (cmd_spd_d.unsqueeze(-1) > 0.05)).float()
+                v_fallback = cmd_spd_d.clamp(max=0.6).unsqueeze(-1).expand_as(vnorm_d)
+                v_eff = vnorm_d.unsqueeze(-1) + (
+                    (v_fallback - vnorm_d).clamp(min=0.0).unsqueeze(-1)
+                    * stalled_air.unsqueeze(-1)
+                    * self.fc_near_wall.view(p_shape[:-1])
+                )
+                p_colli = (v_eff * self.fc_cos.view(p_shape[:-1])).clamp(min=0.0)
+                d_colli = self.fc_d_factor.view(p_shape[:-1])
+                valid = (
+                    (s_pts > cf.foot_colli_slope)
+                    & (h_pts > (h_under.unsqueeze(-1) + 0.025))
+                    & ((h_pts + cf.foot_colli_margin) > sole_z_d.unsqueeze(-1))
+                ).float()
+                score = valid * p_colli * d_colli * torch.relu(h_pts + cf.foot_colli_margin - sole_z_d.unsqueeze(-1))
+                idx_star = score.argmax(dim=-1, keepdim=True)
+                w_star = (valid * p_colli * d_colli).gather(-1, idx_star).squeeze(-1).detach()
+                h_star = h_pts.gather(-1, idx_star).squeeze(-1).detach()
+                r_foot_colli = (w_star * torch.relu(h_star + cf.foot_colli_margin - sole_min_z)).sum(-1) * active
         else:
             r_foot_colli = torch.zeros_like(r_clearance)
+        if cf.w_toe_wall != 0.0:
+            r_toe_wall = self._toe_wall(ctx, contact) * active
+        else:
+            r_toe_wall = torch.zeros_like(r_clearance)
         r_slip = ((foot_vel_w[..., :2] ** 2).sum(-1) * contact).sum(-1) * active
         r_bav = (base_ang_vel_w[..., :2] ** 2).sum(-1)
 
@@ -736,6 +861,7 @@ class MDP:
             + cf.w_flat * r_flat
             + cf.w_clearance * r_clearance
             + cf.w_foot_colli * r_foot_colli
+            + cf.w_toe_wall * r_toe_wall
         )
         reg = (
             cf.w_impact * r_impact

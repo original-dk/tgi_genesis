@@ -28,7 +28,8 @@ def _board_park(res: float, height: float, width: float, offset: float) -> ParkT
     perception = np.where(inside_x[:, None] & inside_y[None, :], height, 0).astype(np.float32)
     board = ((FRONT_X + width / 2, 0.0, height / 2), (width, 2 * HALF_SPAN, height))
     zone = ParkZone("0", "Single board", (offset, 0.0, 0.0), (-1.0, 5.0), (-HALF_SPAN, HALF_SPAN))
-    return ParkTerrain(ground, perception, np.zeros_like(ground), origin, res, [], [board], [zone])
+    info = [(FRONT_X + width / 2, width, height)]
+    return ParkTerrain(ground, perception, np.zeros_like(ground), origin, res, [], [board], info, [zone])
 
 
 class BoardMeasurements:
