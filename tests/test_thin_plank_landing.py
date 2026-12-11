@@ -1,0 +1,122 @@
+"""Geometry and gradients for the thin-plank landing penalty."""
+
+from __future__ import annotations
+
+import mujoco
+import torch
+
+from tgi_genesis.g1 import ACTION_SCALE, G1_JOINT_NAMES, G1_MJCF_PATH, NUM_JOINTS, default_joint_pos_list
+from tgi_genesis.heightmap import HeightMap, TerrainFeatures
+from tgi_genesis.kinematics import G1Kinematics
+from tgi_genesis.mdp import FootholdScan, MDP, RewardConfig
+
+
+def plank_heightmap() -> HeightMap:
+    heights = torch.zeros(32, 32)
+    heights[10, 8:13] = 0.10
+    heights[20:23, 8:13] = 0.10
+    return HeightMap(heights, (0.0, 0.0), 0.04)
+
+
+def test_foothold_scan_uses_the_edge_in_the_direction_of_motion():
+    scan = FootholdScan(plank_heightmap(), "cpu")
+    xy = torch.tensor(
+        [
+            [0.285, 0.40], [0.255, 0.40], [0.515, 0.40], [0.515, 0.40],
+            [0.40, 0.205], [0.40, 0.205], [0.285, 0.40], [0.285, 0.40],
+            [0.35, 0.25], [0.35, 0.25],
+        ],
+    ).unsqueeze(1)
+    velocity = torch.tensor(
+        [
+            [1.0, 0.0], [1.0, 0.0], [-1.0, 0.0], [1.0, 0.0],
+            [0.0, 1.0], [1.0, 0.0], [0.0, 0.0], [1.0, 0.0],
+            [1.0, 0.0], [1.0, 1.0],
+        ],
+    )
+    torso_rot = torch.eye(3).repeat(len(xy), 1, 1)
+    torso_rot[7] = torch.tensor([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    rise = scan.leading_edge_rise(xy, torso_rot, velocity).squeeze(-1)
+    torch.testing.assert_close(rise, torch.tensor([0.10, 0.10, 0.10, 0.0, 0.10, 0.0, 0.0, 0.10, 0.0, 0.10]))
+
+
+def test_leading_edge_detects_a_thin_plank_between_scan_rows():
+    hm = plank_heightmap()
+    scan = FootholdScan(hm, "cpu")
+    xy = torch.tensor([[[0.274, 0.40]], [[0.526, 0.40]], [[0.526, 0.40]]], requires_grad=True)
+    velocity = torch.tensor([[1.0, 0.0], [-1.0, 0.0], [1.0, 0.0]])
+    row_distances = torch.tensor([0.10, 0.15])
+    original_rows = xy[:2] + velocity[:2, None, :] * row_distances[None, :, None]
+    torch.testing.assert_close(hm.query_nearest(original_rows), torch.zeros(2, 2))
+
+    rise = scan.leading_edge_rise(xy, torch.eye(3).expand(3, 3, 3), velocity)
+    torch.testing.assert_close(rise, torch.tensor([[0.10], [0.10], [0.0]]))
+    rise.sum().backward()
+    assert xy.grad[0, 0, 0] > 0 and xy.grad[1, 0, 0] < 0
+
+
+def test_rise_is_measured_from_the_foothold_height():
+    heights = torch.full((16, 16), 0.10)
+    heights[7, :] = 0.05
+    heights[8, :] = 0.12
+    scan = FootholdScan(HeightMap(heights, (0.0, 0.0), 0.05), "cpu")
+    rise = scan.leading_edge_rise(
+        torch.tensor([[[0.25, 0.40]]]), torch.eye(3).unsqueeze(0), torch.tensor([[1.0, 0.0]])
+    )
+    torch.testing.assert_close(rise, torch.tensor([[0.02]]))
+
+
+def test_thin_plank_landing_penalty_uses_existing_support_and_foot_position():
+    hm = plank_heightmap()
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), G1_JOINT_NAMES, "cpu")
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES))
+    lo, hi = kin.soft_joint_limits(0.9)
+    terrain = TerrainFeatures(hm, "cpu")
+    args = (kin, terrain, default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+    enabled = MDP(*args, RewardConfig(w_thin_plank_landing=-3.0))
+    higher_threshold = MDP(*args, RewardConfig(w_thin_plank_landing=-3.0, foothold_rv_gt_h=0.11))
+    baseline = MDP(*args, RewardConfig())
+    first_foot = torch.tensor(
+        [
+            [0.285, 0.40, 0.0],
+            [0.515, 0.40, 0.0],
+            [0.40, 0.40, 0.10],
+            [0.285, 0.40, 0.16],
+            [0.58, 0.40, 0.0],
+            [0.285, 0.40, 0.0],
+            [0.84, 0.40, 0.10],
+            [0.285, 0.40, 0.0],
+        ],
+    )
+    second_foot = torch.tensor([1.10, 0.40, 0.0]).expand_as(first_foot)
+    foot_pos = torch.stack((first_foot, second_foot), dim=1).requires_grad_()
+    batch = len(first_foot)
+    contact = torch.ones(batch, 2)
+    contact[3, 0] = 0.0
+    contact[5, 0] = 0.5
+    contact.requires_grad_()
+    base_velocity = torch.zeros(batch, 3)
+    base_velocity[:, 0] = 0.6
+    base_velocity[1, 0] = -0.6
+    base_velocity[7, 0] = 0.0
+    state = (
+        torch.tensor([[0.55, 0.35, 0.78]]).expand(batch, 3),
+        torch.eye(3).expand(batch, 3, 3),
+        base_velocity,
+        torch.zeros(batch, 3),
+        default_q.expand(batch, NUM_JOINTS),
+        torch.zeros(batch, NUM_JOINTS),
+    )
+    ctx = enabled.context(state)
+    ctx.update(fp=foot_pos, ff=torch.full_like(contact, 2.0))
+    action = torch.zeros(batch, NUM_JOINTS)
+    command = torch.tensor([[0.6, 0.0, 0.0]]).expand(batch, 3)
+    reward_args = (state, ctx, contact, action, action, command, 1.0)
+    reference = baseline.reward(*reward_args)
+    delta = enabled.reward(*reward_args) - reference
+    torch.testing.assert_close(delta, torch.tensor([-0.21, -0.21, 0.0, 0.0, 0.0, -0.105, 0.0, 0.0]))
+    torch.testing.assert_close(higher_threshold.reward(*reward_args), reference)
+    pos_grad, contact_grad = torch.autograd.grad(delta.sum(), (foot_pos, contact))
+    assert pos_grad[0, 0, 0] < 0 and pos_grad[1, 0, 0] > 0
+    torch.testing.assert_close(pos_grad[..., 2], torch.zeros_like(pos_grad[..., 2]))
+    torch.testing.assert_close(contact_grad, torch.zeros_like(contact_grad))

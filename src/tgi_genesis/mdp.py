@@ -30,6 +30,7 @@ from .g1 import (
     SCAN_OFFSET,
     SCAN_RES,
     SCAN_SIZE,
+    SOLE_HALF,
     XI_NORM_DIM,
     JointMap,
     match_values,
@@ -84,6 +85,8 @@ class RewardConfig:
     term_angle: float = 0.7
     term_height: float = 0.3
     term_hole: float = 0.3
+    w_thin_plank_landing: float = 0.0
+    foothold_rv_gt_h: float = 0.03
 
 
 def unflatten_state(flat: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -228,8 +231,10 @@ class FootholdScan:
         self.ny = int(SCAN_SIZE[1] / SCAN_RES) + 1
         offsets = torch.arange(-(PATCH_N // 2), PATCH_N // 2 + 1, device=device)
         ox, oy = torch.meshgrid(offsets, offsets, indexing="ij")
-        self.off_x = ox.flatten()
-        self.off_y = oy.flatten()
+        self.patch_offsets = torch.stack((ox.flatten(), oy.flatten()), dim=-1)
+        # Include the midpoints of the observation grid cells in the reward lookup.
+        half_steps = torch.arange(1 - PATCH_N, PATCH_N, device=device)
+        self.edge_grid_xy = (SCAN_RES / 2.0) * torch.cartesian_prod(half_steps, half_steps)
 
     def __call__(
         self,
@@ -252,8 +257,8 @@ class FootholdScan:
 
         ax = torch.round((feet_sensor[..., 0] + SCAN_SIZE[0] / 2.0) / SCAN_RES).long()
         ay = torch.round((feet_sensor[..., 1] + SCAN_SIZE[1] / 2.0) / SCAN_RES).long()
-        ix = (ax.unsqueeze(-1) + self.off_x).clamp(0, self.nx - 1)
-        iy = (ay.unsqueeze(-1) + self.off_y).clamp(0, self.ny - 1)
+        ix = (ax.unsqueeze(-1) + self.patch_offsets[:, 0]).clamp(0, self.nx - 1)
+        iy = (ay.unsqueeze(-1) + self.patch_offsets[:, 1]).clamp(0, self.ny - 1)
         gx = ix.float() * SCAN_RES - SCAN_SIZE[0] / 2.0
         gy = iy.float() * SCAN_RES - SCAN_SIZE[1] / 2.0
 
@@ -269,6 +274,30 @@ class FootholdScan:
         if noise:
             out = out + _uniform(out, SCAN_NOISE)
         return out.clamp(-1.0, 1.0).flatten(-2)
+
+    def leading_edge_rise(
+        self, foot_xy: torch.Tensor, torso_rot_mat_w: torch.Tensor, base_vxy: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rise from the actual foothold to the leading edge of its 7x7 scan patch."""
+        torso_yaw_2d = yaw_mat(torso_rot_mat_w.detach())[..., :2, :2]
+        scan_velocity = mv3(torso_yaw_2d.transpose(-1, -2), base_vxy.detach())
+        direction = scan_velocity / scan_velocity.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        grid_xy = self.edge_grid_xy
+        along_motion = (direction.unsqueeze(-2) * grid_xy).sum(-1).unsqueeze(-2)
+        edge = along_motion >= SOLE_HALF[0]
+        with torch.no_grad():
+            pts = TerrainFeatures._points(foot_xy, torso_yaw_2d.unsqueeze(-3), grid_xy)
+            h_center = self.hm.query_nearest(foot_xy).unsqueeze(-1)
+            cell_rise = self.hm.query_nearest(pts) - h_center
+            rise = torch.where(edge, cell_rise, 0.0).amax(-1)
+            # Use the nearest sample along the motion direction when peak heights tie.
+            peak = edge & (cell_rise == rise.unsqueeze(-1))
+            edge_index = along_motion.masked_fill(~peak, float("inf")).argmin(-1)
+            edge_offset = mv3(torso_yaw_2d.unsqueeze(-3), grid_xy[edge_index])
+
+        # Keep the height decision discrete and backpropagate through the selected sample only.
+        smooth_rise = self.hm.query(foot_xy + edge_offset) - self.hm.query(foot_xy)
+        return torch.where(rise > 0.0, smooth_rise + (rise - smooth_rise).detach(), 0.0)
 
 
 class MDP:
@@ -341,6 +370,8 @@ class MDP:
         d_unsafe_toe = max(fc_dist - 0.10, 0.04)
         self.fc_d_factor = (1.0 - (self.fc_d - 0.10).clamp(min=0.0) / d_unsafe_toe).clamp(min=0.0)
         self.fc_near_wall = (self.fc_d <= 0.14).float()
+        if self.cfg.w_thin_plank_landing != 0.0 and self.cfg.foothold_rv_gt_h < 0.0:
+            raise ValueError("foothold_rv_gt_h must be nonnegative")
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -705,6 +736,13 @@ class MDP:
         r_gait = walking * (cl * (1.0 - cr) + cr * (1.0 - cl) - 2.0 * (1.0 - cl) * (1.0 - cr))
 
         r_foothold = (contact * ctx["unsup"].sum(-1)).sum(-1)
+        r_thin_plank_landing = torch.zeros_like(r_foothold)
+        if cf.w_thin_plank_landing != 0.0:
+            rise = self.scan.leading_edge_rise(
+                ctx["fp"][..., :2], ctx["torso_R"], base_lin_vel_w[..., :2],
+            )
+            # Use the existing support weight while directing the gradient to foot placement.
+            r_thin_plank_landing = (contact.detach() * torch.relu(rise - cf.foothold_rv_gt_h)).sum(-1)
         r_still = stand.squeeze(-1) * (1.0 - contact).sum(-1)
 
         dev_abs = (joint_pos - self.default_q).abs()
@@ -732,6 +770,7 @@ class MDP:
             + cf.w_ang * r_ang
             + cf.w_overspeed * r_overspeed
             + cf.w_foothold * r_foothold
+            + cf.w_thin_plank_landing * r_thin_plank_landing
             + cf.w_edge * r_edge
             + cf.w_flat * r_flat
             + cf.w_clearance * r_clearance
