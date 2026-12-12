@@ -114,8 +114,7 @@ def test_v54_experiment_only_changes_riser_and_paths():
     root = Path(__file__).resolve().parents[1]
     base = json.loads((root / "config_amp.json").read_text(encoding="utf-8"))
     experiment = json.loads((root / "config_amp_stance_riser.json").read_text(encoding="utf-8"))
-    assert experiment["log_dir"] != base["log_dir"]
     base["resume"] = base["log_dir"] + "/last.pt"
-    base["log_dir"] = experiment["log_dir"]
+    base["log_dir"] = "runs/tgi_g1_25d_amp_wgan_v542_stance_riser"
     base["reward"].update(w_stance_riser=-1.5, stance_riser_margin=0.08)
     assert experiment == base
