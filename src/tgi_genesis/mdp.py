@@ -34,7 +34,7 @@ from .g1 import (
     JointMap,
     match_values,
 )
-from .heightmap import HeightMap, TerrainFeatures
+from .heightmap import HeightMap, RiserClearance, TerrainFeatures
 from .kinematics import G1Kinematics
 from .rotations import mat_to_6d, mat_to_quat, mv3, quat_to_mat, yaw_mat
 
@@ -84,6 +84,8 @@ class RewardConfig:
     term_angle: float = 0.7
     term_height: float = 0.3
     term_hole: float = 0.3
+    w_stance_riser: float = 0.0
+    stance_riser_margin: float = 0.08
 
 
 def unflatten_state(flat: torch.Tensor) -> tuple[torch.Tensor, ...]:
@@ -295,6 +297,14 @@ class MDP:
         device = default_q.device
         self.jmap = JointMap(joint_names, device)
         self.scan = FootholdScan(terrain.hm, device)
+        self.riser = None
+        if self.cfg.w_stance_riser != 0.0:
+            margin = self.cfg.stance_riser_margin
+            if not math.isfinite(margin) or margin <= 0.0:
+                raise ValueError("stance_riser_margin must be finite and positive")
+            if not math.isfinite(self.cfg.w_stance_riser) or self.cfg.w_stance_riser > 0.0:
+                raise ValueError("w_stance_riser must be finite and nonpositive")
+            self.riser = RiserClearance(terrain.hm, terrain.FOOT_X[1], terrain.FOOT_Y[1], margin)
 
         def _mask(pattern: str) -> torch.Tensor:
             return torch.tensor([1.0 if re.fullmatch(pattern, n) else 0.0 for n in joint_names], device=device)
@@ -368,7 +378,10 @@ class MDP:
         ctx["base_lava"] = terrain.hm.query_lava(base_pts).amax(dim=-1)
         if terrain.hm.stair is not None:
             ctx["is_stair"] = terrain.hm.query_stair(base_pos_w[..., :2])
-        pts = terrain._points(foot_pos_w[..., :2], terrain._yaw2(foot_rot_w), terrain.foot_grid)
+        foot_yaw = terrain._yaw2(foot_rot_w)
+        pts = terrain._points(foot_pos_w[..., :2], foot_yaw, terrain.foot_grid)
+        if self.riser is not None:
+            ctx["riser_gap"] = self.riser(foot_pos_w[..., :2], foot_yaw)
         heights = terrain.hm.query(pts)
         g = terrain.foot_grid
         sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * g[:, 0] + foot_rot_w[..., 2, 1:2] * g[:, 1]
@@ -604,6 +617,11 @@ class MDP:
         w_flat = rem * (t_min + (1.0 - t_min) * flat_raw)
         return w_flat, w_up, w_down
 
+    def stance_riser_penalty(self, ctx: dict, contact: torch.Tensor) -> torch.Tensor:
+        """Per-foot cost. Do not reward the world model for predicting less contact."""
+        margin = self.cfg.stance_riser_margin
+        return contact.detach() * (torch.relu(margin - ctx["riser_gap"]) / margin).square()
+
     def reward_components(
         self,
         state: tuple[torch.Tensor, ...],
@@ -737,6 +755,9 @@ class MDP:
             + cf.w_clearance * r_clearance
             + cf.w_foot_colli * r_foot_colli
         )
+        if self.riser is not None:
+            r_stance_riser = self.stance_riser_penalty(ctx, contact).sum(-1)
+            task = task + cf.w_stance_riser * r_stance_riser
         reg = (
             cf.w_impact * r_impact
             + cf.w_upright * r_upright

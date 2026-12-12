@@ -34,6 +34,25 @@ uv run python -m tgi_genesis.train --config config.json --resume runs/tgi_g1_25d
 uv run python -m tgi_genesis.evaluate --config config.json --checkpoint runs/tgi_g1_25d/last.pt
 ```
 
+## v54 支撑脚与板根的距离实验
+
+原配置默认关闭新奖励。单独的 `config_amp_stance_riser.json` 从 v54 的 50000 次迭代权重续训至 60000 次，输出到 `runs/tgi_g1_v54_stance_riser`。网络、两个 scan 和其余奖励保持不变。
+
+每只脚的代价为 `contact.detach() * (relu(margin - gap) / margin)²`，双脚求和后乘权重 `-1.5`，随任务奖励一起乘控制周期。实验的 `margin` 为 8 cm。单脚完全接触、净距为 8、4、0 cm 时，每秒分别扣 0、0.375、1.5。日志中的 `stance_riser_sim_r` 是按仿真时间平均的加权分量，已计入 `task_sim_r`。把 `w_stance_riser` 设为 0 可跳过距离计算。
+
+距离计算沿用足底网格的 20 × 8 cm 水平矩形和偏航角。候选格点必须比脚心下方地形高出 3 cm 以上，且自身与相邻格存在超过 3 cm 的上升沿。用格心之间的中线估计立面，在足底和格子的四条分离轴上计算有符号间距。接触边界时为零，重叠时为负。斜对角处的间距是保守近似，训练高度图的边界也可能与实际碰撞面有偏差。接触门控沿用仿真接触标志或世界模型的软概率，截断该项对接触概率的直接梯度。
+
+以下命令分别运行基线续训、实验续训和相同起步偏移下的配对评估。
+
+```bash
+uv run python -m tgi_genesis.train --config config_amp.json --resume runs/tgi_g1_25d_amp_wgan_v54_foveated_corridor_m05/last.pt --log-dir runs/tgi_g1_v54_control
+uv run python -m tgi_genesis.train --config config_amp_stance_riser.json
+uv run python -m tgi_genesis.eval_hurdles --device cpu --checkpoint runs/tgi_g1_v54_control/last.pt --checkpoint runs/tgi_g1_v54_stance_riser/last.pt --height 0.10 --output runs/v54_riser_h10.json
+uv run python -m tgi_genesis.eval_hurdles --device cpu --checkpoint runs/tgi_g1_v54_control/last.pt --checkpoint runs/tgi_g1_v54_stance_riser/last.pt --height 0.14 --output runs/v54_riser_h14.json
+```
+
+评估时把首次前缘撞击高度 `first_front_hit_z_m` 在 0.03 m 及以下的非空记录单独统计为首次撞板根，同时比较通过数、前缘反向冲量和越板净空。
+
 ## 薄厚板对照实验
 
 两组从同一 checkpoint 续训，沿用同一 MLP、奖励和训练地形。实验组只替换策略想象起点里的宽度比例。在相同的前缘距离分组（8 cm）和相对高度分组（2 cm）内，从回放中取另一种板的接近帧来配平薄厚数量，保留该组的总样本数。没有可匹配样本时保留原始抽样。两组都记录原始接近帧和采样起点，便于核对配平实际生效了多少次。

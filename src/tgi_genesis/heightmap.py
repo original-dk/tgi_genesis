@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -101,6 +103,56 @@ class HeightMap:
         if self.stair is None:
             return torch.zeros_like(xy[..., 0])
         return _bilinear_sample(self.stair, xy, self.ox, self.oy, self.res)
+
+
+class RiserClearance:
+    """Signed horizontal clearance from a yawed sole to nearby higher terrain cells."""
+
+    def __init__(self, hm: HeightMap, half_x: float, half_y: float, margin: float, dz: float = 0.03):
+        self.hm = hm
+        self.half_x, self.half_y = half_x, half_y
+        self.margin, self.dz = margin, dz
+        # A high cell represents a square centered on its node. Keep only the upper
+        # side of a sharp axial step, so a smooth ramp cannot accumulate into a wall.
+        h = hm.h
+        pad = F.pad(h[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
+        low_x = torch.minimum(pad[:-2, 1:-1], pad[2:, 1:-1])
+        low_y = torch.minimum(pad[1:-1, :-2], pad[1:-1, 2:])
+        self.tops = torch.where(h - torch.minimum(low_x, low_y) > dz, h, -torch.inf)
+        # Include the entire rotated footprint, the margin, and two half-cell offsets
+        # (rounding the sole center and extending a node to its cell boundary).
+        radius = math.floor((math.hypot(half_x, half_y) + margin) / hm.res) + 1
+        steps = torch.arange(-radius, radius + 1, device=h.device)
+        di, dj = torch.meshgrid(steps, steps, indexing="ij")
+        self.di, self.dj = di.flatten(), dj.flatten()
+
+    def _gap(self, dx, dy, c, s):
+        # Separating axes of the grid cell and sole. Zero at first touch, negative
+        # on overlap. Unlike unsigned EDT, crossing the face does not reverse the gradient.
+        a, b, r = self.half_x, self.half_y, self.hm.res / 2
+        gx = dx.abs() - (a * c.abs() + b * s.abs() + r)
+        gy = dy.abs() - (a * s.abs() + b * c.abs() + r)
+        cell_extent = r * (c.abs() + s.abs())
+        gu = (dx * c + dy * s).abs() - (a + cell_extent)
+        gv = (dy * c - dx * s).abs() - (b + cell_extent)
+        return torch.maximum(torch.maximum(gx, gy), torch.maximum(gu, gv))
+
+    def __call__(self, xy: torch.Tensor, yaw2: torch.Tensor) -> torch.Tensor:
+        """Return (..., feet) gaps, capped at margin. Only the selected cell needs gradients."""
+        hm = self.hm
+        x, y = xy[..., 0:1], xy[..., 1:2]
+        c, s = yaw2[..., 0, 0:1], yaw2[..., 1, 0:1]
+        with torch.no_grad():
+            i, j = hm.nearest_indices(xy)
+            ix = (i.unsqueeze(-1) + self.di).clamp(0, hm.nx - 1)
+            iy = (j.unsqueeze(-1) + self.dj).clamp(0, hm.ny - 1)
+            higher = self.tops[ix, iy] > hm.h[i, j].unsqueeze(-1) + self.dz
+            cx, cy = hm.ox + ix * hm.res, hm.oy + iy * hm.res
+            gaps = self._gap(cx - x, cy - y, c, s).masked_fill(~higher, torch.inf)
+            nearest, idx = gaps.min(-1, keepdim=True)
+            cx, cy = cx.gather(-1, idx), cy.gather(-1, idx)
+        gap = self._gap(cx - x, cy - y, c, s)
+        return torch.where(nearest < self.margin, gap, self.margin).squeeze(-1)
 
 
 class TerrainFeatures:

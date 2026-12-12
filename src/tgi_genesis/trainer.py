@@ -167,6 +167,7 @@ class Trainer:
         self.collection_remainder = 0.0
         self.sim_reward_sum = torch.zeros((), device=self.device)
         self.sim_task_sum = torch.zeros((), device=self.device)
+        self.sim_riser_sum = torch.zeros((), device=self.device)
         self.sim_reg_sum = torch.zeros((), device=self.device)
         self.sim_style_sum = torch.zeros((), device=self.device)
         self.sim_reward_count = 0
@@ -297,6 +298,9 @@ class Trainer:
             sim_r = task_r + reg_r + style_r
             self.sim_reward_sum.add_(sim_r.sum())
             self.sim_task_sum.add_(task_r.sum())
+            if self.mdp.riser is not None:
+                penalty = self.mdp.stance_riser_penalty(ctx1, transition["c1"])
+                self.sim_riser_sum.add_(self.mdp.cfg.w_stance_riser * penalty.sum() * self.sim.dt)
             self.sim_reg_sum.add_(reg_r.sum())
             self.sim_style_sum.add_(style_r.sum())
             self.sim_reward_count += sim_r.numel()
@@ -368,6 +372,7 @@ class Trainer:
         self.collect(warmup, self.fpm_active(self.iteration))
         self.sim_reward_sum.zero_()
         self.sim_task_sum.zero_()
+        self.sim_riser_sum.zero_()
         self.sim_reg_sum.zero_()
         self.sim_style_sum.zero_()
         self.sim_reward_count = 0
@@ -453,6 +458,8 @@ class Trainer:
                 denom = max(self.sim_reward_count, 1) * self.sim.dt
                 metrics["sim_r"] = float(self.sim_reward_sum) / denom
                 metrics["task_sim_r"] = float(self.sim_task_sum) / denom
+                if self.mdp.riser is not None:
+                    metrics["stance_riser_sim_r"] = float(self.sim_riser_sum) / denom
                 metrics["reg_sim_r"] = float(self.sim_reg_sum) / denom
                 metrics["style_sim_r"] = float(self.sim_style_sum) / denom
                 metrics["episode_return"] = (
@@ -469,6 +476,7 @@ class Trainer:
                 metrics["mean_level"] = float(self.sim.terrain_levels.float().mean())
                 self.sim_reward_sum.zero_()
                 self.sim_task_sum.zero_()
+                self.sim_riser_sum.zero_()
                 self.sim_reg_sum.zero_()
                 self.sim_style_sum.zero_()
                 self.sim_reward_count = 0

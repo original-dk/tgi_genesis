@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import mujoco
@@ -202,10 +203,14 @@ def test_trainer_full_loop_and_resume(tmp_path):
     assert (tmp_path / "run" / "metrics.jsonl").exists()
     assert trainer.fpm_trainer.num_candidates > 0
 
-    # Resume for 2 more iterations
+    # Enable the optional reward only on resume, without changing network dimensions.
     cfg.iterations = 5
+    cfg.reward["w_stance_riser"] = -1.5
     resumed = Trainer(cfg, sim=FakeLocoSim(cfg.num_envs, "cpu"))
     resumed.load(last_ckpt)
     assert resumed.iteration == 3
     resumed.run()
     assert resumed.iteration == 5
+    rows = (tmp_path / "run" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    assert "stance_riser_sim_r" not in json.loads(rows[0])
+    assert json.loads(rows[-1])["stance_riser_sim_r"] <= 0.0
