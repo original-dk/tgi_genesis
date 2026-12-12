@@ -36,13 +36,13 @@ uv run python -m tgi_genesis.evaluate --config config.json --checkpoint runs/tgi
 
 ## v542 支撑脚与板根的距离实验
 
-`config_amp.json` 从 v54 的 50000 次迭代权重续训至 60000 次，输出到 `runs/tgi_g1_25d_amp_wgan_v542_stance_riser`。网络、两个 scan 和其余奖励保持不变。
+`config_amp.json` 保持 `resume` 为 `null`，默认从头训练，输出到 `runs/tgi_g1_25d_amp_wgan_v542_stance_riser`。需要续训时通过命令行 `--resume` 指定权重。
 
 每只脚的代价为 `contact.detach() * (relu(margin - gap) / margin)²`，双脚求和后乘权重 `-1.5`，随任务奖励一起乘控制周期。实验的 `margin` 为 8 cm。单脚完全接触、净距为 8、4、0 cm 时，每秒分别扣 0、0.375、1.5。日志中的 `stance_riser_sim_r` 是按仿真时间平均的加权分量，已计入 `task_sim_r`。把 `w_stance_riser` 设为 0 可跳过距离计算。
 
 距离计算沿用足底网格的 20 × 8 cm 水平矩形和偏航角。候选格点必须比脚心下方地形高出 3 cm 以上，且自身与相邻格存在超过 3 cm 的上升沿。用格心之间的中线估计立面，在足底和格子的四条分离轴上计算有符号间距。接触边界时为零，重叠时为负。斜对角处的间距是保守近似，训练高度图的边界也可能与实际碰撞面有偏差。接触门控沿用仿真接触标志或世界模型的软概率，截断该项对接触概率的直接梯度。
 
-直接使用 AMP 配置启动实验组续训。
+直接使用 AMP 配置启动实验组训练。
 
 ```bash
 uv run python -m tgi_genesis.train --config config_amp.json

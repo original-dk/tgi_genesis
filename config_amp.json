@@ -3,7 +3,7 @@
   "seed": 0,
   "num_threads": 4,
   "log_dir": "runs/tgi_g1_25d_amp_wgan_v542_stance_riser",
-  "resume": "runs/tgi_g1_25d_amp_wgan_v54_foveated_corridor_m05/last.pt",
+  "resume": null,
   "iterations": 60000,
   "max_hours": null,
   "ckpt_every": 500,
