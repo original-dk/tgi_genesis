@@ -76,6 +76,7 @@ class Trainer:
             hi,
             self.sim.action_scale,
             reward_cfg,
+            use_foot_column_contact=config.world_model.get("use_foot_column_contact", False),
         )
         self.sim.term_angle = reward_cfg.term_angle
 
@@ -83,7 +84,7 @@ class Trainer:
             out = torch.zeros(state[0].shape[0], dtype=torch.bool, device=self.device)
             if reward_cfg.term_hole > 0:
                 out = out | (self.mdp.terrain.hole_margin(state[0], state[1]) < reward_cfg.term_hole)
-            ctx = self.mdp.context(state)
+            ctx = self.mdp.context(state, include_geo=False)
             return out | self.mdp.lava_hit(ctx["fp"], ctx["clear"])
 
         self.sim.extra_termination = extra_termination
@@ -97,6 +98,7 @@ class Trainer:
             tuple(wm_cfg["hidden"]),
             kin.joint_mask(CONTACT_BODIES),
             SOLE_HALF,
+            column_dim=self.mdp.columns.feature_dim if self.mdp.columns is not None else 0,
         ).to(self.device)
         policy_extra_dim = EXTRA_OBS_DIM if pi_cfg.get("corridor_scan", False) else FOOTHOLD_SCAN_DIM
         self.policy = Policy(
@@ -216,7 +218,7 @@ class Trainer:
             footholds = self.fpm(self.mdp.system_state(state, cmd))
         else:
             footholds = bootstrap_footholds(self.sim.N, self.device)
-        ctx = self.mdp.context(state)
+        ctx = self.mdp.context(state, include_geo=False)
         extra = self.mdp.perceive(state, ctx, footholds, self.xy_drift, self.z_drift, noise=True, command=cmd)
         bucket = (
             self.mdp.hurdle_replay_bucket(state, ctx, cmd, self.hurdle_kind)
@@ -245,7 +247,7 @@ class Trainer:
             s0 = unflatten_state(transition["s"])
             s1 = unflatten_state(transition["s1"])
 
-            ctx1 = self.mdp.context(s1)
+            ctx1 = self.mdp.context(s1, include_geo=False)
             ctx1["ff"] = transition["f1"].norm(dim=-1)
             task_r, reg_r = self.mdp.reward_components(
                 s1, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
@@ -583,12 +585,15 @@ class Trainer:
             raise ValueError(
                 f"Checkpoint is at iteration {state['iteration']}; increase config.iterations to resume."
             )
-        self.world_model.load_state_dict(state["world_model"])
+        expanded_wm = self.world_model.load_checkpoint(state["world_model"])
         expanded_pi = self._load_policy_state(self.policy, state["policy"])
         self._load_policy_state(self.policy_ema, state.get("policy_ema") or state["policy"])
         self.critic.load_state_dict(state["critic"])
         self.fpm.load_state_dict(state["fpm"])
         for key, opt in (("opt_wm", self.opt_wm), ("opt_pi", self.opt_pi), ("opt_v", self.opt_v)):
+            if key == "opt_wm" and expanded_wm:
+                print("Expanded WM for foot columns (fresh opt_wm).", flush=True)
+                continue
             if key == "opt_pi" and expanded_pi:
                 print(
                     f"Expanded policy extra_dim -> {self.policy.extra_dim} (zero-init new weights; fresh opt_pi).",

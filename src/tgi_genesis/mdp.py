@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import torch
 
+from .foot_columns import FootColumnField
 from .g1 import (
     ACTION_CLIP,
     ANG_VEL_NOISE,
@@ -286,9 +287,12 @@ class MDP:
         soft_hi: torch.Tensor,
         action_scale: torch.Tensor,
         reward_config: RewardConfig | None = None,
+        *,
+        use_foot_column_contact: bool = False,
     ):
         self.kin = kinematics
         self.terrain = terrain
+        self.columns = FootColumnField(terrain.hm, terrain.foot_grid) if use_foot_column_contact else None
         self.cfg = reward_config or RewardConfig()
         self.default_q = default_q
         self.action_scale = action_scale
@@ -352,7 +356,9 @@ class MDP:
         self.fc_d_factor = (1.0 - (self.fc_d - 0.10).clamp(min=0.0) / d_unsafe_toe).clamp(min=0.0)
         self.fc_near_wall = (self.fc_d <= 0.14).float()
 
-    def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+    def context(
+        self, state: tuple[torch.Tensor, ...], *, include_geo: bool = True
+    ) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
         foot_pos_w, foot_vel_w, body_rot_w, body_pos_w = self.kin.forward(*state)
         foot_rot_w = body_rot_w[..., 1:3, :, :]
@@ -370,8 +376,9 @@ class MDP:
             "torso_p": body_pos_w[..., 0, :],
             "torso_R": body_rot_w[..., 0, :, :],
             "hole": self.terrain.hole_margin(base_pos_w, base_rot_mat_w),
-            "geo": self._geo(state, foot_pos_w, foot_rot_w),
         }
+        if include_geo:
+            ctx["geo"] = self._geo(state, foot_pos_w, foot_rot_w)
 
         terrain = self.terrain
         base_pts = terrain._points(base_pos_w[..., :2], terrain._yaw2(base_rot_mat_w), terrain.base_grid)
@@ -396,7 +403,10 @@ class MDP:
         self, state: tuple[torch.Tensor, ...], foot_pos_w: torch.Tensor, foot_rot_w: torch.Tensor
     ) -> dict[str, torch.Tensor]:
         axes, origins = self.kin.joint_frames(state[0], state[1], state[4])
-        geo = self.terrain.foot_contact_geometry(foot_pos_w, foot_rot_w)
+        if self.columns is None:
+            geo = self.terrain.foot_contact_geometry(foot_pos_w, foot_rot_w)
+        else:
+            geo = self.columns.geometry(foot_pos_w, foot_rot_w)
         geo["ax"] = axes
         geo["org"] = origins
         return geo

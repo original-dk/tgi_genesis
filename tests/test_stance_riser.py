@@ -110,10 +110,11 @@ def test_stance_cost_task_only_and_no_contact_gradient():
     torch.testing.assert_close(reg, base_reg)
 
 
-def test_amp_v542_has_no_default_checkpoint():
+def test_amp_v543_has_no_default_checkpoint():
     root = Path(__file__).resolve().parents[1]
     cfg = json.loads((root / "config_amp.json").read_text(encoding="utf-8"))
     assert cfg["resume"] is None
-    assert cfg["log_dir"] == "runs/tgi_g1_25d_amp_wgan_v542_stance_riser"
+    assert cfg["log_dir"] == "runs/tgi_g1_25d_amp_wgan_v543_foot_column_contact"
+    assert cfg["world_model"]["use_foot_column_contact"] is True
     assert cfg["reward"]["w_stance_riser"] == -1.5
     assert cfg["reward"]["stance_riser_margin"] == 0.08

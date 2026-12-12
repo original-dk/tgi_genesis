@@ -70,9 +70,14 @@ def load_config(path: str | Path = "config.json", resume: str | None = None, *, 
         merged_policy = dict(saved_config.get("policy", {}))
         if "corridor_scan" in values.get("policy", {}):
             merged_policy["corridor_scan"] = values["policy"]["corridor_scan"]
-        values = {**values, **saved_config, **runtime_config, "policy": merged_policy}
+        merged_wm = dict(saved_config["world_model"])
+        if "use_foot_column_contact" in values["world_model"]:
+            merged_wm["use_foot_column_contact"] = values["world_model"]["use_foot_column_contact"]
+        values = {**values, **saved_config, **runtime_config, "policy": merged_policy, "world_model": merged_wm}
 
     config = SimpleNamespace(**values)
+    if not isinstance(config.world_model.get("use_foot_column_contact", False), bool):
+        raise TypeError("world_model.use_foot_column_contact must be a boolean")
     assert config.amp in ("none", "bf16"), "amp must be 'none' or 'bf16'"
     assert config.warmup_steps >= config.world_model["window"] + 1
     assert config.buffer_steps >= config.warmup_steps

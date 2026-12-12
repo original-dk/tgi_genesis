@@ -67,6 +67,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path):
             "sgs_target": 0.8,
         },
         world_model={
+            "use_foot_column_contact": True,
             "hidden": [64, 64],
             "window": 3,
             "batches": 1,

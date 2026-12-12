@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/tgi_g1_25d_amp_wgan_v542_stance_riser",
+  "log_dir": "runs/tgi_g1_25d_amp_wgan_v543_foot_column_contact",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -60,6 +60,7 @@
   },
 
   "world_model": {
+    "use_foot_column_contact": true,
     "hidden": [1024, 1024, 1024],
     "window": 8,
     "batches": 4,
