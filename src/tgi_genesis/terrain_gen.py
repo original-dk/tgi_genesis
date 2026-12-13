@@ -197,7 +197,12 @@ def _hurdles_tile(
     z = np.zeros((nx, ny), dtype=np.float32)
     max_r = min(cx, cy) - 0.30
     thin_first = bool(rng.integers(2))
-    for k, base_r in enumerate((1.15, 1.70, 2.25, 2.80, 3.35)):
+    # Keep 55 cm ring spacing so G1 has a full recovery step + riser clearance between planks.
+    # For thin-only tiles, trim the flat spawn pad (1.0 -> 0.65 m; spawn box feet stay within +-0.60 m)
+    # to fit 6 rings instead of 5 without compressing hurdle rhythm.
+    rings = (0.85, 1.40, 1.95, 2.50, 3.05, 3.60) if thin_only else (1.15, 1.70, 2.25, 2.80, 3.35)
+    platform_half = 0.65 if thin_only else 1.0
+    for k, base_r in enumerate(rings):
         r0 = base_r + float(rng.uniform(-0.06, 0.06))
         thin = True if thin_only else ((k % 2 == 0) == thin_first)
         w = 0.04 if thin else 0.12
@@ -206,7 +211,7 @@ def _hurdles_tile(
             z[strip] = h
             if hurdle_kind is not None:
                 hurdle_kind[strip] = 1 if thin else 2
-    platform = (np.abs(xx - cx) <= 1.0) & (np.abs(yy - cy) <= 1.0)
+    platform = (np.abs(xx - cx) <= platform_half) & (np.abs(yy - cy) <= platform_half)
     z = np.where(platform, 0.0, z)
     return z.astype(np.float32), 0.0
 
@@ -484,7 +489,7 @@ def generate_terrain_grid(
         proportions = np.array([n_dn, n_up, n_flat], dtype=np.float32) / float(num_cols)
     elif thin_plank_only:
         terrain_names = ["thin_hurdles", "flat"]
-        n_flat = max(1, round(0.3 * num_cols))
+        n_flat = max(1, round(0.17 * num_cols))
         n_thin = max(1, num_cols - n_flat)
         col_type = np.array([0] * n_thin + [1] * n_flat, dtype=np.int64)
         proportions = np.array([n_thin, n_flat], dtype=np.float32) / float(len(col_type))

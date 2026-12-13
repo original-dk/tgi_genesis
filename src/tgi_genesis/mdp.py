@@ -526,6 +526,33 @@ class MDP:
         moving = command[..., :2].norm(dim=-1) > 0.2
         return torch.where(moving & ordered.any(-1), bucket, 0)
 
+    def hurdle_oversample_label(
+        self, state: tuple[torch.Tensor, ...], ctx: dict, command: torch.Tensor, kind_grid: torch.Tensor
+    ) -> torch.Tensor:
+        """Classify frames for hurdle oversampling: 0 = ordinary, 1 = approach, 2 = near/root-risk."""
+        pts, fp_xy, _ = self._corridor_points(state, ctx, None, command)
+        hm = self.terrain.hm
+        indices = hm.nearest_indices(pts)
+        kind = kind_grid[indices]
+        h_pts = hm.h[indices]
+        h_under = hm.query_nearest(fp_xy)
+        rise = h_pts - h_under[..., None, None]
+        raised = (kind > 0) & (rise > 0.025)
+        approach = raised.any(-1).any(-1).any(-1)
+        # Near root-risk: low sole within [-4, +18] cm (first 12 samples) of a raised plank, or foot inside riser margin.
+        sole_min_z = ctx.get("sole_min_z", ctx["fp"][..., 2]).detach()
+        low_near = (raised[..., :12, :] & (sole_min_z[..., None, None] < h_pts[..., :12, :] + 0.03)).any(-1).any(-1).any(-1)
+        if "riser_gap" in ctx:
+            near_riser = (
+                (ctx["riser_gap"].detach() < self.cfg.stance_riser_margin) & (sole_min_z < h_under + 0.03)
+            ).any(-1)
+            root_risk = low_near | near_riser
+        else:
+            root_risk = low_near
+        moving = command[..., :2].norm(dim=-1) > 0.2
+        label = torch.where(root_risk, 2, torch.where(approach, 1, 0)).to(torch.uint8)
+        return torch.where(moving, label, torch.zeros_like(label))
+
     def _corridor_scan(
         self,
         state: tuple[torch.Tensor, ...],

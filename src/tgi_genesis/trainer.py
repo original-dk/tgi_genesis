@@ -132,7 +132,11 @@ class Trainer:
         kind = self.sim.terrain_grid.hurdle_kind
         self.hurdle_kind = torch.from_numpy(kind).to(self.device) if kind is not None else None
         self.buffer = ReplayBuffer(
-            config.buffer_steps, config.num_envs, self.device, hurdle_replay=hurdle_replay, seed=config.seed
+            config.buffer_steps,
+            config.num_envs,
+            self.device,
+            hurdle_replay=hurdle_replay if self.hurdle_kind is not None else "off",
+            seed=config.seed,
         )
         amp_prior_cfg = getattr(config, "amp_prior", {"enabled": False})
         self.amp_trainer = (
@@ -202,6 +206,24 @@ class Trainer:
     def amp_ramp(self, iteration: int) -> float:
         return self.amp_trainer.ramp(iteration) if self.amp_trainer is not None else 0.0
 
+    def hurdle_oversample_schedule(self, iteration: int) -> tuple[float, bool]:
+        """Dynamic oversampling: 0 during warmup, high ratio on approach frames mid-run, decaying on root-risk frames late."""
+        if self.buffer.hurdle_replay != "oversample":
+            return 0.0, False
+        tcfg = self.config.terrain
+        warmup = int(tcfg.get("hurdle_os_warmup", 2000))
+        decay_start = int(tcfg.get("hurdle_os_decay_start", 15000))
+        decay_end = int(tcfg.get("hurdle_os_decay_end", 35000))
+        start_ratio = float(tcfg.get("hurdle_os_start", 0.35))
+        end_ratio = float(tcfg.get("hurdle_os_end", 0.10))
+        if iteration < warmup:
+            return 0.0, False
+        if iteration < decay_start:
+            return start_ratio, False
+        span = max(decay_end - decay_start, 1)
+        progress = min(1.0, (iteration - decay_start) / span)
+        return start_ratio + (end_ratio - start_ratio) * progress, True
+
     @torch.no_grad()
     def observe_sim(self, use_fpm: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         state = self.sim.state()
@@ -220,10 +242,12 @@ class Trainer:
             footholds = bootstrap_footholds(self.sim.N, self.device)
         ctx = self.mdp.context(state, include_geo=False)
         extra = self.mdp.perceive(state, ctx, footholds, self.xy_drift, self.z_drift, noise=True, command=cmd)
-        bucket = (
-            self.mdp.hurdle_replay_bucket(state, ctx, cmd, self.hurdle_kind)
-            if self.hurdle_kind is not None else None
-        )
+        if self.hurdle_kind is None:
+            bucket = None
+        elif self.buffer.hurdle_replay == "oversample":
+            bucket = self.mdp.hurdle_oversample_label(state, ctx, cmd, self.hurdle_kind)
+        else:
+            bucket = self.mdp.hurdle_replay_bucket(state, ctx, cmd, self.hurdle_kind)
         return obs, extra, bucket
 
     @torch.no_grad()
@@ -434,8 +458,12 @@ class Trainer:
                 metrics["amp_ramp"] = amp_ramp
 
             if it >= int(pi_cfg["wm_only_iters"]):
+                os_ratio, os_root_only = self.hurdle_oversample_schedule(it)
                 pi_loss, v_loss, imag_r, grad_norm, survival = self.updates.update_policy(
-                    self.fpm_active(it), amp_ramp=amp_ramp
+                    self.fpm_active(it),
+                    amp_ramp=amp_ramp,
+                    hurdle_oversample=os_ratio,
+                    hurdle_root_only=os_root_only,
                 )
                 metrics.update(
                     pi_loss=float(pi_loss),
@@ -446,6 +474,8 @@ class Trainer:
                     sym_loss=float(self.updates.last_sym_loss),
                     pg_event_share=float(self.updates.last_event_share),
                 )
+                if self.buffer.hurdle_replay == "oversample":
+                    metrics["hurdle_os_ratio"] = os_ratio
                 if self.amp_trainer is not None:
                     metrics["amp_r_style"] = float(self.updates.last_amp_r_style)
                     metrics["amp_tgate"] = float(self.updates.last_amp_tgate)

@@ -437,7 +437,7 @@ def test_corridor_scan_invariants_expansion_and_hurdle_terrain():
         track_hurdles=True,
     )
     assert g_thin.terrain_names == ("thin_hurdles", "flat")
-    assert list(g_thin.col_type).count(0) == 4 and list(g_thin.col_type).count(1) == 2
+    assert list(g_thin.col_type).count(0) == 5 and list(g_thin.col_type).count(1) == 1
     assert torch.from_numpy(g_thin.hurdle_kind).unique().tolist() == [0, 1]
     assert g_thin.heights.max() > 0.14  # hurdle_max_h=0.16 reaches >14cm on top difficulty row
     assert g_thin.phys_res == 0.02 and g_thin.phys_heights is not None

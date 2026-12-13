@@ -241,7 +241,12 @@ class TrainingUpdates:
         return out
 
     def update_policy(
-        self, use_fpm: bool, *, amp_ramp: float = 0.0
+        self,
+        use_fpm: bool,
+        *,
+        amp_ramp: float = 0.0,
+        hurdle_oversample: float = 0.0,
+        hurdle_root_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         pi_cfg = self.config.policy
         batch_size = int(pi_cfg["batch_size"])
@@ -252,7 +257,12 @@ class TrainingUpdates:
 
         use_amp = self.amp_trainer is not None
         hist_len = max(2, int(self.amp_trainer.cfg.frames)) if use_amp else 2
-        start, hist = self.buffer.sample_starts(batch_size, history_length=hist_len)
+        start, hist = self.buffer.sample_starts(
+            batch_size,
+            history_length=hist_len,
+            hurdle_oversample=hurdle_oversample,
+            hurdle_root_only=hurdle_root_only,
+        )
         state = unflatten_state(start["s"])
         xi, cmd, a_prev = start["xi"], start["cmd"], start["a_prev"]
         if pi_cfg["imag_stand"] > 0:
