@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/tgi_g1_25d_amp_wgan_v543_foot_column_contact",
+  "log_dir": "runs/tgi_g1_25d_amp_wgan_v544_corridor_scan_1dcnn",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,

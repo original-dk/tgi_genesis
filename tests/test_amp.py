@@ -335,7 +335,14 @@ def test_stair_datasets_and_multi_expert_amp_routing():
 
 
 def test_corridor_scan_invariants_expansion_and_hurdle_terrain():
-    from tgi_genesis.g1 import EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, PROPRIO_DIM, mirror_scan
+    from tgi_genesis.g1 import (
+        CORRIDOR_FOOT_DIM,
+        CORRIDOR_POINTS,
+        EXTRA_OBS_DIM,
+        FOOTHOLD_SCAN_DIM,
+        PROPRIO_DIM,
+        mirror_scan,
+    )
     from tgi_genesis.policy import Policy
     from tgi_genesis.terrain_gen import generate_terrain_grid
     from tgi_genesis.trainer import Trainer
@@ -362,53 +369,57 @@ def test_corridor_scan_invariants_expansion_and_hurdle_terrain():
         )
         ctx = mdp.context(st)
         ctx["fp"] = torch.tensor([[fp_l, fp_r]], dtype=torch.float32, requires_grad=True)
+        ctx["sole_min_z"] = ctx["fp"][..., 2]
         extra = mdp.perceive(st, ctx, fh_far, noise=False, command=cmd)
         assert extra.shape == (1, EXTRA_OBS_DIM)
-        corr = extra[0, FOOTHOLD_SCAN_DIM:].view(2, 8)
+        corr = extra[0, FOOTHOLD_SCAN_DIM:].view(2, CORRIDOR_FOOT_DIM)
         assert not corr.requires_grad, "corridor_scan must be pure detached perception"
-        return corr
+        return corr[:, :CORRIDOR_POINTS], corr[:, CORRIDOR_POINTS]
 
-    # 1) 4cm thin plank (+10cm) anti-aliasing sweep across every 1cm offset over [4..60]cm (0% Nyquist aliasing!)
+    # 1) 4cm thin plank (+10cm) anti-aliasing sweep across every 1cm offset over toe [-4..58]cm
     h_bar = torch.zeros(120, 40)
     h_bar[55:56, :] = 0.10  # x = 1.20m (nearest-neighbor band [1.18, 1.22]m)
-    for step_cm in range(62, 115):
+    for step_cm in range(54, 114):
         fx = step_cm / 100.0
-        c = eval_corr(h_bar, (fx, 0.10, 0.00), (fx, -0.10, 0.02))
-        assert float(c[0].max()) >= 0.099 and float(c[1].max()) >= 0.099, f"Missed 4cm plank at fx={fx:.2f}m"
-    # Verify exact foveated bin mapping: near 4cm bins [4..20], mid 8cm bins [20..36], far 12cm bins [36..60]
-    c_far = eval_corr(h_bar, (0.65, 0.10, 0.00), (0.78, -0.10, 0.00))  # L d=55cm (bin 7), R d=42cm (bin 6)
-    assert float(c_far[0, 7]) >= 0.099 and float(c_far[0, :7].abs().max()) < 1e-6
-    assert float(c_far[1, 6]) >= 0.099 and float(c_far[1, :6].abs().max()) < 1e-6 and float(c_far[1, 7].abs()) < 1e-6
-    c_mid = eval_corr(h_bar, (0.88, 0.10, 0.00), (0.96, -0.10, 0.00))  # L d=32cm (bin 5), R d=24cm (bin 4)
-    assert float(c_mid[0, 5]) >= 0.099 and float(c_mid[1, 4]) >= 0.099
+        rel_h, _ = eval_corr(h_bar, (fx, 0.10, 0.00), (fx, -0.10, 0.02))
+        assert float(rel_h[0].max()) >= 0.099 and float(rel_h[1].max()) >= 0.099, f"Missed 4cm plank at fx={fx:.2f}m"
+    # Verify exact 2cm uniform indexing from toe (fp_x + 0.10): d = -0.04 + 0.02 * idx
+    # Plank at x=1.20m: L fp_x=0.60 -> toe=0.70 -> d=0.50m (idx 27); R fp_x=0.86 -> toe=0.96 -> d=0.24m (idx 14)
+    rel_pos, _ = eval_corr(h_bar, (0.60, 0.10, 0.00), (0.86, -0.10, 0.00))
+    assert float(rel_pos[0, 27]) >= 0.099 and float(rel_pos[0, :26].abs().max()) < 1e-6
+    assert float(rel_pos[1, 14]) >= 0.099 and float(rel_pos[1, :13].abs().max()) < 1e-6
 
-    # 2) Pure flat ground with swing foot lifted to 8cm -> identically 0.0 (zero -sole_z press-down!)
-    c_flat = eval_corr(torch.zeros(120, 40), (0.80, 0.10, 0.00), (0.85, -0.10, 0.08))
-    torch.testing.assert_close(c_flat, torch.zeros_like(c_flat), atol=1e-6, rtol=0.0)
+    # 2) Pure flat ground with swing foot lifted to 8cm -> rel_h identically 0.0, foot_clear = [0.0, 0.08]
+    rel_flat, clr_flat = eval_corr(torch.zeros(120, 40), (0.80, 0.10, 0.00), (0.85, -0.10, 0.08))
+    torch.testing.assert_close(rel_flat, torch.zeros_like(rel_flat), atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(clr_flat, torch.tensor([0.0, 0.08]), atol=1e-6, rtol=0.0)
 
     # 3) Stairs down: low foot L on -15cm step, high foot R on 0.0 step -> zero crosstalk on R's own step
     h_dn = torch.zeros(120, 40)
-    h_dn[50:, :] = -0.15
-    c_dn = eval_corr(h_dn, (1.10, 0.10, -0.15), (0.84, -0.10, 0.00))
-    assert float(c_dn[1, :3].abs().max()) < 1e-6
+    h_dn[50:, :] = -0.15  # drop starts at x = 0.98m
+    rel_dn, _ = eval_corr(h_dn, (1.10, 0.10, -0.15), (0.74, -0.10, 0.00))  # R toe at 0.84 -> [0.80..0.96] flat
+    assert float(rel_dn[1, :9].abs().max()) < 1e-6
 
     # 4) Stepping stones (-2.0m pit): stance L on Stone A (0.0), swing R over pit -> next stone reads 0.0 (no explosion!)
     h_stone = torch.zeros(120, 40)
-    h_stone[45:52, :] = -2.0
-    c_stone = eval_corr(h_stone, (0.72, 0.10, 0.00), (0.92, -0.10, 0.08))
-    assert float(c_stone[1, 4:].abs().max()) < 1e-6
+    h_stone[45:52, :] = -2.0  # pit [0.78..1.06]
+    rel_stone, _ = eval_corr(h_stone, (0.72, 0.10, 0.00), (0.82, -0.10, 0.08))  # R toe=0.92 -> beyond d=0.16 is flat 0.0
+    assert float(rel_stone[1, 10:].abs().max()) < 1e-6
 
-    # 5) Mirror symmetry + lossless zero-init 102 -> 118 policy expansion
+    # 5) Mirror symmetry + lossless zero-init 102 -> 168 policy expansion
     raw = torch.randn(4, EXTRA_OBS_DIM)
     mir = mirror_scan(raw)
-    torch.testing.assert_close(mir[:, FOOTHOLD_SCAN_DIM : FOOTHOLD_SCAN_DIM + 8], raw[:, FOOTHOLD_SCAN_DIM + 8 :])
+    torch.testing.assert_close(
+        mir[:, FOOTHOLD_SCAN_DIM : FOOTHOLD_SCAN_DIM + CORRIDOR_FOOT_DIM],
+        raw[:, FOOTHOLD_SCAN_DIM + CORRIDOR_FOOT_DIM :],
+    )
     torch.testing.assert_close(mirror_scan(mir), raw)
     pi_old = Policy(PROPRIO_DIM, 1, (128, 64), extra_dim=FOOTHOLD_SCAN_DIM)
     pi_new = Policy(PROPRIO_DIM, 1, (128, 64), extra_dim=EXTRA_OBS_DIM)
     assert Trainer._load_policy_state(pi_new, pi_old.state_dict()) is True
     obs = torch.randn(5, 1, PROPRIO_DIM)
-    ex_118 = torch.randn(5, EXTRA_OBS_DIM)
-    torch.testing.assert_close(pi_new(obs, ex_118), pi_old(obs, ex_118[..., :FOOTHOLD_SCAN_DIM]), atol=1e-6, rtol=1e-6)
+    ex_new = torch.randn(5, EXTRA_OBS_DIM)
+    torch.testing.assert_close(pi_new(obs, ex_new), pi_old(obs, ex_new[..., :FOOTHOLD_SCAN_DIM]), atol=1e-6, rtol=1e-6)
 
     # 6) hurdle_only (50% hurdles + 20% rough + 30% flat), thin_plank_only (70% 4cm thin + 30% flat), and full-terrain hurdle_cols
     g_h = generate_terrain_grid(size=(8.0, 8.0), border_width=2.0, num_rows=4, num_cols=10, hm_res=0.04, hurdle_only=True)

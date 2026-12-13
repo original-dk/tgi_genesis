@@ -553,7 +553,7 @@ class Trainer:
 
     @staticmethod
     def _load_policy_state(module: Policy, saved_sd: dict[str, torch.Tensor]) -> bool:
-        """Load policy weights; if extra_dim expanded (e.g. 102 -> 118), zero-init new input columns."""
+        """Load policy weights; if expanding foothold-only -> corridor_encoder, zero-init new MLP input columns."""
         cur_w = module.network[0].weight
         old_w = saved_sd["network.0.weight"]
         if old_w.shape == cur_w.shape:
@@ -561,21 +561,16 @@ class Trainer:
             return False
         old_in = old_w.shape[1]
         old_ex = saved_sd["extra_norm.mean"].shape[0]
-        if old_w.shape[0] != cur_w.shape[0] or old_in > cur_w.shape[1] or old_ex > module.extra_dim:
+        if old_w.shape[0] != cur_w.shape[0] or old_in > cur_w.shape[1] or old_ex != module.extra_norm.mean.shape[0]:
             raise ValueError(
                 f"Incompatible policy input shape {tuple(old_w.shape)} -> {tuple(cur_w.shape)} "
-                f"(extra_dim {old_ex} -> {module.extra_dim})."
+                f"(extra_norm {old_ex} -> {module.extra_norm.mean.shape[0]})."
             )
-        expanded = dict(saved_sd)
+        expanded = dict(module.state_dict())
+        expanded.update(saved_sd)
         new_w = torch.zeros_like(cur_w)
         new_w[:, :old_in] = old_w.to(device=cur_w.device, dtype=cur_w.dtype)
         expanded["network.0.weight"] = new_w
-        new_mean = torch.zeros_like(module.extra_norm.mean)
-        new_mean[:old_ex] = saved_sd["extra_norm.mean"].to(device=new_mean.device, dtype=new_mean.dtype)
-        expanded["extra_norm.mean"] = new_mean
-        new_var = torch.full_like(module.extra_norm.var, 0.05**2)
-        new_var[:old_ex] = saved_sd["extra_norm.var"].to(device=new_var.device, dtype=new_var.dtype)
-        expanded["extra_norm.var"] = new_var
         module.load_state_dict(expanded)
         return True
 

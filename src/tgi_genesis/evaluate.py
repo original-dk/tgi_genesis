@@ -10,7 +10,7 @@ import torch
 
 from .config import load_config
 from .foot_pred import FootholdPredictor
-from .g1 import FOOTHOLD_SCAN_DIM, PROPRIO_DIM
+from .g1 import EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, PROPRIO_DIM
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import MDP, RewardConfig, bootstrap_footholds
@@ -23,7 +23,7 @@ from .terrain_gen import generate_single_terrain
 def _load_models(ckpt: dict, device: torch.device) -> tuple[Policy, FootholdPredictor, bool]:
     saved_cfg = ckpt["config"]
     pi_sd = ckpt.get("policy_ema") or ckpt["policy"]
-    extra_dim = int(pi_sd["extra_norm.mean"].shape[0]) if "extra_norm.mean" in pi_sd else FOOTHOLD_SCAN_DIM
+    extra_dim = EXTRA_OBS_DIM if saved_cfg["policy"].get("corridor_scan", False) else FOOTHOLD_SCAN_DIM
     policy = Policy(
         obs_dim=PROPRIO_DIM,
         history_length=1,

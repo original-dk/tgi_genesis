@@ -14,9 +14,10 @@ from .g1 import (
     ANG_VEL_NOISE,
     ANG_VEL_SCALE,
     BOOTSTRAP_FOOTHOLDS,
-    CORRIDOR_BINS,
     CORRIDOR_NOISE,
-    CORRIDOR_SCAN_DIM,
+    CORRIDOR_POINTS,
+    CORRIDOR_START,
+    CORRIDOR_STEP,
     EXTRA_OBS_DIM,
     FOOTHOLD_SCAN_DIM,
     GRAV_NOISE,
@@ -326,13 +327,11 @@ class MDP:
         }
         self.critic_dim = INV_DIM + terrain.wm_dim + 2 + 6 + 3 + XI_NORM_DIM + terrain.critic_dim
         self.extra_dim = EXTRA_OBS_DIM
-        # Anti-aliased foveated per-foot forward swing-corridor scan: 8 bins over [0.04, 0.60]m
-        # ([4..8, 8..12, 12..16, 16..20, 20..28, 28..36, 36..48, 48..60] cm),
-        # 2cm uniform longitudinal sub-sampling (28 pts: 0.05..0.59m) x 3 lateral offsets = 84 pts/foot -> bin amax.
-        sub_d = 0.05 + 0.02 * torch.arange(28, device=device, dtype=torch.float32)  # (28,)
-        sub_l = torch.tensor((-0.04, 0.0, 0.04), device=device)  # (3,)
-        self.corr_d = sub_d.unsqueeze(-1).expand(28, 3)
-        self.corr_l = sub_l.unsqueeze(0).expand(28, 3)
+        # Uniform 2 cm leading-edge-relative swing-corridor scan: 32 pts over [-0.04, +0.58] m x 3 lateral offsets.
+        self.corr_d = CORRIDOR_START + CORRIDOR_STEP * torch.arange(
+            CORRIDOR_POINTS, device=device, dtype=torch.float32
+        )
+        self.corr_l_unit = torch.tensor((-1.0, 0.0, 1.0), device=device)
         # Precompute one-sided max neighbor slope on heightmap (catches 1-node 4cm thin planks cleanly, unlike central diff)
         h_grid = terrain.hm.h
         h_pad = torch.nn.functional.pad(h_grid[None, None], (1, 1, 1, 1), mode="replicate")[0, 0]
@@ -478,15 +477,24 @@ class MDP:
         u_dir = u_dir.unsqueeze(-2).expand_as(fp_xy)  # (..., 2, 2)
         u_lat = torch.stack((-u_dir[..., 1], u_dir[..., 0]), dim=-1)
 
+        # Leading-edge support offset and lateral half-extent of the yawed sole along travel direction
+        foot_yaw = yaw_mat(ctx["rot"][..., 1:3, :, :].detach())[..., :2, :2]
+        foot_fwd, foot_left = foot_yaw[..., :, 0], foot_yaw[..., :, 1]
+        a, b = self.terrain.FOOT_X[1], self.terrain.FOOT_Y[1]
+        r_lead = a * (u_dir * foot_fwd).sum(-1).abs() + b * (u_dir * foot_left).sum(-1).abs()
+        r_lat = a * (u_lat * foot_fwd).sum(-1).abs() + b * (u_lat * foot_left).sum(-1).abs()
+
         if xy_drift is not None:
             drift_w = (yaw2 @ xy_drift.unsqueeze(-1)).squeeze(-1).unsqueeze(-2)
             fp_xy = fp_xy + drift_w
 
-        d_shape = (1,) * (fp_xy.ndim - 1) + (28, 3, 1)
+        lead_xy = fp_xy + r_lead.unsqueeze(-1) * u_dir
+        d_shape = (1,) * (fp_xy.ndim - 1) + (CORRIDOR_POINTS, 1, 1)
+        l_shape = (1,) * (fp_xy.ndim - 1) + (1, 3, 1)
         pts = (
-            fp_xy.unsqueeze(-2).unsqueeze(-2)
+            lead_xy.unsqueeze(-2).unsqueeze(-2)
             + self.corr_d.view(d_shape) * u_dir.unsqueeze(-2).unsqueeze(-2)
-            + self.corr_l.view(d_shape) * u_lat.unsqueeze(-2).unsqueeze(-2)
+            + r_lat[..., None, None, None] * self.corr_l_unit.view(l_shape) * u_lat.unsqueeze(-2).unsqueeze(-2)
         )
         return pts, fp_xy, u_dir
 
@@ -512,7 +520,7 @@ class MDP:
         first = ordered.int().argmax(-1, keepdim=True)
         first_kind = kind.transpose(-3, -2).flatten(-3).gather(-1, first).squeeze(-1).long()
         first_rise = rise.transpose(-3, -2).flatten(-3).gather(-1, first).squeeze(-1)
-        distance_bin = first.squeeze(-1) // (4 * 2 * 3)
+        distance_bin = (first.squeeze(-1) // (4 * 2 * 3)).clamp(0, 6)
         height_bin = (first_rise / 0.02).round().long().clamp(0, 15)
         bucket = 2 * (16 * distance_bin + height_bin) + first_kind
         moving = command[..., :2].norm(dim=-1) > 0.2
@@ -527,27 +535,21 @@ class MDP:
         noise: bool = True,
         command: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """16-dim anti-aliased foveated swing-corridor profile: h_max(d) - max(h_under, min_sole_z) over [0.04..0.60]m."""
+        """66-dim uniform 2 cm leading-edge corridor profile: per-foot [rel_h(32), foot_clear(1)]."""
         pts, fp_xy, _ = self._corridor_points(state, ctx, xy_drift, command)
         min_sole_z = ctx["fp"][..., 2].detach().amin(dim=-1, keepdim=True)  # (..., 1)
-        h_sub = self.terrain.hm.query_nearest(pts).amax(dim=-1)  # (..., 2, 28)
-        lead = h_sub.shape[:-1]
-        h_bin = torch.cat(
-            (
-                h_sub[..., 0:8].reshape(*lead, 4, 2).amax(dim=-1),    # 4..8, 8..12, 12..16, 16..20 cm
-                h_sub[..., 8:16].reshape(*lead, 2, 4).amax(dim=-1),   # 20..28, 28..36 cm
-                h_sub[..., 16:28].reshape(*lead, 2, 6).amax(dim=-1),  # 36..48, 48..60 cm
-            ),
-            dim=-1,
-        )  # (..., 2, 8)
+        h_sub = self.terrain.hm.query_nearest(pts).amax(dim=-1)  # (..., 2, 32)
         h_under = self.terrain.hm.query_nearest(fp_xy)  # (..., 2)
         # Reference = max(ground under this foot, lowest foot):
         # 0 on flat ground (no -sole_z press-down), no pit explosion on stepping stones, no stairs-down crosstalk.
         h_ref = torch.maximum(h_under, min_sole_z)  # (..., 2)
-        rel_h = h_bin - h_ref.unsqueeze(-1)
+        rel_h = h_sub - h_ref.unsqueeze(-1)
         if noise:
             rel_h = rel_h + _uniform(rel_h, CORRIDOR_NOISE)
-        return rel_h.clamp(-0.5, 0.5).flatten(-2)
+        rel_h = rel_h.clamp(-0.5, 0.5)
+        sole_min_z = ctx.get("sole_min_z", ctx["fp"][..., 2]).detach()
+        foot_clear = (sole_min_z - h_ref).clamp(-0.5, 0.5).unsqueeze(-1)  # (..., 2, 1)
+        return torch.cat((rel_h, foot_clear), dim=-1).flatten(-2)
 
     def perceive(
         self,
