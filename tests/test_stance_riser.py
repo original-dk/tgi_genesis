@@ -97,17 +97,39 @@ def test_stance_cost_task_only_and_no_contact_gradient():
     state[0].requires_grad_()
     contact = torch.tensor([[0.5, 0.0]], requires_grad=True)
     ctx = dict(on.context(state), ff=torch.zeros(1, 2))
-    cost = on.stance_riser_penalty(ctx, contact)
+    cmd_fwd = torch.tensor([[0.6, 0.0, 0.0]])
+    cost = on.stance_riser_penalty(state, ctx, contact, cmd_fwd)
     torch.testing.assert_close(cost, torch.tensor([[0.125, 0.0]]))
     grad_pos, grad_contact = torch.autograd.grad(cost.sum(), (state[0], contact), allow_unused=True)
     assert grad_contact is None
     assert grad_pos[0, 0] > 0 and grad_pos[0, 2] == 0
+    # Same foot position after crossing backward (board is behind travel direction -> landing side = 0.0)
+    cost_bwd = on.stance_riser_penalty(state, ctx, contact, torch.tensor([[-0.6, 0.0, 0.0]]))
+    torch.testing.assert_close(cost_bwd, torch.zeros_like(cost_bwd))
+    # Standing (no travel direction) -> 0.0
+    cost_stand = on.stance_riser_penalty(state, ctx, contact, torch.zeros(1, 3))
+    torch.testing.assert_close(cost_stand, torch.zeros_like(cost_stand))
     action = torch.zeros_like(default[None])
-    inputs = (contact, action, action, torch.tensor([[0.6, 0.0, 0.0]]), 0.02)
+    inputs = (contact, action, action, cmd_fwd, 0.02)
     task, reg = on.reward_components(state, ctx, *inputs)
     base, base_reg = off.reward_components(state, dict(off.context(state), ff=ctx["ff"]), *inputs)
     torch.testing.assert_close(task - base, -1.5 * 0.02 * cost.sum(-1))
     torch.testing.assert_close(reg, base_reg)
+
+
+def test_riser_clearance_approach_only_along_travel_dir():
+    field = RiserClearance(_board(width=1), 0.10, 0.04, 0.08)
+    # Board occupies [1.58, 1.62]; left foot at x=1.44 (gap=0.04 on -x side), right at x=1.76 (gap=0.04 on +x side)
+    xy = torch.tensor([[1.44, 0.0], [1.76, 0.0]])
+    rot = torch.eye(2).expand(2, 2, 2)
+
+    # Moving +x: x=1.44 is approach side (gap=0.04), x=1.76 is landing side (ignored -> 0.08)
+    u_fwd = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+    torch.testing.assert_close(field(xy, rot, u_fwd), torch.tensor([0.04, 0.08]), atol=1e-6, rtol=0)
+
+    # Moving -x: x=1.44 is landing side (ignored -> 0.08), x=1.76 is approach side (gap=0.04)
+    u_bwd = torch.tensor([[-1.0, 0.0], [-1.0, 0.0]])
+    torch.testing.assert_close(field(xy, rot, u_bwd), torch.tensor([0.08, 0.04]), atol=1e-6, rtol=0)
 
 
 def test_amp_v546_has_no_default_checkpoint():

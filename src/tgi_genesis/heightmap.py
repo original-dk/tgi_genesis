@@ -137,8 +137,15 @@ class RiserClearance:
         gv = (dy * c - dx * s).abs() - (b + cell_extent)
         return torch.maximum(torch.maximum(gx, gy), torch.maximum(gu, gv))
 
-    def __call__(self, xy: torch.Tensor, yaw2: torch.Tensor) -> torch.Tensor:
-        """Return (..., feet) gaps, capped at margin. Only the selected cell needs gradients."""
+    def __call__(
+        self, xy: torch.Tensor, yaw2: torch.Tensor, travel_dir: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Return (..., feet) gaps, capped at margin. Only the selected cell needs gradients.
+
+        When ``travel_dir`` (unit XY vector in world frame, shape ``(..., 2)``) is given, only
+        higher cells ahead of the sole along ``travel_dir`` (approach side, dot > 0) are
+        counted; cells already behind the sole (landing side, dot <= 0) are ignored.
+        """
         hm = self.hm
         x, y = xy[..., 0:1], xy[..., 1:2]
         c, s = yaw2[..., 0, 0:1], yaw2[..., 1, 0:1]
@@ -148,6 +155,9 @@ class RiserClearance:
             iy = (j.unsqueeze(-1) + self.dj).clamp(0, hm.ny - 1)
             higher = self.tops[ix, iy] > hm.h[i, j].unsqueeze(-1) + self.dz
             cx, cy = hm.ox + ix * hm.res, hm.oy + iy * hm.res
+            if travel_dir is not None:
+                ahead = (cx - x) * travel_dir[..., 0:1] + (cy - y) * travel_dir[..., 1:2] > 0.0
+                higher = higher & ahead
             gaps = self._gap(cx - x, cy - y, c, s).masked_fill(~higher, torch.inf)
             nearest, idx = gaps.min(-1, keepdim=True)
             cx, cy = cx.gather(-1, idx), cy.gather(-1, idx)

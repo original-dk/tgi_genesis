@@ -312,7 +312,7 @@ class Trainer:
             self.sim_reward_sum.add_(sim_r.sum())
             self.sim_task_sum.add_(task_r.sum())
             if self.mdp.riser is not None:
-                penalty = self.mdp.stance_riser_penalty(ctx1, transition["c1"])
+                penalty = self.mdp.stance_riser_penalty(s1, ctx1, transition["c1"], transition["cmd"])
                 self.sim_riser_sum.add_(self.mdp.cfg.w_stance_riser * penalty.sum() * self.sim.dt)
             self.sim_reg_sum.add_(reg_r.sum())
             self.sim_style_sum.add_(style_r.sum())

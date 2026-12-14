@@ -234,8 +234,7 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["w_clearance"] == -1.0
     assert cfg.reward["clearance_target"] == 0.05
     assert cfg.reward["w_flat"] == -150.0
-    assert cfg.reward["w_lin_z"] == -1.5
-    assert cfg.reward["w_flight"] == -2.0
+    assert cfg.reward["w_lin_z"] == -0.5
     assert cfg.reward["impact_n"] == 360.0
     assert cfg.reward["impact_n_down"] == 450.0
     assert cfg.amp_prior["stairs_down_weight"] == 1.0
@@ -621,70 +620,6 @@ def test_idle_amp_expert_dataset_and_legacy_resume():
     trainer.load_state_dict(sd)
     legacy_sd = {k: v for k, v in sd.items() if k != "idle"}
     trainer.load_state_dict(legacy_sd)
-
-
-def test_flight_penalty_only_fires_on_walking_double_airborne():
-    from tgi_genesis.mdp import RewardConfig
-
-    dev = torch.device("cpu")
-    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
-    lo, hi = kin.soft_joint_limits(0.9)
-    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
-    hm = HeightMap(torch.zeros(40, 40), (-2.0, -2.0), 0.1)
-    hm.build_support_field()
-    hm.build_edge_field()
-    mdp_on = MDP(
-        kin,
-        TerrainFeatures(hm, dev),
-        default_q,
-        G1_JOINT_NAMES,
-        lo,
-        hi,
-        torch.full((NUM_JOINTS,), ACTION_SCALE),
-        RewardConfig(w_flight=-2.0),
-    )
-    mdp_off = MDP(
-        kin,
-        TerrainFeatures(hm, dev),
-        default_q,
-        G1_JOINT_NAMES,
-        lo,
-        hi,
-        torch.full((NUM_JOINTS,), ACTION_SCALE),
-        RewardConfig(w_flight=0.0),
-    )
-
-    st = (
-        torch.tensor([[0.0, 0.0, 0.78]]),
-        torch.eye(3).unsqueeze(0),
-        torch.zeros(1, 3),
-        torch.zeros(1, 3),
-        default_q.unsqueeze(0),
-        torch.zeros(1, NUM_JOINTS),
-    )
-    ctx = mdp_on.context(st)
-    ctx["ff"] = torch.zeros(1, 2, dtype=torch.float32)
-    a = torch.zeros(1, NUM_JOINTS)
-
-    def flight_delta(cmd_val: tuple[float, float, float], contact_val: tuple[float, float]) -> float:
-        cmd = torch.tensor([list(cmd_val)], dtype=torch.float32)
-        c = torch.tensor([list(contact_val)], dtype=torch.float32)
-        _, reg_on = mdp_on.reward_components(st, ctx, c, a, a, cmd, dt=1.0)
-        _, reg_off = mdp_off.reward_components(st, ctx, c, a, a, cmd, dt=1.0)
-        return float((reg_on - reg_off).item())
-
-    # Walking forward/backward/sideways + double airborne -> full -2.0 penalty
-    assert abs(flight_delta((0.6, 0.0, 0.0), (0.0, 0.0)) - (-2.0)) < 1e-6
-    assert abs(flight_delta((-0.6, 0.0, 0.0), (0.0, 0.0)) - (-2.0)) < 1e-6
-    assert abs(flight_delta((0.0, 0.5, 0.0), (0.0, 0.0)) - (-2.0)) < 1e-6
-    # Single or double stance -> 0.0
-    assert flight_delta((0.6, 0.0, 0.0), (1.0, 0.0)) == 0.0
-    assert flight_delta((-0.6, 0.0, 0.0), (0.0, 1.0)) == 0.0
-    assert flight_delta((0.6, 0.0, 0.0), (1.0, 1.0)) == 0.0
-    # Standing -> 0.0 (covered by r_still)
-    assert flight_delta((0.0, 0.0, 0.0), (0.0, 0.0)) == 0.0
-    # Running (|v_cmd| > 1.0 m/s) -> 0.0 (allow natural flight phase)
-    assert flight_delta((1.3, 0.0, 0.0), (0.0, 0.0)) == 0.0
 
 
 

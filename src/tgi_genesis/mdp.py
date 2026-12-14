@@ -66,7 +66,6 @@ class RewardConfig:
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
-    w_flight: float = 0.0
     w_foothold: float = -3.0
     w_still: float = -1.0
     w_dev_waist: float = -1.0
@@ -387,8 +386,6 @@ class MDP:
             ctx["is_stair"] = terrain.hm.query_stair(base_pos_w[..., :2])
         foot_yaw = terrain._yaw2(foot_rot_w)
         pts = terrain._points(foot_pos_w[..., :2], foot_yaw, terrain.foot_grid)
-        if self.riser is not None:
-            ctx["riser_gap"] = self.riser(foot_pos_w[..., :2], foot_yaw)
         heights = terrain.hm.query(pts)
         g = terrain.foot_grid
         sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * g[:, 0] + foot_rot_w[..., 2, 1:2] * g[:, 1]
@@ -630,10 +627,30 @@ class MDP:
         w_flat = rem * (t_min + (1.0 - t_min) * flat_raw)
         return w_flat, w_up, w_down
 
-    def stance_riser_penalty(self, ctx: dict, contact: torch.Tensor) -> torch.Tensor:
-        """Per-foot cost. Do not reward the world model for predicting less contact."""
+    def stance_riser_penalty(
+        self,
+        state: tuple[torch.Tensor, ...],
+        ctx: dict,
+        contact: torch.Tensor,
+        command: torch.Tensor,
+    ) -> torch.Tensor:
+        """Per-foot approach-side stance clearance cost along travel direction ``u_dir``.
+
+        Only penalizes higher terrain cells ahead of the stance sole along the commanded
+        horizontal travel direction (landing side after crossing = 0.0). Does not reward
+        the world model for predicting less contact.
+        """
         margin = self.cfg.stance_riser_margin
-        return contact.detach() * (torch.relu(margin - ctx["riser_gap"]) / margin).square()
+        cmd_xy = command[..., :2].detach()
+        cmd_n = cmd_xy.norm(dim=-1, keepdim=True)
+        yaw2 = yaw_mat(state[1].detach())[..., :2, :2]
+        u_cmd_w = (yaw2 @ (cmd_xy / cmd_n.clamp(min=1e-4)).unsqueeze(-1)).squeeze(-1)
+        fp_xy = ctx["fp"][..., :2]
+        u_dir = u_cmd_w.unsqueeze(-2).expand_as(fp_xy)
+        foot_yaw = self.terrain._yaw2(ctx["rot"][..., 1:3, :, :])
+        gap = self.riser(fp_xy, foot_yaw, u_dir)
+        moving = (cmd_n > 0.05).float()
+        return moving * contact.detach() * (torch.relu(margin - gap) / margin).square()
 
     def reward_components(
         self,
@@ -734,8 +751,6 @@ class MDP:
         cl, cr = contact[..., 0], contact[..., 1]
         walking = (speed > 0.2).float()
         r_gait = walking * (cl * (1.0 - cr) + cr * (1.0 - cl) - 2.0 * (1.0 - cl) * (1.0 - cr))
-        walk_no_hop = ((speed > cf.cmd_threshold) & (command[..., :2].norm(dim=-1) <= 1.0)).float()
-        r_flight = walk_no_hop * (1.0 - cl) * (1.0 - cr)
 
         r_foothold = (contact * ctx["unsup"].sum(-1)).sum(-1)
         r_still = stand.squeeze(-1) * (1.0 - contact).sum(-1)
@@ -771,7 +786,7 @@ class MDP:
             + cf.w_foot_colli * r_foot_colli
         )
         if self.riser is not None:
-            r_stance_riser = self.stance_riser_penalty(ctx, contact).sum(-1)
+            r_stance_riser = self.stance_riser_penalty(state, ctx, contact, command).sum(-1)
             task = task + cf.w_stance_riser * r_stance_riser
         reg = (
             cf.w_impact * r_impact
@@ -782,7 +797,6 @@ class MDP:
             + cf.w_slip * r_slip
             + cf.w_body_ang_vel * r_bav
             + cf.w_gait * r_gait
-            + cf.w_flight * r_flight
             + cf.w_still * r_still
             + r_dev_joints
             + cf.w_torso_roll * r_torso_roll
