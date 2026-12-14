@@ -30,6 +30,7 @@ class AMPConfig:
     dataset_path: str = "data/amp_g1_wgan_locomotion.npz"
     stairs_up_dataset_path: str | None = None
     stairs_down_dataset_path: str | None = None
+    idle_dataset_path: str | None = None
     frames: int = 10
     hidden: tuple[int, ...] = (1024, 512)
     w_style: float = 2.0
@@ -42,6 +43,7 @@ class AMPConfig:
     slope_threshold: float = 0.06
     slope_width: float = 0.03
     stairs_down_weight: float = 1.0
+    idle_weight: float = 1.0
     lr: float = 1e-4
     gp_weight: float = 10.0
     drift: float = 1e-3
@@ -145,30 +147,29 @@ class AMPTrainer:
 
         self.stairs_up: AMPTrainer | None = None
         self.stairs_down: AMPTrainer | None = None
+        self.idle: AMPTrainer | None = None
+        sub_base = {
+            **cfg.__dict__,
+            "stairs_up_dataset_path": None,
+            "stairs_down_dataset_path": None,
+            "idle_dataset_path": None,
+        }
         if cfg.stairs_up_dataset_path:
-            sub = AMPConfig(
-                **{
-                    **cfg.__dict__,
-                    "dataset_path": cfg.stairs_up_dataset_path,
-                    "stairs_up_dataset_path": None,
-                    "stairs_down_dataset_path": None,
-                }
-            )
-            self.stairs_up = AMPTrainer(sub, device)
+            self.stairs_up = AMPTrainer(AMPConfig(**{**sub_base, "dataset_path": cfg.stairs_up_dataset_path}), device)
         if cfg.stairs_down_dataset_path:
-            sub = AMPConfig(
-                **{
-                    **cfg.__dict__,
-                    "dataset_path": cfg.stairs_down_dataset_path,
-                    "stairs_up_dataset_path": None,
-                    "stairs_down_dataset_path": None,
-                }
+            self.stairs_down = AMPTrainer(
+                AMPConfig(**{**sub_base, "dataset_path": cfg.stairs_down_dataset_path}), device
             )
-            self.stairs_down = AMPTrainer(sub, device)
+        if cfg.idle_dataset_path:
+            self.idle = AMPTrainer(AMPConfig(**{**sub_base, "dataset_path": cfg.idle_dataset_path}), device)
 
     @property
     def has_stair_experts(self) -> bool:
         return self.stairs_up is not None or self.stairs_down is not None
+
+    @property
+    def has_idle_expert(self) -> bool:
+        return self.idle is not None
 
     def ramp(self, iteration: int) -> float:
         if self.cfg.ramp_iters <= 0:
@@ -226,6 +227,17 @@ class AMPTrainer:
             out["amp_down_gp"] = dn_m["amp_gp"]
             out["amp_down_usable"] = dn_m["amp_usable"]
         return out
+
+    def update_idle(self, robot_windows: torch.Tensor, weights: torch.Tensor) -> dict[str, float]:
+        """Update the standing-idle critic strictly on stationary robot windows."""
+        if self.idle is None:
+            return {}
+        im = self.idle.update(robot_windows, weights)
+        return {
+            "amp_idle_d_robot": im["amp_d_robot"],
+            "amp_idle_gp": im["amp_gp"],
+            "amp_idle_usable": im["amp_usable"],
+        }
 
     def update(self, robot_windows: torch.Tensor, weights: torch.Tensor) -> dict[str, float]:
         """Run ``cfg.steps`` WGAN-GP critic updates on ``(B, frames, 76)`` robot windows with mask ``weights``."""
@@ -303,6 +315,8 @@ class AMPTrainer:
             out["stairs_up"] = self.stairs_up.state_dict()
         if self.stairs_down is not None:
             out["stairs_down"] = self.stairs_down.state_dict()
+        if self.idle is not None:
+            out["idle"] = self.idle.state_dict()
         return out
 
     def load_state_dict(self, state: dict) -> None:
@@ -313,3 +327,5 @@ class AMPTrainer:
             self.stairs_up.load_state_dict(state["stairs_up"])
         if self.stairs_down is not None and "stairs_down" in state:
             self.stairs_down.load_state_dict(state["stairs_down"])
+        if self.idle is not None and "idle" in state:
+            self.idle.load_state_dict(state["idle"])

@@ -237,6 +237,11 @@ class TrainingUpdates:
             out = self.amp_trainer.update_multi(feats, wt * w_flat, wt * w_up, wt * w_down)
         else:
             out = self.amp_trainer.update(feats, wt * tgate)
+        if self.amp_trainer.has_idle_expert:
+            cmd_win = windows["cmd"]
+            stand_win = ((cmd_win[..., :2].norm(dim=-1) + cmd_win[..., 2].abs()) <= 0.05).all(dim=-1)
+            wt_idle = ((windows["mask"][:, -1] > 0.5) & stand_win).float()
+            out.update(self.amp_trainer.update_idle(feats, wt_idle))
         self.timer.record("amp")
         return out
 
@@ -350,6 +355,16 @@ class TrainingUpdates:
                     ctx_all, float(acfg.terrain_min), float(acfg.terrain_scale)
                 ).view(horizon, batch_size)
                 styled = amp_ramp * gate * tgate * style
+            if self.amp_trainer.has_idle_expert:
+                stand = 1.0 - moving
+                if acfg.gate == "track_shift":
+                    gate_idle = stand * (float(acfg.track_lo) + r_lin)
+                elif acfg.gate == "track":
+                    gate_idle = stand * r_lin
+                else:
+                    gate_idle = stand
+                idle_style = float(acfg.idle_weight) * self.amp_trainer.idle.style_reward(wins).transpose(0, 1)
+                styled = styled + amp_ramp * gate_idle * idle_style
             if float(acfg.lerp) > 0.0:
                 lerp = float(acfg.lerp)
                 r_amp = lerp * self.dt * styled

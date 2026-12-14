@@ -227,13 +227,20 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     cfg = load_config(REPO_ROOT / "config_amp.json", resume=str(ckpt_path), restore_training_config=True)
     assert cfg.reward["w_torso_roll"] == -5.0
     assert cfg.reward["w_torso_roll_rate"] == -0.25
-    assert cfg.reward["w_dev_waist"] == -0.15
+    assert cfg.reward["w_pose"] == 0.0
+    assert cfg.reward["w_dev_waist"] == 0.0
+    assert cfg.reward["w_dev_hip"] == 0.0
     assert cfg.reward["w_edge"] == -0.5
-    assert cfg.reward["w_clearance"] == -2.0
-    assert cfg.reward["clearance_target"] == 0.1
+    assert cfg.reward["w_clearance"] == -1.0
+    assert cfg.reward["clearance_target"] == 0.05
+    assert cfg.reward["w_flat"] == -150.0
+    assert cfg.reward["w_lin_z"] == -1.5
+    assert cfg.reward["w_flight"] == -2.0
     assert cfg.reward["impact_n"] == 360.0
     assert cfg.reward["impact_n_down"] == 450.0
     assert cfg.amp_prior["stairs_down_weight"] == 1.0
+    assert cfg.amp_prior["idle_weight"] == 1.0
+    assert Path(cfg.amp_prior["idle_dataset_path"]).exists()
     assert cfg.terrain["stones_share"] == 0.6
     assert cfg.amp_prior["style_scale"] == 15.0
     assert cfg.amp_prior["terrain_min"] == 0.35
@@ -560,5 +567,124 @@ def test_bptt_foot_collision_penalty_invariants_and_gradients():
         h_bar12, (0.80, 0.10, 0.0), (1.04, -0.10, 0.152), (0, 0, 0), (1.2, 0, 0), clear_lr=(0.0, 0.152), pitch_r_deg=0.0
     )
     assert d_level == 0.0 and gz_lv == 0.0 and gp_lv == 0.0
+
+
+def test_idle_amp_expert_dataset_and_legacy_resume():
+    idle_path = REPO_ROOT / "data" / "amp_g1_wgan_idle.npz"
+    assert idle_path.exists(), f"Missing packed idle AMP dataset: {idle_path}"
+
+    ds = AMPMotionDataset(idle_path, window=10, device=torch.device("cpu"))
+    assert ds.frame_dim == AMP_FRAME_DIM == 76
+    wins = ds.sample(32)
+    assert wins.shape == (32, 10, 76) and torch.isfinite(wins).all()
+    g_b = wins[..., 2 * NUM_JOINTS + 3 : 2 * NUM_JOINTS + 6]
+    assert torch.allclose(g_b.norm(dim=-1), torch.ones(32, 10), atol=1e-2)
+    qd = wins[..., NUM_JOINTS : 2 * NUM_JOINTS]
+    assert float(qd.abs().mean()) < 0.1, f"Expected near-static idle demo, got mean |qd|={float(qd.abs().mean()):.4f}"
+
+    dev = torch.device("cpu")
+    cfg = AMPConfig(
+        enabled=True,
+        dataset_path=str(DATASET_PATH),
+        idle_dataset_path=str(idle_path),
+        idle_weight=1.0,
+        frames=4,
+        hidden=(64, 32),
+        style_scale=15.0,
+        batch_size=32,
+        steps=1,
+    )
+    trainer = AMPTrainer(cfg, dev)
+    assert trainer.has_idle_expert and trainer.idle is not None
+
+    rob = torch.randn(32, 4, AMP_FRAME_DIM)
+    wt_idle = torch.ones(32)
+    m = trainer.update_idle(rob, wt_idle)
+    assert set(m.keys()) == {"amp_idle_d_robot", "amp_idle_gp", "amp_idle_usable"}
+    assert all(torch.isfinite(torch.tensor(v)) for v in m.values())
+    assert m["amp_idle_usable"] == 1.0
+
+    # Differentiable style reward flows into windows, not into critic params
+    trainer.idle.opt.zero_grad(set_to_none=True)
+    rw = torch.randn(8, 4, AMP_FRAME_DIM, requires_grad=True)
+    r = trainer.idle.style_reward(rw)
+    assert r.shape == (8,) and (r > 0.0).all() and (r < 1.0).all()
+    r.mean().backward()
+    assert rw.grad is not None and rw.grad.abs().sum() > 0
+    assert all(
+        p.grad is None or torch.allclose(p.grad, torch.zeros_like(p.grad)) for p in trainer.idle.disc.parameters()
+    )
+
+    # Full round-trip + backward-compatible resume from legacy checkpoint lacking "idle"
+    sd = trainer.state_dict()
+    assert "idle" in sd
+    trainer.load_state_dict(sd)
+    legacy_sd = {k: v for k, v in sd.items() if k != "idle"}
+    trainer.load_state_dict(legacy_sd)
+
+
+def test_flight_penalty_only_fires_on_walking_double_airborne():
+    from tgi_genesis.mdp import RewardConfig
+
+    dev = torch.device("cpu")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+    hm = HeightMap(torch.zeros(40, 40), (-2.0, -2.0), 0.1)
+    hm.build_support_field()
+    hm.build_edge_field()
+    mdp_on = MDP(
+        kin,
+        TerrainFeatures(hm, dev),
+        default_q,
+        G1_JOINT_NAMES,
+        lo,
+        hi,
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+        RewardConfig(w_flight=-2.0),
+    )
+    mdp_off = MDP(
+        kin,
+        TerrainFeatures(hm, dev),
+        default_q,
+        G1_JOINT_NAMES,
+        lo,
+        hi,
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+        RewardConfig(w_flight=0.0),
+    )
+
+    st = (
+        torch.tensor([[0.0, 0.0, 0.78]]),
+        torch.eye(3).unsqueeze(0),
+        torch.zeros(1, 3),
+        torch.zeros(1, 3),
+        default_q.unsqueeze(0),
+        torch.zeros(1, NUM_JOINTS),
+    )
+    ctx = mdp_on.context(st)
+    ctx["ff"] = torch.zeros(1, 2, dtype=torch.float32)
+    a = torch.zeros(1, NUM_JOINTS)
+
+    def flight_delta(cmd_val: tuple[float, float, float], contact_val: tuple[float, float]) -> float:
+        cmd = torch.tensor([list(cmd_val)], dtype=torch.float32)
+        c = torch.tensor([list(contact_val)], dtype=torch.float32)
+        _, reg_on = mdp_on.reward_components(st, ctx, c, a, a, cmd, dt=1.0)
+        _, reg_off = mdp_off.reward_components(st, ctx, c, a, a, cmd, dt=1.0)
+        return float((reg_on - reg_off).item())
+
+    # Walking forward/backward/sideways + double airborne -> full -2.0 penalty
+    assert abs(flight_delta((0.6, 0.0, 0.0), (0.0, 0.0)) - (-2.0)) < 1e-6
+    assert abs(flight_delta((-0.6, 0.0, 0.0), (0.0, 0.0)) - (-2.0)) < 1e-6
+    assert abs(flight_delta((0.0, 0.5, 0.0), (0.0, 0.0)) - (-2.0)) < 1e-6
+    # Single or double stance -> 0.0
+    assert flight_delta((0.6, 0.0, 0.0), (1.0, 0.0)) == 0.0
+    assert flight_delta((-0.6, 0.0, 0.0), (0.0, 1.0)) == 0.0
+    assert flight_delta((0.6, 0.0, 0.0), (1.0, 1.0)) == 0.0
+    # Standing -> 0.0 (covered by r_still)
+    assert flight_delta((0.0, 0.0, 0.0), (0.0, 0.0)) == 0.0
+    # Running (|v_cmd| > 1.0 m/s) -> 0.0 (allow natural flight phase)
+    assert flight_delta((1.3, 0.0, 0.0), (0.0, 0.0)) == 0.0
+
 
 

@@ -66,6 +66,7 @@ class RewardConfig:
     w_slip: float = -0.1
     w_body_ang_vel: float = -0.05
     w_gait: float = 0.25
+    w_flight: float = 0.0
     w_foothold: float = -3.0
     w_still: float = -1.0
     w_dev_waist: float = -1.0
@@ -733,6 +734,8 @@ class MDP:
         cl, cr = contact[..., 0], contact[..., 1]
         walking = (speed > 0.2).float()
         r_gait = walking * (cl * (1.0 - cr) + cr * (1.0 - cl) - 2.0 * (1.0 - cl) * (1.0 - cr))
+        walk_no_hop = ((speed > cf.cmd_threshold) & (command[..., :2].norm(dim=-1) <= 1.0)).float()
+        r_flight = walk_no_hop * (1.0 - cl) * (1.0 - cr)
 
         r_foothold = (contact * ctx["unsup"].sum(-1)).sum(-1)
         r_still = stand.squeeze(-1) * (1.0 - contact).sum(-1)
@@ -779,6 +782,7 @@ class MDP:
             + cf.w_slip * r_slip
             + cf.w_body_ang_vel * r_bav
             + cf.w_gait * r_gait
+            + cf.w_flight * r_flight
             + cf.w_still * r_still
             + r_dev_joints
             + cf.w_torso_roll * r_torso_roll

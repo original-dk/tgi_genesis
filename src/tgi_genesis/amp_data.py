@@ -70,6 +70,11 @@ STAIRS_DOWN_BONES_SEED_CLIPS: tuple[str, ...] = (
     "230323/stairs_climbing_jog_down_loop_R_104__A301.csv",
 )
 
+# Curated natural standing idle clip from BONES-SEED (paired with *_M.csv mirror, no motion trimming).
+IDLE_BONES_SEED_CLIPS: tuple[str, ...] = (
+    "220714/step_rotate_idle_000_002__A026.csv",
+)
+
 
 def _trim_active_window(
     pos_m: np.ndarray,
@@ -163,6 +168,7 @@ def build_amp_dataset(
     include_mirrored: bool = True,
     src_fps: float = 120.0,
     target_fps: float = round(1.0 / CONTROL_DT),
+    trim: bool = True,
 ) -> dict[str, float | int | str]:
     """Pack curated BONES-SEED CSVs into a 50 Hz 76-dim InstantAMP multi-frame ``.npz`` file."""
     root = Path(src_root)
@@ -181,7 +187,7 @@ def build_amp_dataset(
         for p in paths:
             if not p.exists():
                 raise FileNotFoundError(f"Missing BONES-SEED CSV: {p}")
-            seq = load_bones_seed_csv(p, kin, src_fps=src_fps, target_fps=target_fps, trim=True)
+            seq = load_bones_seed_csv(p, kin, src_fps=src_fps, target_fps=target_fps, trim=trim)
             if len(seq) < 12:
                 continue
             frame_list.append(seq)
@@ -241,10 +247,24 @@ class AMPMotionDataset:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Pack BONES-SEED G1 CSV motions into 50 Hz 76-dim InstantAMP .npz.")
     parser.add_argument("--src", default=r"D:\Downloads\g1\g1\csv", help="Root directory of BONES-SEED G1 CSVs.")
-    parser.add_argument("--out", default="data/amp_g1_wgan_locomotion.npz", help="Output .npz path.")
+    parser.add_argument(
+        "--preset",
+        choices=("locomotion", "stairs_up", "stairs_down", "idle"),
+        default="locomotion",
+        help="Curated clip preset.",
+    )
+    parser.add_argument("--out", default=None, help="Output .npz path (defaults to data/amp_g1_wgan_<preset>.npz).")
     parser.add_argument("--no-mirror", action="store_true", help="Do not include *_M.csv mirrored clips.")
     args = parser.parse_args(argv)
-    stats = build_amp_dataset(args.src, args.out, include_mirrored=not args.no_mirror)
+    presets = {
+        "locomotion": (DEFAULT_BONES_SEED_CLIPS, True),
+        "stairs_up": (STAIRS_UP_BONES_SEED_CLIPS, True),
+        "stairs_down": (STAIRS_DOWN_BONES_SEED_CLIPS, True),
+        "idle": (IDLE_BONES_SEED_CLIPS, False),
+    }
+    clips, trim = presets[args.preset]
+    out_path = args.out or f"data/amp_g1_wgan_{args.preset}.npz"
+    stats = build_amp_dataset(args.src, out_path, clips=clips, include_mirrored=not args.no_mirror, trim=trim)
     print(stats)
 
 

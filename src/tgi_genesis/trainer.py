@@ -264,10 +264,11 @@ class Trainer:
                     acfg = self.amp_trainer.cfg
                     cmd_t = transition["cmd"]
                     moving = ((cmd_t[..., :2].norm(dim=-1) + cmd_t[..., 2].abs()) > 0.05).float()
+                    r_lin_amp = self.mdp.track_lin(s1, cmd_t) if acfg.gate in ("track_shift", "track") else None
                     if acfg.gate == "track_shift":
-                        gate = moving * (float(acfg.track_lo) + self.mdp.track_lin(s1, cmd_t))
+                        gate = moving * (float(acfg.track_lo) + r_lin_amp)
                     elif acfg.gate == "track":
-                        gate = moving * self.mdp.track_lin(s1, cmd_t)
+                        gate = moving * r_lin_amp
                     elif acfg.gate == "moving":
                         gate = moving
                     else:
@@ -286,6 +287,16 @@ class Trainer:
                         style = self.amp_trainer.style_reward(self.amp_frame_hist)
                         tgate = self.mdp.amp_terrain_gate(ctx1, float(acfg.terrain_min), float(acfg.terrain_scale))
                         styled = ramp * gate * tgate * style
+                    if self.amp_trainer.has_idle_expert:
+                        stand = 1.0 - moving
+                        if acfg.gate == "track_shift":
+                            gate_idle = stand * (float(acfg.track_lo) + r_lin_amp)
+                        elif acfg.gate == "track":
+                            gate_idle = stand * r_lin_amp
+                        else:
+                            gate_idle = stand
+                        idle_style = float(acfg.idle_weight) * self.amp_trainer.idle.style_reward(self.amp_frame_hist)
+                        styled = styled + ramp * gate_idle * idle_style
                     if float(acfg.lerp) > 0.0:
                         lerp = float(acfg.lerp)
                         task_r = (1.0 - lerp) * task_r

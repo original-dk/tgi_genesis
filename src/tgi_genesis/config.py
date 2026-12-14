@@ -38,7 +38,7 @@ def load_config(path: str | Path = "config.json", resume: str | None = None, *, 
             values[key] = str((path.parent / values[key]).resolve())
     if values["amp_prior"].get("enabled"):
         values["amp_prior"] = dict(values["amp_prior"])
-        for dkey in ("dataset_path", "stairs_up_dataset_path", "stairs_down_dataset_path"):
+        for dkey in ("dataset_path", "stairs_up_dataset_path", "stairs_down_dataset_path", "idle_dataset_path"):
             if values["amp_prior"].get(dkey):
                 values["amp_prior"][dkey] = str((path.parent / values["amp_prior"][dkey]).resolve())
 
