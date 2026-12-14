@@ -242,6 +242,8 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert Path(cfg.amp_prior["idle_dataset_path"]).exists()
     assert cfg.terrain["stones_share"] == 0.6
     assert cfg.amp_prior["style_scale"] == 15.0
+    assert cfg.amp_prior["conditional"] is True
+    assert cfg.amp_prior["flat_update_min"] == 0.8
     assert cfg.amp_prior["terrain_min"] == 0.35
     assert cfg.amp_prior["terrain_scale"] == 0.03
 
@@ -620,6 +622,122 @@ def test_idle_amp_expert_dataset_and_legacy_resume():
     trainer.load_state_dict(sd)
     legacy_sd = {k: v for k, v in sd.items() if k != "idle"}
     trainer.load_state_dict(legacy_sd)
+
+
+def test_paired_conditional_amp_modes_per_mode_mu_and_gait_jog():
+    from tgi_genesis.amp import command_to_amp_cond
+    from tgi_genesis.amp_data import AMP_COND_DIM, AMP_LOCO_MODES
+    from tgi_genesis.mdp import RewardConfig
+
+    dev = torch.device("cpu")
+    ds = AMPMotionDataset(DATASET_PATH, window=10, device=dev)
+    assert ds.num_modes == AMP_COND_DIM == len(AMP_LOCO_MODES) == 6
+    mode_ids = torch.arange(AMP_COND_DIM, device=dev).repeat(4)
+    sampled = ds.sample_by_mode(mode_ids)
+    assert sampled.shape == (24, 10, AMP_FRAME_DIM) and torch.isfinite(sampled).all()
+
+    # Check smooth directional & walk<->jog mode vector mapping
+    cmds = torch.tensor(
+        [
+            [0.0, 0.0, 0.8],   # turn
+            [0.6, 0.0, 0.0],   # walk_fwd
+            [1.3, 0.0, 0.0],   # 50/50 walk_fwd / jog_fwd
+            [1.8, 0.0, 0.0],   # jog_fwd
+            [-0.6, 0.0, 0.0],  # walk_bwd
+            [-1.8, 0.0, 0.0],  # jog_bwd
+            [0.0, 0.5, 0.0],   # side
+            [0.5, 0.5, 0.0],   # 50/50 walk_fwd / side
+        ],
+        dtype=torch.float32,
+    )
+    conds = command_to_amp_cond(cmds, jog_lo=1.1, jog_hi=1.5)
+    expected = torch.tensor(
+        [
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.5, 0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.5, 0.0, 0.0, 0.0, 0.5],
+        ],
+        dtype=torch.float32,
+    )
+    torch.testing.assert_close(conds, expected, atol=1e-5, rtol=0.0)
+
+    # Conditional AMPTrainer + unconditional sub-expert isolation + per-mode mu centering
+    idle_path = REPO_ROOT / "data" / "amp_g1_wgan_idle.npz"
+    cfg = AMPConfig(
+        enabled=True,
+        dataset_path=str(DATASET_PATH),
+        idle_dataset_path=str(idle_path),
+        conditional=True,
+        flat_update_min=0.8,
+        frames=4,
+        hidden=(64, 32),
+        style_scale=15.0,
+        batch_size=32,
+        steps=2,
+    )
+    trainer = AMPTrainer(cfg, dev)
+    assert trainer.is_conditional and trainer.disc.cond_dim == AMP_COND_DIM
+    assert trainer.idle is not None and not trainer.idle.is_conditional
+
+    rob = torch.randn(32, 4, AMP_FRAME_DIM)
+    wt = torch.ones(32)
+    c_batch = torch.zeros(32, AMP_COND_DIM)
+    c_batch[:16, 1] = 1.0  # walk_fwd
+    c_batch[16:, 3] = 1.0  # walk_bwd
+    m = trainer.update(rob, wt, cond=c_batch)
+    assert all(torch.isfinite(torch.tensor(v)) for v in m.values())
+    assert bool(trainer.disc.mu_mode_init[1]) and bool(trainer.disc.mu_mode_init[3])
+    assert not bool(trainer.disc.mu_mode_init[0])
+
+    # Per-mode mu centering: score equal to mode's own mu_r yields exactly 0.5
+    with torch.no_grad():
+        trainer.disc.mu_mode[1, 1] = -20.0
+        trainer.disc.mu_mode[3, 1] = -60.0
+        trainer.disc.mu_mode_init[[1, 3]] = True
+    c_test = torch.zeros(2, AMP_COND_DIM)
+    c_test[0, 1] = 1.0
+    c_test[1, 3] = 1.0
+    r_mid = trainer.style_from_scores(torch.tensor([-20.0, -60.0]), c_test)
+    torch.testing.assert_close(r_mid, torch.tensor([0.5, 0.5]), atol=1e-6, rtol=0.0)
+
+    # Differentiable style_reward flows grad into wins, not into critic params
+    trainer.opt.zero_grad(set_to_none=True)
+    wins = torch.randn(8, 4, AMP_FRAME_DIM, requires_grad=True)
+    r = trainer.style_reward(wins, cond=conds)
+    assert r.shape == (8,) and (r > 0.0).all() and (r < 1.0).all()
+    r.mean().backward()
+    assert wins.grad is not None and wins.grad.abs().sum() > 0
+    assert all(p.grad is None or torch.allclose(p.grad, torch.zeros_like(p.grad)) for p in trainer.disc.parameters())
+
+    # State dict round-trip
+    sd = trainer.state_dict()
+    trainer.load_state_dict(sd)
+
+    # r_gait turns off at jogging speeds (> 1.3 m/s) to allow natural flight phase
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), dev)
+    lo, hi = kin.soft_joint_limits(0.9)
+    default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES), device=dev)
+    hm = HeightMap(torch.zeros(40, 40), (-2.0, -2.0), 0.1)
+    hm.build_support_field()
+    hm.build_edge_field()
+    mdp_on = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), RewardConfig(w_gait=0.25))
+    mdp_off = MDP(kin, TerrainFeatures(hm, dev), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), RewardConfig(w_gait=0.0))
+    st = (torch.tensor([[0.0, 0.0, 0.78]]), torch.eye(3).unsqueeze(0), torch.zeros(1, 3), torch.zeros(1, 3), default_q.unsqueeze(0), torch.zeros(1, NUM_JOINTS))
+    ctx = dict(mdp_on.context(st), ff=torch.zeros(1, 2))
+    a = torch.zeros(1, NUM_JOINTS)
+    c_air = torch.zeros(1, 2)
+    _, reg_walk_on = mdp_on.reward_components(st, ctx, c_air, a, a, torch.tensor([[0.6, 0.0, 0.0]]), dt=1.0)
+    _, reg_walk_off = mdp_off.reward_components(st, ctx, c_air, a, a, torch.tensor([[0.6, 0.0, 0.0]]), dt=1.0)
+    assert abs(float(reg_walk_on - reg_walk_off) - (-0.5)) < 1e-6
+    _, reg_jog_on = mdp_on.reward_components(st, ctx, c_air, a, a, torch.tensor([[1.6, 0.0, 0.0]]), dt=1.0)
+    _, reg_jog_off = mdp_off.reward_components(st, ctx, c_air, a, a, torch.tensor([[1.6, 0.0, 0.0]]), dt=1.0)
+    assert float(reg_jog_on - reg_jog_off) == 0.0
+
 
 
 

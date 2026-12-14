@@ -22,6 +22,8 @@ from .kinematics import G1Kinematics
 from .rotations import mv3, yaw_mat
 
 AMP_FRAME_DIM = NUM_JOINTS + NUM_JOINTS + 3 + 3 + 12  # 76
+AMP_LOCO_MODES: tuple[str, ...] = ("turn", "walk_fwd", "jog_fwd", "walk_bwd", "jog_bwd", "side")
+AMP_COND_DIM = len(AMP_LOCO_MODES)  # 6
 
 # Curated clean locomotion clips from BONES-SEED (each paired with *_M.csv mirror).
 DEFAULT_BONES_SEED_CLIPS: tuple[str, ...] = (
@@ -30,6 +32,7 @@ DEFAULT_BONES_SEED_CLIPS: tuple[str, ...] = (
     "220713/walk_forward_loop_002__A021.csv",
     "220713/walk_forward_stop_001__A021.csv",
     "220713/walk_backward_loop_001__A021.csv",
+    "220713/walk_backward_loop_002__A021.csv",
     "220713/walk_sideway_045_loop_001__A021.csv",
     "221010/walk_arc_cw_loop_001__A046.csv",
     "221010/turn_walk_360_002__A046.csv",
@@ -38,7 +41,27 @@ DEFAULT_BONES_SEED_CLIPS: tuple[str, ...] = (
     "220713/jog_forward_loop_001__A021.csv",
     "220713/jog_forward_stop_001__A021.csv",
     "221010/jog_arc_cw_loop_001__A045.csv",
+    "220713/jog_backward_start_001__A021.csv",
+    "220713/jog_backward_loop_001__A021.csv",
+    "220713/jog_backward_loop_002__A021.csv",
+    "220713/jog_backward_stop_001__A021.csv",
 )
+
+
+def infer_loco_mode(clip_name: str) -> int:
+    """Map a BONES-SEED locomotion clip path to its mode index in ``AMP_LOCO_MODES``."""
+    low = clip_name.lower()
+    if "idle_turn" in low:
+        return 0  # turn
+    if "jog_backward" in low or "backward_jog" in low:
+        return 4  # jog_bwd
+    if "walk_backward" in low or "backward_walk" in low:
+        return 3  # walk_bwd
+    if "jog" in low:
+        return 2  # jog_fwd
+    if "sideway" in low:
+        return 5  # side
+    return 1  # walk_fwd
 
 # Curated pure stair-climbing UP clips from BONES-SEED (symmetric, hands-free, each paired with *_M.csv).
 STAIRS_UP_BONES_SEED_CLIPS: tuple[str, ...] = (
@@ -169,6 +192,7 @@ def build_amp_dataset(
     src_fps: float = 120.0,
     target_fps: float = round(1.0 / CONTROL_DT),
     trim: bool = True,
+    save_modes: bool = False,
 ) -> dict[str, float | int | str]:
     """Pack curated BONES-SEED CSVs into a 50 Hz 76-dim InstantAMP multi-frame ``.npz`` file."""
     root = Path(src_root)
@@ -197,14 +221,17 @@ def build_amp_dataset(
     frames = np.concatenate(frame_list, axis=0)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        out,
-        frames=frames,
-        clip_names=np.asarray(clip_names),
-        clip_lengths=np.asarray(clip_lengths, dtype=np.int32),
-        fps=np.float32(target_fps),
-        frame_dim=np.int32(AMP_FRAME_DIM),
-    )
+    payload: dict[str, np.ndarray] = {
+        "frames": frames,
+        "clip_names": np.asarray(clip_names),
+        "clip_lengths": np.asarray(clip_lengths, dtype=np.int32),
+        "fps": np.float32(target_fps),
+        "frame_dim": np.int32(AMP_FRAME_DIM),
+    }
+    if save_modes:
+        payload["clip_modes"] = np.asarray([infer_loco_mode(c) for c in clip_names], dtype=np.int32)
+        payload["mode_names"] = np.asarray(AMP_LOCO_MODES)
+    np.savez_compressed(out, **payload)
     return {
         "out": str(out),
         "num_clips": len(clip_names),
@@ -226,22 +253,60 @@ class AMPMotionDataset:
             raise ValueError(f"Expected AMP frame dim {AMP_FRAME_DIM}, got {self.frame_dim} in {npz_path}")
 
         starts: list[np.ndarray] = []
+        has_modes = "clip_modes" in data
+        clip_modes = data["clip_modes"] if has_modes else None
+        num_modes = len(data["mode_names"]) if "mode_names" in data else (int(clip_modes.max()) + 1 if has_modes else 0)
+        per_mode: list[list[np.ndarray]] = [[] for _ in range(num_modes)]
+
         cursor = 0
-        for length in data["clip_lengths"]:
+        for ci, length in enumerate(data["clip_lengths"]):
             n = int(length)
             if n >= self.window:
-                starts.append(np.arange(cursor, cursor + n - self.window + 1, dtype=np.int64))
+                st = np.arange(cursor, cursor + n - self.window + 1, dtype=np.int64)
+                starts.append(st)
+                if has_modes:
+                    per_mode[int(clip_modes[ci])].append(st)
             cursor += n
         if not starts:
             raise ValueError(f"No clips in {npz_path} are at least {self.window} frames long.")
         self.starts = torch.from_numpy(np.concatenate(starts)).to(device=device, dtype=torch.long)
         self.offsets = torch.arange(self.window, device=device, dtype=torch.long)
 
+        self.num_modes = num_modes
+        if num_modes > 0:
+            mode_arrays = [np.concatenate(arrs) if arrs else np.empty(0, dtype=np.int64) for arrs in per_mode]
+            if any(len(a) == 0 for a in mode_arrays):
+                empty = [k for k, a in enumerate(mode_arrays) if len(a) == 0]
+                raise ValueError(f"Empty AMP mode buckets {empty} in {npz_path}")
+            max_len = max(len(a) for a in mode_arrays)
+            pad = np.zeros((num_modes, max_len), dtype=np.int64)
+            lens = np.empty(num_modes, dtype=np.int64)
+            for k, a in enumerate(mode_arrays):
+                pad[k, : len(a)] = a
+                lens[k] = len(a)
+            self.mode_starts_pad: torch.Tensor | None = torch.from_numpy(pad).to(device=device, dtype=torch.long)
+            self.mode_lens: torch.Tensor | None = torch.from_numpy(lens).to(device=device, dtype=torch.long)
+        else:
+            self.mode_starts_pad = None
+            self.mode_lens = None
+
     def sample(self, batch_size: int) -> torch.Tensor:
         """Return ``(batch_size, window, 76)`` expert motion windows."""
         pick = torch.randint(0, self.starts.shape[0], (batch_size,), device=self.starts.device)
         idx = self.starts[pick].unsqueeze(-1) + self.offsets.unsqueeze(0)
         return self.frames[idx]
+
+    def sample_by_mode(self, mode_ids: torch.Tensor) -> torch.Tensor:
+        """Sample ``(*mode_ids.shape, window, 76)`` expert windows matching each integer mode id."""
+        if self.mode_starts_pad is None or self.mode_lens is None:
+            return self.sample(mode_ids.numel()).reshape(*mode_ids.shape, self.window, self.frame_dim)
+        flat_modes = mode_ids.reshape(-1).long()
+        lens = self.mode_lens[flat_modes]
+        r = (torch.rand(flat_modes.shape[0], device=self.starts.device) * lens.float()).long()
+        r = torch.minimum(r, lens - 1)
+        pick_starts = self.mode_starts_pad[flat_modes, r]
+        idx = pick_starts.unsqueeze(-1) + self.offsets.unsqueeze(0)
+        return self.frames[idx].reshape(*mode_ids.shape, self.window, self.frame_dim)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -257,14 +322,21 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-mirror", action="store_true", help="Do not include *_M.csv mirrored clips.")
     args = parser.parse_args(argv)
     presets = {
-        "locomotion": (DEFAULT_BONES_SEED_CLIPS, True),
-        "stairs_up": (STAIRS_UP_BONES_SEED_CLIPS, True),
-        "stairs_down": (STAIRS_DOWN_BONES_SEED_CLIPS, True),
-        "idle": (IDLE_BONES_SEED_CLIPS, False),
+        "locomotion": (DEFAULT_BONES_SEED_CLIPS, True, True),
+        "stairs_up": (STAIRS_UP_BONES_SEED_CLIPS, True, False),
+        "stairs_down": (STAIRS_DOWN_BONES_SEED_CLIPS, True, False),
+        "idle": (IDLE_BONES_SEED_CLIPS, False, False),
     }
-    clips, trim = presets[args.preset]
+    clips, trim, save_modes = presets[args.preset]
     out_path = args.out or f"data/amp_g1_wgan_{args.preset}.npz"
-    stats = build_amp_dataset(args.src, out_path, clips=clips, include_mirrored=not args.no_mirror, trim=trim)
+    stats = build_amp_dataset(
+        args.src,
+        out_path,
+        clips=clips,
+        include_mirrored=not args.no_mirror,
+        trim=trim,
+        save_modes=save_modes,
+    )
     print(stats)
 
 

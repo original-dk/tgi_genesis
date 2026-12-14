@@ -749,7 +749,7 @@ class MDP:
         r_bav = (base_ang_vel_w[..., :2] ** 2).sum(-1)
 
         cl, cr = contact[..., 0], contact[..., 1]
-        walking = (speed > 0.2).float()
+        walking = ((speed > 0.2) & (command[..., :2].norm(dim=-1) <= 1.3)).float()
         r_gait = walking * (cl * (1.0 - cr) + cr * (1.0 - cl) - 2.0 * (1.0 - cl) * (1.0 - cr))
 
         r_foothold = (contact * ctx["unsup"].sum(-1)).sum(-1)

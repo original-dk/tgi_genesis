@@ -132,11 +132,11 @@ def test_riser_clearance_approach_only_along_travel_dir():
     torch.testing.assert_close(field(xy, rot, u_bwd), torch.tensor([0.08, 0.04]), atol=1e-6, rtol=0)
 
 
-def test_amp_v546_has_no_default_checkpoint():
+def test_amp_v547_has_no_default_checkpoint():
     root = Path(__file__).resolve().parents[1]
     cfg = json.loads((root / "config_amp.json").read_text(encoding="utf-8"))
     assert cfg["resume"] is None
-    assert cfg["log_dir"] == "runs/tgi_g1_25d_amp_wgan_v546_amp_style_opt"
+    assert cfg["log_dir"] == "runs/tgi_g1_25d_amp_wgan_v547_cond_amp"
     assert cfg["world_model"]["use_foot_column_contact"] is True
     assert cfg["policy"]["corridor_scan"] is True
     assert cfg["reward"]["w_stance_riser"] == -1.5

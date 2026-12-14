@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from . import common
-from .amp import AMPConfig, AMPTrainer
+from .amp import AMPConfig, AMPTrainer, command_to_amp_cond
 from .amp_data import AMP_FRAME_DIM
 from .buffer import ReplayBuffer
 from .foot_pred import FootholdPredictor, FPMTrainer
@@ -273,6 +273,11 @@ class Trainer:
                         gate = moving
                     else:
                         gate = torch.ones_like(moving)
+                    flat_cond = (
+                        command_to_amp_cond(cmd_t, float(acfg.jog_lo), float(acfg.jog_hi))
+                        if self.amp_trainer.is_conditional
+                        else None
+                    )
                     if self.amp_trainer.has_stair_experts:
                         w_flat, w_up, w_down = self.mdp.amp_expert_weights(
                             ctx1,
@@ -281,10 +286,12 @@ class Trainer:
                             float(acfg.slope_threshold),
                             float(acfg.slope_width),
                         )
-                        routed_style = self.amp_trainer.style_reward_multi(self.amp_frame_hist, w_flat, w_up, w_down)
+                        routed_style = self.amp_trainer.style_reward_multi(
+                            self.amp_frame_hist, w_flat, w_up, w_down, flat_cond=flat_cond
+                        )
                         styled = ramp * gate * routed_style
                     else:
-                        style = self.amp_trainer.style_reward(self.amp_frame_hist)
+                        style = self.amp_trainer.style_reward(self.amp_frame_hist, cond=flat_cond)
                         tgate = self.mdp.amp_terrain_gate(ctx1, float(acfg.terrain_min), float(acfg.terrain_scale))
                         styled = ramp * gate * tgate * style
                     if self.amp_trainer.has_idle_expert:

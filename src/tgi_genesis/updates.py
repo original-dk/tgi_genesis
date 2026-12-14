@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from .amp import command_to_amp_cond
 from .g1 import NUM_JOINTS, XY_DRIFT, Z_DRIFT, mirror_joints, mirror_proprio, mirror_scan
 from .mdp import MDP, bootstrap_footholds, normalize_xi, unflatten_state
 from .optimizers import skip_if_nonfinite
@@ -233,10 +234,18 @@ class TrainingUpdates:
                 )
             else:
                 tgate = self.mdp.amp_terrain_gate(tf_last, float(cfg.terrain_min), float(cfg.terrain_scale))
+        flat_cond = (
+            command_to_amp_cond(cmd_last, float(cfg.jog_lo), float(cfg.jog_hi))
+            if self.amp_trainer.is_conditional
+            else None
+        )
+        flat_min = float(cfg.flat_update_min)
         if self.amp_trainer.has_stair_experts:
-            out = self.amp_trainer.update_multi(feats, wt * w_flat, wt * w_up, wt * w_down)
+            w_flat_upd = (w_flat >= flat_min).float() if flat_min > 0.0 else w_flat
+            out = self.amp_trainer.update_multi(feats, wt * w_flat_upd, wt * w_up, wt * w_down, flat_cond=flat_cond)
         else:
-            out = self.amp_trainer.update(feats, wt * tgate)
+            tgate_upd = (tgate >= flat_min).float() if flat_min > 0.0 else tgate
+            out = self.amp_trainer.update(feats, wt * tgate_upd, cond=flat_cond)
         if self.amp_trainer.has_idle_expert:
             cmd_win = windows["cmd"]
             stand_win = ((cmd_win[..., :2].norm(dim=-1) + cmd_win[..., 2].abs()) <= 0.05).all(dim=-1)
@@ -335,6 +344,13 @@ class TrainingUpdates:
                 gate = moving
             else:
                 gate = torch.ones_like(moving)
+            flat_cond = (
+                command_to_amp_cond(cmd_all, float(acfg.jog_lo), float(acfg.jog_hi))
+                .view(horizon, batch_size, -1)
+                .transpose(0, 1)
+                if self.amp_trainer.is_conditional
+                else None
+            )
             if self.amp_trainer.has_stair_experts:
                 w_flat, w_up, w_down = self.mdp.amp_expert_weights(
                     ctx_all,
@@ -346,11 +362,15 @@ class TrainingUpdates:
                 w_flat = w_flat.view(horizon, batch_size).transpose(0, 1)
                 w_up = w_up.view(horizon, batch_size).transpose(0, 1)
                 w_down = w_down.view(horizon, batch_size).transpose(0, 1)
-                routed_style = self.amp_trainer.style_reward_multi(wins, w_flat, w_up, w_down).transpose(0, 1)
+                routed_style = self.amp_trainer.style_reward_multi(
+                    wins, w_flat, w_up, w_down, flat_cond=flat_cond
+                ).transpose(0, 1)
                 styled = amp_ramp * gate * routed_style
                 tgate = w_flat
             else:
-                style = self.amp_trainer.style_reward(wins).transpose(0, 1)  # (H, B) in (0, 1), BPTT through D!
+                style = self.amp_trainer.style_reward(wins, cond=flat_cond).transpose(
+                    0, 1
+                )  # (H, B) in (0, 1), BPTT through D!
                 tgate = self.mdp.amp_terrain_gate(
                     ctx_all, float(acfg.terrain_min), float(acfg.terrain_scale)
                 ).view(horizon, batch_size)

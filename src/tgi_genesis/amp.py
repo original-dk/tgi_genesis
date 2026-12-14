@@ -17,11 +17,34 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 
-from .amp_data import AMP_FRAME_DIM, AMPMotionDataset
+from .amp_data import AMP_COND_DIM, AMP_FRAME_DIM, AMPMotionDataset
 
 EMA = 0.99
 SCORE_FLOOR = 0.5
 NORM_CLIP = 10.0
+
+
+def command_to_amp_cond(command: torch.Tensor, jog_lo: float = 1.1, jog_hi: float = 1.5) -> torch.Tensor:
+    """Map ``command = [vx, vy, wz]`` to 6-dim mode weights ``[turn, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side]``."""
+    cmd = command.detach().float()
+    vx, vy = cmd[..., 0], cmd[..., 1]
+    v2 = vx * vx + vy * vy
+    vxy = torch.sqrt(v2 + 1e-12)
+    translating = (vxy > 0.05).float()
+
+    denom = v2.clamp(min=1e-8)
+    w_fwd = vx.clamp(min=0.0).square() / denom
+    w_bwd = (-vx).clamp(min=0.0).square() / denom
+    w_side = (vy * vy) / denom
+
+    jog_alpha = ((vx.abs() - jog_lo) / max(jog_hi - jog_lo, 1e-4)).clamp(0.0, 1.0)
+    c_turn = 1.0 - translating
+    c_walk_fwd = translating * w_fwd * (1.0 - jog_alpha)
+    c_jog_fwd = translating * w_fwd * jog_alpha
+    c_walk_bwd = translating * w_bwd * (1.0 - jog_alpha)
+    c_jog_bwd = translating * w_bwd * jog_alpha
+    c_side = translating * w_side
+    return torch.stack((c_turn, c_walk_fwd, c_jog_fwd, c_walk_bwd, c_jog_bwd, c_side), dim=-1)
 
 
 @dataclass
@@ -31,6 +54,10 @@ class AMPConfig:
     stairs_up_dataset_path: str | None = None
     stairs_down_dataset_path: str | None = None
     idle_dataset_path: str | None = None
+    conditional: bool = False
+    flat_update_min: float = 0.0
+    jog_lo: float = 1.1
+    jog_hi: float = 1.5
     frames: int = 10
     hidden: tuple[int, ...] = (1024, 512)
     w_style: float = 2.0
@@ -91,36 +118,46 @@ class RunningObsNorm(nn.Module):
 
 
 class WGANCritic(nn.Module):
-    """ELU MLP WGAN-GP critic on flattened ``(frames, frame_dim)`` windows."""
+    """ELU MLP WGAN-GP critic on flattened ``(frames, frame_dim)`` windows with optional condition ``c``."""
 
     def __init__(
         self,
         frames: int,
         frame_dim: int = AMP_FRAME_DIM,
         hidden_dims: tuple[int, ...] = (1024, 512),
+        cond_dim: int = 0,
     ):
         super().__init__()
         self.frames = int(frames)
         self.frame_dim = int(frame_dim)
+        self.cond_dim = int(cond_dim)
         self.norm = RunningObsNorm(frame_dim)
         layers: list[nn.Module] = []
-        in_dim = self.frames * self.frame_dim
+        in_dim = self.frames * self.frame_dim + self.cond_dim
         for h in hidden_dims:
             layers.append(nn.Linear(in_dim, h))
             layers.append(nn.ELU())
             in_dim = h
         layers.append(nn.Linear(in_dim, 1))
         self.net = nn.Sequential(*layers)
-        # Running EMA of [mu_demo, mu_robot]
+        # Running EMA of [mu_demo, mu_robot] (global + optional per-mode for conditional critic)
         self.register_buffer("mu", torch.zeros(2))
+        if self.cond_dim > 0:
+            self.register_buffer("mu_mode", torch.zeros(self.cond_dim, 2))
+            self.register_buffer("mu_mode_init", torch.zeros(self.cond_dim, dtype=torch.bool))
 
-    def forward_normalized(self, x_norm_flat: torch.Tensor) -> torch.Tensor:
-        return self.net(x_norm_flat).squeeze(-1)
+    def forward_normalized(self, x_norm_flat: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
+        if self.cond_dim > 0:
+            assert cond is not None
+            x_in = torch.cat((x_norm_flat, cond.to(dtype=x_norm_flat.dtype)), dim=-1)
+        else:
+            x_in = x_norm_flat
+        return self.net(x_in).squeeze(-1)
 
-    def forward(self, windows: torch.Tensor) -> torch.Tensor:
-        """windows: (..., frames, frame_dim) -> scalar critic scores (...,)."""
+    def forward(self, windows: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
+        """windows: (..., frames, frame_dim), optional cond: (..., cond_dim) -> scalar critic scores (...,)."""
         x = self.norm(windows).reshape(*windows.shape[:-2], -1)
-        return self.forward_normalized(x)
+        return self.forward_normalized(x, cond)
 
 
 @contextmanager
@@ -142,7 +179,12 @@ class AMPTrainer:
         self.cfg = cfg
         self.device = device
         self.dataset = AMPMotionDataset(cfg.dataset_path, cfg.frames, device)
-        self.disc = WGANCritic(cfg.frames, AMP_FRAME_DIM, tuple(cfg.hidden)).to(device)
+        cond_dim = AMP_COND_DIM if cfg.conditional else 0
+        if cond_dim > 0 and self.dataset.num_modes != cond_dim:
+            raise ValueError(
+                f"Conditional AMP expects {cond_dim} modes in {cfg.dataset_path}, got {self.dataset.num_modes}"
+            )
+        self.disc = WGANCritic(cfg.frames, AMP_FRAME_DIM, tuple(cfg.hidden), cond_dim=cond_dim).to(device)
         self.opt = torch.optim.Adam(self.disc.parameters(), lr=cfg.lr, betas=(0.5, 0.9))
 
         self.stairs_up: AMPTrainer | None = None
@@ -150,6 +192,8 @@ class AMPTrainer:
         self.idle: AMPTrainer | None = None
         sub_base = {
             **cfg.__dict__,
+            "conditional": False,
+            "flat_update_min": 0.0,
             "stairs_up_dataset_path": None,
             "stairs_down_dataset_path": None,
             "idle_dataset_path": None,
@@ -164,6 +208,10 @@ class AMPTrainer:
             self.idle = AMPTrainer(AMPConfig(**{**sub_base, "dataset_path": cfg.idle_dataset_path}), device)
 
     @property
+    def is_conditional(self) -> bool:
+        return self.disc.cond_dim > 0
+
+    @property
     def has_stair_experts(self) -> bool:
         return self.stairs_up is not None or self.stairs_down is not None
 
@@ -176,9 +224,18 @@ class AMPTrainer:
             return 1.0 if iteration >= self.cfg.delay_iters else 0.0
         return float(max(0.0, min(1.0, (iteration - self.cfg.delay_iters) / float(self.cfg.ramp_iters))))
 
-    def style_from_scores(self, d: torch.Tensor) -> torch.Tensor:
-        """InstantAMP ``style(st, d, scale)`` in ``(0, 1)``, centered at ``mu_robot``."""
-        mu_d, mu_r = self.disc.mu[0], self.disc.mu[1]
+    def style_from_scores(self, d: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
+        """InstantAMP ``style(st, d, scale)`` in ``(0, 1)``, centered at per-mode or global ``mu_robot``."""
+        if self.disc.cond_dim > 0 and cond is not None:
+            eff_mu = torch.where(
+                self.disc.mu_mode_init.unsqueeze(-1),
+                self.disc.mu_mode,
+                self.disc.mu.unsqueeze(0).expand_as(self.disc.mu_mode),
+            )
+            mu_c = torch.matmul(cond.to(dtype=eff_mu.dtype), eff_mu)
+            mu_d, mu_r = mu_c[..., 0], mu_c[..., 1]
+        else:
+            mu_d, mu_r = self.disc.mu[0], self.disc.mu[1]
         scale = float(self.cfg.style_scale)
         if scale > 0.0:
             return 0.5 * (1.0 + torch.tanh((d - mu_r) / scale))
@@ -186,11 +243,11 @@ class AMPTrainer:
         half_gap = torch.clamp(0.5 * (mu_d - mu_r), min=SCORE_FLOOR)
         return 0.5 * (1.0 + torch.tanh((d - mid) / half_gap))
 
-    def style_reward(self, windows: torch.Tensor) -> torch.Tensor:
+    def style_reward(self, windows: torch.Tensor, cond: torch.Tensor | None = None) -> torch.Tensor:
         """Differentiable style reward in ``(0, 1)`` for imagined windows ``(..., frames, 76)``."""
         with _freeze_params(self.disc):
-            d = self.disc(windows)
-            return self.style_from_scores(d)
+            d = self.disc(windows, cond)
+            return self.style_from_scores(d, cond)
 
     def style_reward_multi(
         self,
@@ -198,9 +255,10 @@ class AMPTrainer:
         w_flat: torch.Tensor,
         w_up: torch.Tensor,
         w_down: torch.Tensor,
+        flat_cond: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Terrain-routed differentiable style reward across flat, stairs-up, and stairs-down experts."""
-        total = w_flat * self.style_reward(windows)
+        total = w_flat * self.style_reward(windows, flat_cond)
         if self.stairs_up is not None:
             total = total + w_up * self.stairs_up.style_reward(windows)
         if self.stairs_down is not None:
@@ -213,9 +271,10 @@ class AMPTrainer:
         w_flat: torch.Tensor,
         w_up: torch.Tensor,
         w_down: torch.Tensor,
+        flat_cond: torch.Tensor | None = None,
     ) -> dict[str, float]:
         """Update flat, stairs-up, and stairs-down critics with their respective terrain-routed weights."""
-        out = self.update(robot_windows, w_flat)
+        out = self.update(robot_windows, w_flat, flat_cond)
         if self.stairs_up is not None:
             up_m = self.stairs_up.update(robot_windows, w_up)
             out["amp_up_d_robot"] = up_m["amp_d_robot"]
@@ -239,33 +298,57 @@ class AMPTrainer:
             "amp_idle_usable": im["amp_usable"],
         }
 
-    def update(self, robot_windows: torch.Tensor, weights: torch.Tensor) -> dict[str, float]:
+    def update(
+        self,
+        robot_windows: torch.Tensor,
+        weights: torch.Tensor,
+        cond: torch.Tensor | None = None,
+    ) -> dict[str, float]:
         """Run ``cfg.steps`` WGAN-GP critic updates on ``(B, frames, 76)`` robot windows with mask ``weights``."""
         n_total = robot_windows.shape[0]
         if n_total < 8 or float(weights.sum()) < 1.0:
             return {"amp_loss": 0.0, "amp_gp": 0.0, "amp_d_demo": 0.0, "amp_d_robot": 0.0, "amp_usable": 0.0}
 
         bs = min(self.cfg.batch_size, n_total)
+        use_cond = self.disc.cond_dim > 0
+        if use_cond and cond is None:
+            raise ValueError("Conditional AMPTrainer.update requires ``cond``.")
         self.disc.train()
         tot_loss = tot_gp = tot_dd = tot_dr = tot_use = 0.0
 
         for _ in range(self.cfg.steps):
-            demo = self.dataset.sample(bs)  # (bs, F, 76)
             idx = torch.randint(0, n_total, (bs,), device=self.device)
             rob = robot_windows[idx].detach()
             wt = weights[idx].detach().float()
             w_sum = wt.sum().clamp(min=1.0)
 
+            if use_cond:
+                assert cond is not None
+                c = cond[idx].detach().float()
+                mode_ids = torch.multinomial(c.clamp(min=0.0) + 1e-8, 1).squeeze(-1)
+                demo = self.dataset.sample_by_mode(mode_ids)
+            else:
+                c = None
+                demo = self.dataset.sample(bs)  # (bs, F, 76)
+
             xd = self.disc.norm(demo).detach()
             xr = self.disc.norm(rob).detach()
 
-            d_demo = self.disc.forward_normalized(xd.reshape(bs, -1))
-            d_robot_all = self.disc.forward_normalized(xr.reshape(bs, -1))
+            d_demo_all = self.disc.forward_normalized(xd.reshape(bs, -1), c)
+            d_robot_all = self.disc.forward_normalized(xr.reshape(bs, -1), c)
+            if use_cond:
+                # Weight paired demos identically to robot samples so P_demo(c) == P_robot(c) strictly
+                d_demo = (wt * d_demo_all).sum() / w_sum
+                drift_term = (wt * d_demo_all.pow(2)).sum() / w_sum
+            else:
+                d_demo = d_demo_all.mean()
+                drift_term = d_demo_all.pow(2).mean()
             d_robot = (wt * d_robot_all).sum() / w_sum
 
             eps = torch.rand(bs, 1, 1, device=self.device)
             xh = (eps * xd + (1.0 - eps) * xr).reshape(bs, -1).detach().requires_grad_(True)
-            d_hat = self.disc.forward_normalized(xh)
+            d_hat = self.disc.forward_normalized(xh, c)
+            # 1-Lipschitz GP strictly w.r.t. motion input xh for each fixed condition c
             grad = torch.autograd.grad(
                 outputs=d_hat.sum(),
                 inputs=xh,
@@ -275,7 +358,7 @@ class AMPTrainer:
             grad_norm = torch.sqrt(grad.pow(2).sum(dim=-1) + 1e-12)
             gp = self.cfg.gp_weight * (wt * (grad_norm - 1.0).pow(2)).sum() / w_sum
 
-            loss = d_robot - d_demo.mean() + self.cfg.drift * d_demo.pow(2).mean() + gp
+            loss = d_robot - d_demo + self.cfg.drift * drift_term + gp
 
             self.opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -285,18 +368,34 @@ class AMPTrainer:
             # InstantAMP updates normalizer ONLY on valid robot frames
             self.disc.norm.update(rob, weights=wt.unsqueeze(-1).expand(-1, rob.shape[1]))
 
-            # Update EMA of [mu_demo, mu_robot]
+            # Update EMA of [mu_demo, mu_robot] (global + per-mode when conditional)
             with torch.no_grad():
                 if float(wt.sum()) > 0.0:
-                    now = torch.stack((d_demo.mean(), d_robot))
+                    now = torch.stack((d_demo, d_robot))
                     if float(self.disc.mu[0]) == 0.0 and float(self.disc.mu[1]) == 0.0:
                         self.disc.mu.copy_(now)
                     else:
                         self.disc.mu.mul_(EMA).add_(now * (1.0 - EMA))
+                    if use_cond and c is not None:
+                        cw = wt.unsqueeze(-1) * c  # (bs, cond_dim)
+                        cw_sum = cw.sum(dim=0)
+                        valid_m = cw_sum >= 1.0
+                        if valid_m.any():
+                            denom = cw_sum.clamp(min=1.0)
+                            md = (cw * d_demo_all.unsqueeze(-1)).sum(dim=0) / denom
+                            mr = (cw * d_robot_all.unsqueeze(-1)).sum(dim=0) / denom
+                            now_m = torch.stack((md, mr), dim=-1)
+                            first_m = valid_m & (~self.disc.mu_mode_init)
+                            upd_m = valid_m & self.disc.mu_mode_init
+                            if first_m.any():
+                                self.disc.mu_mode[first_m] = now_m[first_m]
+                                self.disc.mu_mode_init[first_m] = True
+                            if upd_m.any():
+                                self.disc.mu_mode[upd_m] = self.disc.mu_mode[upd_m] * EMA + now_m[upd_m] * (1.0 - EMA)
 
             tot_loss += float(loss.detach())
             tot_gp += float(gp.detach())
-            tot_dd += float(d_demo.detach().mean())
+            tot_dd += float(d_demo.detach())
             tot_dr += float(d_robot.detach())
             tot_use += float(wt.mean())
 

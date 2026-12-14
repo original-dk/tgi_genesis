@@ -243,6 +243,11 @@ class GenesisLocoSim:
         )
         self.col_type = torch.from_numpy(self.terrain_grid.col_type).to(device=self.device, dtype=torch.long)
         self.terrain_names = self.terrain_grid.terrain_names
+        self.is_flat_col = torch.tensor(
+            [self.terrain_names[int(t)] == "flat" for t in self.terrain_grid.col_type],
+            device=self.device,
+            dtype=torch.bool,
+        )
         self.terrain_size = float(self.terrain_grid.tile_size[0])
         rows, cols = self.terrain_origins.shape[:2]
         self.sgs_spawns = int(terrain_cfg.get("sgs_spawns", 4))
@@ -424,7 +429,10 @@ class GenesisLocoSim:
         if n == 0:
             return
         dev = self.device
-        self.vel_command_b[env_ids, 0] = torch.empty(n, device=dev).uniform_(-1.0, 1.0)
+        is_flat = self.is_flat_col[self.terrain_types[env_ids]]
+        vx_flat = torch.empty(n, device=dev).uniform_(-2.0, 2.0)
+        vx_obst = torch.empty(n, device=dev).uniform_(-1.0, 1.5)
+        self.vel_command_b[env_ids, 0] = torch.where(is_flat, vx_flat, vx_obst)
         self.vel_command_b[env_ids, 1] = torch.empty(n, device=dev).uniform_(-0.5, 0.5)
         self.vel_command_b[env_ids, 2] = torch.empty(n, device=dev).uniform_(-1.0, 1.0)
         self.heading_target[env_ids] = torch.empty(n, device=dev).uniform_(-math.pi, math.pi)
