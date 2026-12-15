@@ -1,4 +1,4 @@
-"""Batched Unitree G1 Genesis simulator on 2.5D procedural terrains with SGS curriculum and domain randomization.
+"""Batched flat-ground Unitree G1 Genesis simulator with pure motion-frame RSI and AMP_mjlab pushes.
 
 Uses MJCF joint order and wxyz quaternions throughout. Captures pre-reset states, foot contacts, and
 substep-averaged net foot contact forces for terminated episodes so replay ``s1`` is never a reset state.
@@ -27,9 +27,8 @@ from .g1 import (
     joint_effort_limit,
     joint_stiffness,
 )
-from .mdp import unflatten_state
-from .rotations import mat_to_quat, quat_to_mat, so3_exp
-from .sgs import SuccessGuidedSampler
+from .mdp import CommandConfig, eval_command, sample_cmd_state, tick_cmd_state, unflatten_state
+from .rotations import mat_to_quat, quat_to_mat
 from .terrain_gen import TerrainGrid, generate_terrain_grid
 
 
@@ -43,7 +42,7 @@ def delayed_position_target(
 
 
 class GenesisLocoSim:
-    """Batched G1 locomotion simulator on Genesis with heightfield terrain, SGS curriculum, and velocity commands."""
+    """Batched flat-ground G1 Genesis simulator with pure motion-frame RSI and velocity commands."""
 
     def __init__(
         self,
@@ -53,6 +52,8 @@ class GenesisLocoSim:
         sim_cfg: dict,
         genesis_cfg: dict,
         *,
+        command_cfg: CommandConfig | None = None,
+        rsi_bank: dict[str, torch.Tensor] | None = None,
         seed: int = 0,
         episode_seconds: float = 20.0,
         evaluation: bool = False,
@@ -76,32 +77,25 @@ class GenesisLocoSim:
         self.dt = float(sim_cfg.get("control_dt", CONTROL_DT))
         self.decimation = int(sim_cfg.get("decimation", DECIMATION))
         self.max_episode_steps = round(episode_seconds / self.dt)
+        self.command_cfg = command_cfg or CommandConfig()
+        self.rsi_bank = rsi_bank
 
-        # Generate 2.5D terrain grid (shared identically with HeightMap)
+        # Flat-only heightmap (keeps deployable heightmap perception unchanged)
         self.terrain_grid = terrain_grid or generate_terrain_grid(
             size=tuple(terrain_cfg.get("size", (8.0, 8.0))),
-            border_width=float(terrain_cfg.get("border_width", 8.0)),
-            num_rows=int(terrain_cfg.get("num_rows", 10)),
-            num_cols=int(terrain_cfg.get("num_cols", 20)),
+            border_width=float(terrain_cfg.get("border_width", 4.0)),
+            num_rows=int(terrain_cfg.get("num_rows", 2)),
+            num_cols=int(terrain_cfg.get("num_cols", 2)),
             hm_res=float(terrain_cfg.get("hm_res", 0.04)),
-            stones_share=float(terrain_cfg.get("stones_share", 0.6)),
-            pit_step=float(terrain_cfg.get("pit_step", 0.05)),
             seed=seed,
-            flat_only=bool(terrain_cfg.get("flat_only", False)),
-            stairs_only=bool(terrain_cfg.get("stairs_only", False)),
-            hurdle_only=bool(terrain_cfg.get("hurdle_only", False)),
-            thin_plank_only=bool(terrain_cfg.get("thin_plank_only", False)),
-            hurdle_cols=int(terrain_cfg.get("hurdle_cols", 0)),
-            hurdle_max_h=float(terrain_cfg.get("hurdle_max_h", 0.12)),
-            phys_res=float(terrain_cfg["phys_res"]) if terrain_cfg.get("phys_res") is not None else None,
-            track_hurdles=terrain_cfg.get("hurdle_replay", "off") != "off",
+            flat_only=True,
         )
 
         self.render_resolution = render_resolution
         vis = render_resolution is not None
         vis_opts = None
         if vis:
-            from .render_genesis import build_terrain_texture, studio_vis_options
+            from .render_genesis import studio_vis_options
 
             vis_opts = studio_vis_options()
 
@@ -111,9 +105,9 @@ class GenesisLocoSim:
                 constraint_solver=gs.constraint_solver.Newton,
                 integrator=gs.integrator.approximate_implicitfast,
                 friction_cone=gs.friction_cone.pyramidal,
-                iterations=int(sim_cfg.get("iterations", 100)),
+                iterations=int(sim_cfg.get("iterations", 50)),
                 tolerance=float(sim_cfg.get("tolerance", 1e-6)),
-                ls_iterations=int(sim_cfg.get("ls_iterations", 50)),
+                ls_iterations=int(sim_cfg.get("ls_iterations", 25)),
                 max_contacts=int(sim_cfg.get("nconmax", 128)),
                 batch_links_info=True,
                 batch_dofs_info=True,
@@ -124,39 +118,7 @@ class GenesisLocoSim:
             show_viewer=False,
         )
 
-        phys_h = self.terrain_grid.phys_heights if self.terrain_grid.phys_heights is not None else self.terrain_grid.heights
-        phys_r = self.terrain_grid.phys_res if self.terrain_grid.phys_res is not None else self.terrain_grid.res
-        terrain_surface = None
-        if vis:
-            vis_lava = self.terrain_grid.lava_mask
-            if vis_lava.shape != phys_h.shape:
-                vis_lava = np.repeat(np.repeat(vis_lava, 2, axis=0), 2, axis=1)[: phys_h.shape[0], : phys_h.shape[1]]
-            tex = build_terrain_texture(phys_h, vis_lava, phys_r)
-            terrain_surface = gs.surfaces.Rough(
-                diffuse_texture=gs.textures.ImageTexture(image_array=tex),
-                roughness=0.85,
-            )
-        self.terrain_entity = self.scene.add_entity(
-            gs.morphs.Terrain(
-                height_field=phys_h,
-                horizontal_scale=phys_r,
-                vertical_scale=1.0,
-                uv_scale=1.0,
-                pos=(self.terrain_grid.origin_xy[0], self.terrain_grid.origin_xy[1], 0.0),
-                visualization=vis,
-            ),
-            material=gs.materials.Rigid(
-                sdf_min_res=16,
-                sdf_max_res=16,
-                sdf_cell_size=10.0,
-                needs_coup=False,
-            ),
-            surface=terrain_surface,
-        )
-        # Rigid-vs-terrain collision reads ``terrain_hf`` directly (func_contact_mpr_terrain) and never uses
-        # the 3D volumetric SDF grid. Replace the terrain's multi-million-face ``sdf_mesh`` with its 12-face
-        # bounding box so ``SDF(rigid_solver)`` skips the >10 min / >20 GB libigl SDF pre-processing.
-        self._replace_terrain_sdf_mesh_with_bbox()
+        self.terrain_entity = self.scene.add_entity(gs.morphs.Plane(visualization=vis))
 
         use_visual_robot = vis and visual_mjcf is not None
         self.robot = self.scene.add_entity(
@@ -237,53 +199,11 @@ class GenesisLocoSim:
             torch.tensor(hi_list, dtype=torch.float32, device=self.device),
         )
 
-        # Terrain curriculum (SGS)
-        self.terrain_origins = torch.from_numpy(self.terrain_grid.terrain_origins).to(
-            device=self.device, dtype=torch.float32
-        )
-        self.col_type = torch.from_numpy(self.terrain_grid.col_type).to(device=self.device, dtype=torch.long)
-        self.terrain_names = self.terrain_grid.terrain_names
-        self.is_flat_col = torch.tensor(
-            [self.terrain_names[int(t)] == "flat" for t in self.terrain_grid.col_type],
-            device=self.device,
-            dtype=torch.bool,
-        )
-        self.terrain_size = float(self.terrain_grid.tile_size[0])
-        rows, cols = self.terrain_origins.shape[:2]
-        self.sgs_spawns = int(terrain_cfg.get("sgs_spawns", 4))
-        self.sgs_dirs = int(terrain_cfg.get("sgs_dirs", 4))
-        k = self.sgs_spawns * self.sgs_dirs
-        ids = torch.arange(rows * cols * k, device=self.device)
-        cell_col = (ids // k) % cols
-        prev = torch.where(ids >= cols * k, ids - cols * k, torch.full_like(ids, -1))
-        group_prior = torch.from_numpy(self.terrain_grid.proportions).to(device=self.device, dtype=torch.float32)
-        self._sgs = SuccessGuidedSampler(
-            rows * cols * k,
-            self.device,
-            window=int(terrain_cfg.get("sgs_window", 16)),
-            target=float(terrain_cfg.get("sgs_target", 0.8)),
-            group=self.col_type[cell_col],
-            group_prior=group_prior,
-            prev=prev,
-            neighbor=float(terrain_cfg.get("sgs_neighbor", 0.25)),
-        )
-
-        # Episode & command buffers
-        self.cfg_id = torch.zeros(num_envs, dtype=torch.long, device=self.device)
-        self.terrain_levels = torch.zeros(num_envs, dtype=torch.long, device=self.device)
-        self.terrain_types = torch.zeros(num_envs, dtype=torch.long, device=self.device)
-        self.env_origins = torch.zeros(num_envs, 3, device=self.device)
-        self.start_xy = torch.zeros(num_envs, 2, device=self.device)
-        self.cmd_dist = torch.zeros(num_envs, device=self.device)
-
+        # Command & AMP_mjlab push buffers
+        self._cmd_state = sample_cmd_state(num_envs, self.device, self.command_cfg)
         self.vel_command_b = torch.zeros(num_envs, 3, device=self.device)
-        self.heading_target = torch.zeros(num_envs, device=self.device)
-        self.is_standing_env = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
-        self.is_turning_env = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
-        self.cmd_time_left = torch.zeros(num_envs, device=self.device)
-
         self.push_interval = (1.0, 3.0)
-        self.push_vel_span = torch.tensor([0.5, 0.5, 0.4, 0.52, 0.52, 0.78], device=self.device)
+        self.push_vel_span = torch.tensor([1.0, 0.5, 0.4, 0.52, 0.52, 0.78], device=self.device)
         self.push_timer = torch.zeros(num_envs, device=self.device)
         self.next_push = self._sample_push_time(num_envs)
 
@@ -293,33 +213,17 @@ class GenesisLocoSim:
         self.ep_ret = torch.zeros(num_envs, device=self.device)
         self.last_foot_forces = torch.zeros(num_envs, 2, 3, device=self.device)
 
-        self.extra_termination = None
         self.term_angle = 0.7
+        self.term_height = 0.3
 
         # Domain randomization
         self._randomize(randomize=not evaluation)
 
-        # Initial reset of all environments
+        # Initial reset of all environments (staggered episode counters as in InstantAMP)
         all_ids = torch.arange(num_envs, device=self.device, dtype=torch.long)
-        self.reset_envs(all_ids, record_sgs=False)
-
-    def _replace_terrain_sdf_mesh_with_bbox(self) -> None:
-        import numpy as np
-        import trimesh
-
-        for geom in self.terrain_entity.geoms:
-            mesh = geom.desc.mesh
-            if "sdf_mesh" not in mesh._metadata:
-                continue
-            verts = mesh.verts.view(np.ndarray)
-            lo, hi = verts.min(axis=0), verts.max(axis=0)
-            extents = np.maximum(hi - lo, 1e-2)
-            center = 0.5 * (lo + hi)
-            bbox = trimesh.creation.box(
-                extents=extents,
-                transform=trimesh.transformations.translation_matrix(center),
-            )
-            mesh._metadata["sdf_mesh"] = bbox
+        self.reset_envs(all_ids)
+        if not evaluation:
+            self.ep_len = torch.randint(0, self.max_episode_steps, (num_envs,), dtype=torch.int32, device=self.device)
 
     def _randomize(self, randomize: bool = True) -> None:
         n, dev = self.N, self.device
@@ -388,20 +292,19 @@ class GenesisLocoSim:
     def command(self) -> torch.Tensor:
         return self.vel_command_b.clone()
 
+    def cmd_state(self) -> torch.Tensor:
+        return self._cmd_state.clone()
+
     def foot_forces(self) -> torch.Tensor:
         return self.last_foot_forces.clone()
 
     def foot_contact(self) -> torch.Tensor:
         return (self.last_foot_forces.norm(dim=-1) > 1.0).float()
 
-    def sgs_stats(self) -> dict[str, float]:
-        return self._sgs.stats()
-
     def heightmap(self, device: str | torch.device, field_window: float = 0.5, field_hole: float = 0.25):
         return self.terrain_grid.to_heightmap(device, field_window=field_window, field_hole=field_hole)
 
     def render_frame(self, env_idx: int = 0):
-        """Render an RGB frame (H, W, 3) uint8 from the tracking camera."""
         import numpy as np
 
         if self.camera is None or self.render_resolution is None:
@@ -424,137 +327,42 @@ class GenesisLocoSim:
         lo, hi = self.push_interval
         return torch.empty(count, device=self.device).uniform_(lo, hi)
 
-    def _resample_commands(self, env_ids: torch.Tensor) -> None:
+    def _update_observed_commands(self) -> None:
+        rot = quat_to_mat(self.robot.get_quat())
+        self.vel_command_b = eval_command(self._cmd_state, rot, self.command_cfg)
+
+    def reset_envs(self, env_ids: torch.Tensor) -> None:
+        """Pure AMP_mjlab motion-frame RSI reset (no noise, no shove); clean upright pose in evaluation."""
         n = len(env_ids)
         if n == 0:
             return
         dev = self.device
-        is_flat = self.is_flat_col[self.terrain_types[env_ids]]
-        vx_flat = torch.empty(n, device=dev).uniform_(-2.0, 2.0)
-        vx_obst = torch.empty(n, device=dev).uniform_(-1.0, 1.0)
-        self.vel_command_b[env_ids, 0] = torch.where(is_flat, vx_flat, vx_obst)
-        self.vel_command_b[env_ids, 1] = torch.empty(n, device=dev).uniform_(-0.5, 0.5)
-        self.vel_command_b[env_ids, 2] = torch.empty(n, device=dev).uniform_(-1.0, 1.0)
-        self.heading_target[env_ids] = torch.empty(n, device=dev).uniform_(-math.pi, math.pi)
-        self.is_standing_env[env_ids] = torch.rand(n, device=dev) <= 0.02
-        self.is_turning_env[env_ids] = torch.rand(n, device=dev) <= 0.02
-        self.cmd_time_left[env_ids] = 10.0
 
-        # Align heading target with sampled SGS travel-direction bin
-        if self.sgs_dirs > 1 and not self.evaluation:
-            bin_idx = (self.cfg_id[env_ids] % self.sgs_dirs).float()
-            width = 2.0 * math.pi / self.sgs_dirs
-            travel = (bin_idx + torch.rand_like(bin_idx)) * width - math.pi
-            vx = self.vel_command_b[env_ids, 0]
-            vy = self.vel_command_b[env_ids, 1]
-            heading = travel - torch.atan2(vy, vx)
-            self.heading_target[env_ids] = torch.atan2(torch.sin(heading), torch.cos(heading))
-
-        self._update_heading_commands()
-
-    def _update_heading_commands(self) -> None:
-        quat = self.robot.get_quat()
-        rot = quat_to_mat(quat)
-        yaw = torch.atan2(rot[:, 1, 0], rot[:, 0, 0])
-        err = self.heading_target - yaw
-        err = torch.atan2(torch.sin(err), torch.cos(err))
-        self.vel_command_b[:, 2] = (0.5 * err).clamp(-1.0, 1.0)
-        self.vel_command_b[self.is_turning_env, :2] = 0.0
-        self.vel_command_b[self.is_standing_env] = 0.0
-
-    def _evaluate_success(self, env_ids: torch.Tensor) -> torch.Tensor:
-        xy = self.robot.get_pos()[env_ids, :2]
-        dist = (xy - self.start_xy[env_ids]).norm(dim=-1)
-        time_left = (self.max_episode_steps - self.ep_len[env_ids]).clamp(min=0).float() * self.dt
-        commanded = self.cmd_dist[env_ids] + self.vel_command_b[env_ids, :2].norm(dim=-1) * time_left
-        walked = dist > torch.clamp(0.8 * commanded, max=self.terrain_size / 2.0)
-        survived = self.ep_len[env_ids] >= self.max_episode_steps - 1
-        return torch.where(commanded >= 1.0, walked, survived)
-
-    def reset_envs(self, env_ids: torch.Tensor, *, record_sgs: bool = True) -> None:
-        n = len(env_ids)
-        if n == 0:
-            return
-        dev = self.device
-        if record_sgs and not self.evaluation:
-            self._sgs.record(self.cfg_id[env_ids], self._evaluate_success(env_ids))
-
-        rows, cols = self.terrain_origins.shape[:2]
-        k = self.sgs_spawns * self.sgs_dirs
-        if self.evaluation:
-            # Spread evaluation envs across all terrain types and difficulty levels.
-            idx = torch.arange(n, device=dev, dtype=torch.long)
-            unique_types = torch.unique(self.col_type, sorted=True)
-            type_first_col = torch.tensor(
-                [int((self.col_type == t).nonzero(as_tuple=False)[0]) for t in unique_types],
-                device=dev,
-                dtype=torch.long,
-            )
-            num_types = len(type_first_col)
-            col_idx = type_first_col[idx % num_types]
-            row_idx = (idx // num_types) % rows
-            cfg_ids = (row_idx * cols + col_idx) * k
+        if not self.evaluation and self.rsi_bank is not None:
+            bank = self.rsi_bank
+            idx = torch.randint(0, bank["z"].shape[0], (n,), device=dev)
+            base_pos = torch.zeros(n, 3, device=dev)
+            base_pos[:, 2] = bank["z"][idx]
+            base_quat = bank["quat"][idx]
+            base_rot = quat_to_mat(base_quat)
+            lin_vel = bank["lin_vel"][idx]
+            ang_vel_w = bank["ang_vel"][idx]
+            joint_pos = bank["q"][idx].clamp(self.soft_limits[0], self.soft_limits[1])
+            joint_vel = bank["qd"][idx]
         else:
-            cfg_ids = self._sgs.sample(n)
-        self.cfg_id[env_ids] = cfg_ids
-        cell = cfg_ids // k
-        sub = cfg_ids % k
-        self.terrain_levels[env_ids] = cell // cols
-        self.terrain_types[env_ids] = cell % cols
-        origins = self.terrain_origins[self.terrain_levels[env_ids], self.terrain_types[env_ids]].clone()
-
-        pose_span_x = 1.0
-        pose_span_y = 1.0
-        if self.sgs_spawns > 1 and not self.evaluation:
-            grid_n = round(self.sgs_spawns**0.5)
-            sp = sub // self.sgs_dirs
-            off_x = (sp // grid_n).float()
-            off_y = (sp % grid_n).float()
-            origins[:, 0] += ((off_x + 0.5) / grid_n - 0.5) * pose_span_x
-            origins[:, 1] += ((off_y + 0.5) / grid_n - 0.5) * pose_span_y
-            jitter_x = pose_span_x / (2.0 * grid_n)
-            jitter_y = pose_span_y / (2.0 * grid_n)
-        else:
-            jitter_x = 0.0 if self.evaluation else 0.5
-            jitter_y = 0.0 if self.evaluation else 0.5
-
-        self.env_origins[env_ids] = origins
-        base_pos = origins.clone()
-        base_pos[:, 2] += 0.78
-        if not self.evaluation:
-            base_pos[:, 0] += torch.empty(n, device=dev).uniform_(-jitter_x, jitter_x)
-            base_pos[:, 1] += torch.empty(n, device=dev).uniform_(-jitter_y, jitter_y)
-            yaw = torch.empty(n, device=dev).uniform_(-math.pi, math.pi)
-            rot_vec = torch.stack((torch.zeros_like(yaw), torch.zeros_like(yaw), yaw), dim=-1)
-            base_rot = so3_exp(rot_vec)
-            lin_vel = torch.stack(
-                (
-                    torch.empty(n, device=dev).uniform_(-0.5, 0.5),
-                    torch.empty(n, device=dev).uniform_(-0.3, 0.3),
-                    torch.empty(n, device=dev).uniform_(-0.2, 0.2),
-                ),
-                dim=-1,
-            )
-            ang_vel = torch.stack(
-                (
-                    torch.empty(n, device=dev).uniform_(-0.5, 0.5),
-                    torch.empty(n, device=dev).uniform_(-0.5, 0.5),
-                    torch.empty(n, device=dev).uniform_(-0.2, 0.2),
-                ),
-                dim=-1,
-            )
-            joint_vel = torch.empty(n, NUM_JOINTS, device=dev).uniform_(-1.0, 1.0)
-        else:
+            base_pos = torch.zeros(n, 3, device=dev)
+            base_pos[:, 2] = 0.78
             base_rot = torch.eye(3, device=dev).unsqueeze(0).expand(n, -1, -1)
+            base_quat = mat_to_quat(base_rot)
             lin_vel = torch.zeros(n, 3, device=dev)
-            ang_vel = torch.zeros(n, 3, device=dev)
+            ang_vel_w = torch.zeros(n, 3, device=dev)
+            joint_pos = self.default_q.unsqueeze(0).expand(n, -1).clone()
             joint_vel = torch.zeros(n, NUM_JOINTS, device=dev)
 
-        joint_pos = self.default_q.unsqueeze(0).expand(n, -1).clone()
         qpos = self.default_qpos[env_ids].clone()
-        qpos[:, self.base_qpos_indices] = torch.cat((base_pos, mat_to_quat(base_rot)), dim=-1)
+        qpos[:, self.base_qpos_indices] = torch.cat((base_pos, base_quat), dim=-1)
         qpos[:, self.joint_qpos_indices] = joint_pos
-        ang_vel_b = (base_rot.transpose(-1, -2) @ ang_vel.unsqueeze(-1)).squeeze(-1)
+        ang_vel_b = (base_rot.transpose(-1, -2) @ ang_vel_w.unsqueeze(-1)).squeeze(-1)
 
         self.robot.set_qpos(qpos, envs_idx=env_ids, zero_velocity=True)
         self.robot.set_dofs_velocity(torch.cat((lin_vel, ang_vel_b), dim=-1), self.base_dof_indices, envs_idx=env_ids)
@@ -567,9 +375,8 @@ class GenesisLocoSim:
         self.ep_ret[env_ids] = 0.0
         self.push_timer[env_ids] = 0.0
         self.next_push[env_ids] = self._sample_push_time(n)
-        self.cmd_dist[env_ids] = 0.0
-        self.start_xy[env_ids] = base_pos[:, :2]
-        self._resample_commands(env_ids)
+        self._cmd_state[env_ids] = sample_cmd_state(n, dev, self.command_cfg)
+        self._update_observed_commands()
 
     def _apply_pushes(self) -> None:
         if self.evaluation:
@@ -601,10 +408,10 @@ class GenesisLocoSim:
 
         s = self.flat_state()
         cmd = self.command()
+        cmd_state = self.cmd_state()
         xi = self.xi()
         a_prev = self.a_prev.clone()
         ep_step = self.ep_len.clone()
-        self.cmd_dist += cmd[:, :2].norm(dim=-1) * self.dt
 
         target = self.default_q + self.action_scale * action_mj
         prev_target = self.prev_target
@@ -628,7 +435,7 @@ class GenesisLocoSim:
                     f"[sim_genesis] Recovered {int(err_ids.numel())}/{self.N} env(s) from Genesis non-finite contact.",
                     flush=True,
                 )
-                self.reset_envs(err_ids, record_sgs=False)
+                self.reset_envs(err_ids)
                 self.robot.control_dofs_position(sub_target, self.joint_dof_indices)
                 self.scene.step()
             net_forces = self.robot.get_links_net_contact_force()
@@ -640,28 +447,22 @@ class GenesisLocoSim:
         c1 = self.foot_contact()
         f1 = self.foot_forces()
 
-        # Terminations: bad orientation, NaN state, Genesis per-env errno, extra terrain terminations (hole margin / lava)
         err_mask = self._error_envs_mask()
         nan_state = (~torch.isfinite(s1).all(dim=-1)) | err_mask | err_term
         if nan_state.any():
             s1 = torch.nan_to_num(s1, nan=0.0, posinf=0.0, neginf=0.0)
         state_next = unflatten_state(s1)
         bad_orientation = state_next[1][..., 2, 2] < math.cos(self.term_angle)
-        term = bad_orientation | nan_state
-        if self.extra_termination is not None:
-            term = term | self.extra_termination(state_next)
+        low_height = state_next[0][..., 2] < self.term_height
+        term = bad_orientation | low_height | nan_state
 
         self.ep_len += 1
         timeout = self.ep_len >= self.max_episode_steps
         done = term | timeout
 
-        # Update commands & timers
         self.push_timer += self.dt
-        self.cmd_time_left -= self.dt
-        resample_ids = (self.cmd_time_left <= 0.0).nonzero(as_tuple=False).squeeze(-1)
-        if resample_ids.numel() > 0:
-            self._resample_commands(resample_ids)
-        self._update_heading_commands()
+        self._cmd_state = tick_cmd_state(self._cmd_state, self.dt, self.command_cfg)
+        self._update_observed_commands()
 
         out: dict[str, torch.Tensor] = {
             "s": s,
@@ -671,6 +472,7 @@ class GenesisLocoSim:
             "c1": c1,
             "f1": f1,
             "cmd": cmd,
+            "cmd_state": cmd_state,
             "xi": xi,
             "term": term.clone(),
             "done": done.clone(),
@@ -681,11 +483,9 @@ class GenesisLocoSim:
         done_ids = done.nonzero(as_tuple=False).squeeze(-1)
         if done_ids.numel() > 0:
             out["ep_len"] = self.ep_len[done_ids].float().clone()
-            out["ep_level"] = self.terrain_levels[done_ids].clone()
-            out["ep_type"] = self.col_type[self.terrain_types[done_ids]].clone()
             out["ep_ids"] = done_ids
             if not self.evaluation:
-                self.reset_envs(done_ids, record_sgs=True)
+                self.reset_envs(done_ids)
 
         self._apply_pushes()
         return out

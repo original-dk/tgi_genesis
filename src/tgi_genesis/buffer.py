@@ -6,6 +6,8 @@ import torch
 
 from .g1 import NUM_FEET, NUM_JOINTS, STATE_DIM, XI_DIM
 
+CMD_STATE_DIM = 8  # [raw_vx, raw_vy, raw_wz, heading_target, is_heading, is_standing, is_turning, time_left]
+
 BUFFER_FIELDS = {
     "s": (STATE_DIM, torch.float32),
     "s1": (STATE_DIM, torch.float32),
@@ -13,6 +15,7 @@ BUFFER_FIELDS = {
     "a_prev": (NUM_JOINTS, torch.float32),
     "c1": (NUM_FEET, torch.float32),
     "cmd": (3, torch.float32),
+    "cmd_state": (CMD_STATE_DIM, torch.float32),
     "xi": (XI_DIM, torch.float32),
     "ep_step": ((), torch.int32),
     "done": ((), torch.bool),
@@ -21,22 +24,11 @@ BUFFER_FIELDS = {
 
 
 class ReplayBuffer:
-    def __init__(
-        self, capacity: int, num_envs: int, device: str | torch.device, *,
-        hurdle_replay: str = "off", seed: int = 0,
-    ):
+    def __init__(self, capacity: int, num_envs: int, device: str | torch.device):
         self.capacity = capacity
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.fields = dict(BUFFER_FIELDS)
-        if hurdle_replay not in {"off", "observe", "balanced"}:
-            raise ValueError(f"Unknown hurdle replay mode: {hurdle_replay}")
-        self.hurdle_replay = hurdle_replay
-        if hurdle_replay != "off":
-            self.fields["hurdle_bucket"] = ((), torch.uint8)
-            self.hurdle_counts = torch.zeros(5, dtype=torch.long, device=self.device)
-        if hurdle_replay == "balanced":
-            self.hurdle_rng = torch.Generator(device=self.device).manual_seed(seed)
         self.data: dict[str, torch.Tensor] = {}
         for name, (shape, dtype) in self.fields.items():
             full_shape = (capacity, num_envs) + ((shape,) if isinstance(shape, int) else shape)
@@ -49,10 +41,6 @@ class ReplayBuffer:
     def add(self, transition: dict[str, torch.Tensor]) -> None:
         for name in self.fields:
             self.data[name][self.ptr] = transition[name]
-        if self.hurdle_replay != "off":
-            labels = transition["hurdle_bucket"]
-            self.hurdle_counts[0] += (labels % 2 == 1).sum()
-            self.hurdle_counts[1] += ((labels > 0) & (labels % 2 == 0)).sum()
         self.row_stamp[self.ptr] = self.num_added
         self.num_added += 1
         self.ptr = (self.ptr + 1) % self.capacity
@@ -68,13 +56,18 @@ class ReplayBuffer:
         window_length: int,
         keys: tuple[str, ...] = ("s", "s1", "a", "a_prev", "xi", "c1", "done", "f1"),
         recent: int | None = None,
+        env_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Sample ``window_length``-step windows; returns dict of (B, k, ...) tensors and validity mask (B, k)."""
         max_start = self.size - window_length + 1
         lo = max(0, self.size - recent) if recent is not None else 0
         lo = min(lo, max_start - 1)
         start_ages = torch.randint(lo, max_start, (batch_size,), device=self.device)
-        env_idx = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
+        if env_ids is not None:
+            pick = torch.randint(0, env_ids.shape[0], (batch_size,), device=self.device)
+            env_idx = env_ids[pick]
+        else:
+            env_idx = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
         rows = self._row(start_ages.unsqueeze(-1) + torch.arange(window_length, device=self.device))
         envs = env_idx.unsqueeze(-1).expand_as(rows)
         out = {key: self.data[key][rows, envs] for key in keys}
@@ -88,19 +81,13 @@ class ReplayBuffer:
     def sample_starts(
         self,
         batch_size: int,
-        history_length: int = 2,
-        keys: tuple[str, ...] = ("s", "a_prev", "xi", "cmd", "c1"),
+        history_length: int = 10,
+        keys: tuple[str, ...] = ("s", "a_prev", "xi", "cmd", "cmd_state", "c1"),
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Sample imagination start points plus their short history (oldest first)."""
         ages = torch.randint(0, self.size, (batch_size,), device=self.device)
         env_idx = torch.randint(0, self.num_envs, (batch_size,), device=self.device)
-        if self.hurdle_replay == "balanced":
-            self._balance_hurdle_starts(ages, env_idx)
         row = self._row(ages)
-        if self.hurdle_replay != "off":
-            labels = self.data["hurdle_bucket"][row, env_idx]
-            self.hurdle_counts[2] += (labels % 2 == 1).sum()
-            self.hurdle_counts[3] += ((labels > 0) & (labels % 2 == 0)).sum()
         ep_step = self.data["ep_step"][row, env_idx].long()
         back = torch.arange(history_length - 1, -1, -1, device=self.device)
         back = torch.minimum(back.unsqueeze(0), ep_step.unsqueeze(-1))
@@ -110,40 +97,3 @@ class ReplayBuffer:
         start = {k: self.data[k][row, env_idx] for k in keys}
         history = {k: self.data[k][hist_rows, hist_envs] for k in ("s", "a_prev", "xi", "cmd", "c1")}
         return start, history
-
-    def _balance_hurdle_starts(self, ages: torch.Tensor, envs: torch.Tensor) -> None:
-        """Swap surplus starts for the other width in the same height/distance group."""
-        label_grid = self.data["hurdle_bucket"]
-        labels = label_grid[self._row(ages), envs].long()
-        order = labels.argsort(stable=True)
-        labels = labels[order]
-        partner = torch.where(labels % 2 == 1, labels + 1, (labels - 1).clamp_min(0))
-        counts = torch.bincount(labels, minlength=256)
-        rank = torch.arange(ages.numel(), device=self.device) - (counts.cumsum(0) - counts)[labels]
-        surplus = (counts[labels] - counts[partner]) // 2
-
-        pool_shape = (8 * ages.numel(),)
-        draw = {"device": self.device, "generator": self.hurdle_rng}
-        pool_ages = torch.randint(self.size, pool_shape, **draw)
-        pool_envs = torch.randint(self.num_envs, pool_shape, **draw)
-        pool_labels = label_grid[self._row(pool_ages), pool_envs].long()
-        pool_counts = torch.bincount(pool_labels, minlength=256)
-        replace = (labels > 0) & (rank < surplus) & (pool_counts[partner] > 0)
-        targets = partner[replace]
-        offsets = pool_counts.cumsum(0) - pool_counts
-        draws = (torch.rand(targets.shape, **draw) * pool_counts[targets]).long()
-        source = pool_labels.argsort(stable=True)[offsets[targets] + draws]
-        slots = order[replace]
-        ages[slots], envs[slots] = pool_ages[source], pool_envs[source]
-        self.hurdle_counts[4] += slots.numel()
-
-    def take_hurdle_metrics(self) -> dict[str, int]:
-        if self.hurdle_replay == "off":
-            return {}
-        keys = (
-            "hurdle_thin_frames", "hurdle_thick_frames",
-            "hurdle_thin_starts", "hurdle_thick_starts", "hurdle_rebalanced_starts",
-        )
-        counts = self.hurdle_counts.tolist()
-        self.hurdle_counts.zero_()
-        return dict(zip(keys, counts, strict=True))

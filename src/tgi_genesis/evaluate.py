@@ -10,7 +10,7 @@ import torch
 
 from .config import load_config
 from .foot_pred import FootholdPredictor
-from .g1 import EXTRA_OBS_DIM, FOOTHOLD_SCAN_DIM, PROPRIO_DIM
+from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import MDP, RewardConfig, bootstrap_footholds
@@ -23,12 +23,11 @@ from .terrain_gen import generate_single_terrain
 def _load_models(ckpt: dict, device: torch.device) -> tuple[Policy, FootholdPredictor, bool]:
     saved_cfg = ckpt["config"]
     pi_sd = ckpt.get("policy_ema") or ckpt["policy"]
-    extra_dim = EXTRA_OBS_DIM if saved_cfg["policy"].get("corridor_scan", False) else FOOTHOLD_SCAN_DIM
     policy = Policy(
         obs_dim=PROPRIO_DIM,
         history_length=1,
         hidden_dims=tuple(saved_cfg["policy"]["hidden"]),
-        extra_dim=extra_dim,
+        extra_dim=EXTRA_OBS_DIM,
     ).to(device)
     policy.load_state_dict(pi_sd)
     policy.eval()
@@ -84,6 +83,7 @@ def evaluate_checkpoint(
         policy, fpm, use_fpm = _load_models(ckpt, dev)
 
         falls = torch.zeros(num_envs, dtype=torch.bool, device=dev)
+        lin_err_sum = torch.zeros(num_envs, device=dev)
         for _ in range(num_steps):
             state = sim.state()
             cmd = sim.command()
@@ -94,29 +94,15 @@ def evaluate_checkpoint(
             action_mj = mdp.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
             tr = sim.step(action_mj)
             falls |= tr["term"]
+            v_yaw = (state[1][:, :2, :2].transpose(-1, -2) @ state[2][:, :2, None]).squeeze(-1)
+            lin_err_sum += (v_yaw - cmd[:, :2]).norm(dim=-1)
 
-        dist = (sim.robot.get_pos()[:, :2] - sim.start_xy).norm(dim=-1)
-        cmd_dist = sim.cmd_dist.clamp(min=1e-6)
-        dist_ratio = (dist / cmd_dist).clamp(max=1.0)
-        success = (~falls) & ((dist_ratio >= 0.7) | (sim.cmd_dist < 1.0))
-
-        results: dict[str, dict[str, float]] = {}
-        env_types = sim.col_type[sim.terrain_types]
-        for type_idx, name in enumerate(sim.terrain_names):
-            mask = env_types == type_idx
-            if not mask.any():
-                continue
-            results[name] = {
-                "episodes": int(mask.sum()),
-                "success_rate": float(success[mask].float().mean()),
-                "fall_rate": float(falls[mask].float().mean()),
-                "mean_dist_ratio": float(dist_ratio[mask].mean()),
+        results: dict[str, dict[str, float]] = {
+            "flat": {
+                "episodes": num_envs,
+                "fall_rate": float(falls.float().mean()),
+                "mean_vel_err": float((lin_err_sum / max(num_steps, 1)).mean()),
             }
-        results["overall"] = {
-            "episodes": num_envs,
-            "success_rate": float(success.float().mean()),
-            "fall_rate": float(falls.float().mean()),
-            "mean_dist_ratio": float(dist_ratio.mean()),
         }
         return results
     finally:

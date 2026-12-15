@@ -99,11 +99,14 @@ class Policy(nn.Module):
 
 
 class Critic(nn.Module):
-    """Privileged state-value network with built-in RunningNorm."""
+    """Privileged InstantAMP state-value network: LayerNorm + SiLU + zero-init output head + RunningNorm."""
 
-    def __init__(self, input_dim: int, hidden_dims: tuple[int, ...] | list[int] = (512, 256)):
+    def __init__(self, input_dim: int, hidden_dims: tuple[int, ...] | list[int] = (512, 512, 256)):
         super().__init__()
-        self.network = mlp(input_dim, list(hidden_dims), 1)
+        self.network = mlp(input_dim, list(hidden_dims), 1, activation=nn.SiLU, layer_norm=True)
+        with torch.no_grad():
+            self.network[-1].weight.zero_()
+            self.network[-1].bias.zero_()
         self.norm = RunningNorm(input_dim)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
