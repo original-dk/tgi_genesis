@@ -202,6 +202,85 @@ class G1Kinematics:
             axes[joint_index], origins[joint_index] = last[2], last[1]
         return torch.stack(axes, dim=-2), torch.stack(origins, dim=-2)
 
+    def forward_poses(
+        self,
+        base_pos_w: torch.Tensor,
+        base_rot_mat_w: torch.Tensor,
+        joint_pos: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Pose-only FK (no velocities/cross products): returns ``(site_pos, body_rot, body_pos)``."""
+        cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        site_pos_out: list[torch.Tensor] = []
+        body_rot_out: list[torch.Tensor] = []
+        body_pos_out: list[torch.Tensor] = []
+
+        for target_idx, ((_, local_offset), chain) in enumerate(zip(self.targets, self.chains)):
+            rot_b, pos_b = base_rot_mat_w, base_pos_w
+            for b in chain:
+                if b in cache:
+                    rot_b, pos_b = cache[b]
+                    continue
+                pos_b = pos_b + mv3(rot_b, self.body_pos[b])
+                rot_b = mm3(rot_b, self.body_rot[b])
+                if b in self.body_joint:
+                    k, axis = self.body_joint[b]
+                    rot_b = mm3(rot_b, axis_angle_to_mat(axis, joint_pos[..., k]))
+                cache[b] = (rot_b, pos_b)
+
+            world_pos = pos_b + mv3(rot_b, local_offset)
+            if target_idx < self.num_sites:
+                site_pos_out.append(world_pos)
+            else:
+                body_rot_out.append(rot_b)
+                body_pos_out.append(world_pos)
+
+        return (
+            torch.stack(site_pos_out, dim=-2),
+            torch.stack(body_rot_out, dim=-3),
+            torch.stack(body_pos_out, dim=-2),
+        )
+
+    def foot_velocities(
+        self,
+        base_pos_w: torch.Tensor,
+        base_rot_mat_w: torch.Tensor,
+        base_lin_vel_w: torch.Tensor,
+        base_ang_vel_w: torch.Tensor,
+        joint_pos: torch.Tensor,
+        joint_vel: torch.Tensor,
+    ) -> torch.Tensor:
+        """World linear velocities ``(..., num_sites, 3)`` of foot sites only (for batched foot_slip)."""
+        cache: dict[int, tuple[torch.Tensor, torch.Tensor, list[torch.Tensor], list[torch.Tensor], list[int]]] = {}
+        site_vel_out: list[torch.Tensor] = []
+
+        for (_, local_offset), chain in zip(self.targets[: self.num_sites], self.chains[: self.num_sites]):
+            rot_b, pos_b = base_rot_mat_w, base_pos_w
+            axes_w: list[torch.Tensor] = []
+            origins: list[torch.Tensor] = []
+            joints: list[int] = []
+            for b in chain:
+                if b in cache:
+                    rot_b, pos_b, axes_w, origins, joints = cache[b]
+                    continue
+                pos_b = pos_b + mv3(rot_b, self.body_pos[b])
+                rot_b = mm3(rot_b, self.body_rot[b])
+                axes_w, origins, joints = list(axes_w), list(origins), list(joints)
+                if b in self.body_joint:
+                    k, axis = self.body_joint[b]
+                    axes_w.append(mv3(rot_b, axis))
+                    origins.append(pos_b)
+                    joints.append(k)
+                    rot_b = mm3(rot_b, axis_angle_to_mat(axis, joint_pos[..., k]))
+                cache[b] = (rot_b, pos_b, axes_w, origins, joints)
+
+            world_pos = pos_b + mv3(rot_b, local_offset)
+            vel = base_lin_vel_w + torch.cross(base_ang_vel_w, world_pos - base_pos_w, dim=-1)
+            for axis_w, origin_w, k in zip(axes_w, origins, joints):
+                vel = vel + joint_vel[..., k : k + 1] * torch.cross(axis_w, world_pos - origin_w, dim=-1)
+            site_vel_out.append(vel)
+
+        return torch.stack(site_vel_out, dim=-2)
+
     def forward(
         self,
         base_pos_w: torch.Tensor,

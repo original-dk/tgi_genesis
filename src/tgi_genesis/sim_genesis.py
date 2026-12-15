@@ -372,7 +372,6 @@ class GenesisLocoSim:
         self.a_prev[env_ids] = 0.0
         self.prev_target[env_ids] = joint_pos
         self.ep_len[env_ids] = 0
-        self.ep_ret[env_ids] = 0.0
         self.push_timer[env_ids] = 0.0
         self.next_push[env_ids] = self._sample_push_time(n)
         self._cmd_state[env_ids] = sample_cmd_state(n, dev, self.command_cfg)

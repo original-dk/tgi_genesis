@@ -155,6 +155,15 @@ def test_semi_implicit_world_model_roundtrip_and_flat_short_circuit():
         s0[5] + 0.1,
     )
 
+    # Split pose-only FK + batched foot_velocities must match full kin.forward bit-for-bit
+    fp_full, fv_full, rot_full, pos_full = kin.forward(*s0)
+    fp_pose, rot_pose, pos_pose = kin.forward_poses(s0[0], s0[1], s0[4])
+    fv_only = kin.foot_velocities(*s0)
+    torch.testing.assert_close(fp_pose, fp_full, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(rot_pose, rot_full, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(pos_pose, pos_full, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(fv_only, fv_full, atol=1e-6, rtol=0.0)
+
     # Flat short-circuit must match full HeightMap queries bit-for-bit on flat ground
     ctx_f, ctx_s = mdp_fast.context(s0), mdp_slow.context(s0)
     torch.testing.assert_close(ctx_f["tf"], ctx_s["tf"], atol=1e-6, rtol=0.0)

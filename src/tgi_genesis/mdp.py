@@ -123,6 +123,13 @@ def tick_cmd_state(cmd_state: torch.Tensor, dt: float, cfg: CommandConfig | None
     return torch.where((next_t <= 0.0).unsqueeze(-1), fresh, updated)
 
 
+def tick_cmd_state_pre(cmd_state: torch.Tensor, fresh_cmd_state: torch.Tensor, dt: float) -> torch.Tensor:
+    """Zero-RNG branchless tick using a pre-drawn ``fresh_cmd_state`` (exact whenever ``horizon * dt < resample_lo``)."""
+    next_t = cmd_state[..., 7] - dt
+    updated = torch.cat((cmd_state[..., :7], next_t.unsqueeze(-1)), dim=-1)
+    return torch.where((next_t <= 0.0).unsqueeze(-1), fresh_cmd_state, updated)
+
+
 def unflatten_state(flat: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return (
         flat[..., 0:3],
@@ -348,6 +355,30 @@ class MDP:
             CORRIDOR_POINTS, device=device, dtype=torch.float32
         )
         self.corr_l_unit = torch.tensor((-1.0, 0.0, 1.0), device=device)
+        self._bootstrap_fh = torch.tensor(BOOTSTRAP_FOOTHOLDS, dtype=torch.float32, device=device).unsqueeze(0)
+
+    def bootstrap_footholds(self, batch_size: int) -> torch.Tensor:
+        return self._bootstrap_fh.expand(batch_size, 2, 2)
+
+    def context_pose(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor]:
+        """Pose-only context (skips foot velocity cross products during imagination rollout)."""
+        base_pos_w, base_rot_mat_w, _, _, joint_pos, _ = state
+        foot_pos_w, body_rot_w, body_pos_w = self.kin.forward_poses(base_pos_w, base_rot_mat_w, joint_pos)
+        foot_rot_w = body_rot_w[..., 1:3, :, :]
+        tf, clear, _, _ = self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, foot_rot_w)
+
+        g = self.terrain.foot_grid
+        sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * g[:, 0] + foot_rot_w[..., 2, 1:2] * g[:, 1]
+        return {
+            "fp": foot_pos_w,
+            "rot": body_rot_w,
+            "tf": tf,
+            "clear": clear,
+            "hb": tf[..., 0],
+            "torso_p": body_pos_w[..., 0, :],
+            "torso_R": body_rot_w[..., 0, :, :],
+            "sole_min_z": sole_z.gather(-1, sole_z.detach().argmin(-1, keepdim=True)).squeeze(-1),
+        }
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -370,8 +401,8 @@ class MDP:
         }
 
     def wm_terrain(self, state: tuple[torch.Tensor, ...]) -> torch.Tensor:
-        base_pos_w, base_rot_mat_w = state[0], state[1]
-        foot_pos_w, _, body_rot_w, _ = self.kin.forward(*state)
+        base_pos_w, base_rot_mat_w, _, _, joint_pos, _ = state
+        foot_pos_w, body_rot_w, _ = self.kin.forward_poses(base_pos_w, base_rot_mat_w, joint_pos)
         return self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, body_rot_w[..., 1:3, :, :])[0]
 
     def proprio(

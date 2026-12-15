@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import nn
 
@@ -10,11 +12,10 @@ from .g1 import NUM_JOINTS, XY_DRIFT, Z_DRIFT
 from .mdp import (
     MDP,
     CommandConfig,
-    bootstrap_footholds,
     eval_command,
     normalize_xi,
     sample_cmd_state,
-    tick_cmd_state,
+    tick_cmd_state_pre,
     unflatten_state,
 )
 from .timing import TrainingTimer
@@ -67,21 +68,29 @@ class TrainingUpdates:
         self.device = torch.device(config.device)
         self.timer = TrainingTimer(config.profile_speed, self.device)
         self.err_floor = torch.tensor(ERR_FLOOR, device=self.device)
+        self.imag_unroll = math.gcd(int(config.policy["horizon"]), 4)
 
         self.gn_ema = 0.0
         self.nonfinite_pi = 0
         self.last_amp_r_style = torch.zeros((), device=self.device)
         self.last_gn_gated = 0.0
 
+        self.amp_frame_fn = self.mdp.amp_frame
+        self.foot_vel_fn = self.mdp.kin.foot_velocities
+        self.critic_fn = self.critic
+
         if self.device.type == "cuda":
+            opts = {"triton.cudagraphs": False}
             if config.compile_world_model:
-                self.compute_wm_loss = torch.compile(self.compute_wm_loss, options={"triton.cudagraphs": False})
+                self.compute_wm_loss = torch.compile(self.compute_wm_loss, options=opts)
             if config.compile_policy:
-                self.imagine_step = torch.compile(self.imagine_step, options={"triton.cudagraphs": False})
-                self.reward_and_termination = torch.compile(
-                    self.reward_and_termination, options={"triton.cudagraphs": False}
-                )
-                self.critic_features = torch.compile(self.critic_features, options={"triton.cudagraphs": False})
+                self.imagine_chunk = torch.compile(self.imagine_chunk, options=opts)
+                self.reward_and_termination = torch.compile(self.reward_and_termination, options=opts)
+                self.critic_features = torch.compile(self.critic_features, options=opts)
+                self.amp_frame_fn = torch.compile(self.mdp.amp_frame, options=opts)
+                self.foot_vel_fn = torch.compile(self.mdp.kin.foot_velocities, options=opts)
+                self.critic_fn = torch.compile(self.critic, options=opts)
+                self._critic_mb_loss = torch.compile(self._critic_mb_loss, options=opts)
 
     def compute_wm_loss(
         self,
@@ -164,48 +173,84 @@ class TrainingUpdates:
             )
             wt = (windows["mask"][:, -1] > 0.5).float()
             with torch.no_grad():
-                feats = self.mdp.amp_frame(unflatten_state(windows["s"]))
+                feats = self.amp_frame_fn(unflatten_state(windows["s"]))
             cond = command_to_amp_cond(windows["cmd"][:, -1], float(cfg.jog_lo), float(cfg.jog_hi))
             out = self.amp_trainer.update_step(feats, wt, cond)
         self.timer.record("amp")
         return out
 
-    def imagine_step(
+    def imagine_chunk(
         self,
         state: tuple[torch.Tensor, ...],
-        ctx: dict,
+        tf: torch.Tensor,
         obs: torch.Tensor,
         extra: torch.Tensor,
         a_prev: torch.Tensor,
         cmd_state: torch.Tensor,
+        cmd: torch.Tensor,
+        fresh_cmd_state: torch.Tensor,
         xi: torch.Tensor,
         xi_n: torch.Tensor,
         xy_d: torch.Tensor,
         z_d: torch.Tensor,
         use_fpm: bool,
     ):
-        action_isaac = self.pi(obs.unsqueeze(1), extra)
-        action_mj = self.mdp.jmap.to_mj(action_isaac)
-        next_state, logits = self.wm.step(
-            state,
-            ctx["tf"],
-            self.mdp.joint_target(action_mj),
-            self.mdp.joint_target(a_prev),
-            xi_n,
-            self.dt,
-        )
-        next_ctx = self.mdp.context(next_state)
-        next_cmd_state = tick_cmd_state(cmd_state, self.dt, self.cmd_cfg)
-        next_cmd = eval_command(next_cmd_state, next_state[1], self.cmd_cfg)
-        next_obs = self.mdp.proprio(next_state, action_mj, next_cmd, xi)
-        with torch.no_grad():
-            footholds = (
-                self.fpm(self.mdp.system_state(next_state, next_cmd).detach())
-                if use_fpm
-                else bootstrap_footholds(obs.shape[0], self.device)
+        """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
+        s_list, tf_list, fp_list, hb_list = [], [], [], []
+        c_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], []
+        for _ in range(self.imag_unroll):
+            ap_list.append(a_prev)
+            cs_list.append(cmd)
+            action_isaac = self.pi(obs.unsqueeze(1), extra)
+            action_mj = self.mdp.jmap.to_mj(action_isaac)
+            state, logits = self.wm.step(
+                state,
+                tf,
+                self.mdp.joint_target(action_mj),
+                self.mdp.joint_target(a_prev),
+                xi_n,
+                self.dt,
             )
-        next_extra = self.mdp.perceive(next_state, next_ctx, footholds, xy_d, z_d, command=next_cmd)
-        return next_state, next_ctx, torch.sigmoid(logits), action_mj, next_cmd_state, next_cmd, next_obs, next_extra
+            ctx = self.mdp.context_pose(state)
+            tf = ctx["tf"]
+            cmd_state = tick_cmd_state_pre(cmd_state, fresh_cmd_state, self.dt)
+            cmd = eval_command(cmd_state, state[1], self.cmd_cfg)
+            obs = self.mdp.proprio(state, action_mj, cmd, xi)
+            with torch.no_grad():
+                footholds = (
+                    self.fpm(self.mdp.system_state(state, cmd).detach())
+                    if use_fpm
+                    else self.mdp.bootstrap_footholds(obs.shape[0])
+                )
+            extra = self.mdp.perceive(state, ctx, footholds, xy_d, z_d, command=cmd)
+            a_prev = action_mj
+            s_list.append(state)
+            tf_list.append(tf)
+            fp_list.append(ctx["fp"])
+            hb_list.append(ctx["hb"])
+            c_list.append(torch.sigmoid(logits))
+            a_list.append(action_mj)
+            cn_list.append(cmd)
+
+        s_stack = tuple(torch.stack([st[i] for st in s_list], dim=0) for i in range(6))
+        return (
+            state,
+            tf,
+            obs,
+            extra,
+            a_prev,
+            cmd_state,
+            cmd,
+            s_stack,
+            torch.stack(tf_list, dim=0),
+            torch.stack(fp_list, dim=0),
+            torch.stack(hb_list, dim=0),
+            torch.stack(c_list, dim=0),
+            torch.stack(a_list, dim=0),
+            torch.stack(ap_list, dim=0),
+            torch.stack(cs_list, dim=0),
+            torch.stack(cn_list, dim=0),
+        )
 
     def reward_and_termination(self, state, prev_state, ctx, contact, action, last_action, cmd):
         return (
@@ -214,7 +259,10 @@ class TrainingUpdates:
         )
 
     def critic_features(self, state, contact, cmd, xi_n, ctx=None):
-        return self.mdp.critic_features(state, self.mdp.context(state) if ctx is None else ctx, contact, cmd, xi_n)
+        return self.mdp.critic_features(state, self.mdp.context_pose(state) if ctx is None else ctx, contact, cmd, xi_n)
+
+    def _critic_mb_loss(self, xb: torch.Tensor, yb: torch.Tensor, wb: torch.Tensor) -> torch.Tensor:
+        return (wb * (self.critic(xb) - yb) ** 2).sum() / wb.sum().clamp(min=1.0)
 
     def update_policy(
         self, use_fpm: bool, *, amp_ramp: float = 0.0, first_pi: bool = False
@@ -236,54 +284,87 @@ class TrainingUpdates:
         if cmd_fresh > 0.0:
             fresh_mask = torch.rand(batch_size, 1, device=dev) < cmd_fresh
             cmd_state = torch.where(fresh_mask, sample_cmd_state(batch_size, dev, self.cmd_cfg), cmd_state)
+        fresh_cmd_state = sample_cmd_state(batch_size, dev, self.cmd_cfg)
         cmd = eval_command(cmd_state, state[1], self.cmd_cfg)
         xi_n = normalize_xi(xi)
         xy_d = (2.0 * torch.rand(batch_size, 2, device=dev) - 1.0) * XY_DRIFT
         z_d = (2.0 * torch.rand(batch_size, device=dev) - 1.0) * Z_DRIFT
-        ctx = self.mdp.context(state)
+        ctx0 = self.mdp.context_pose(state)
+        tf = ctx0["tf"]
 
         with torch.no_grad():
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
             c0 = hist["c1"][:, -2]
-            fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(batch_size, dev)
-            extra = self.mdp.perceive(state, ctx, fh, xy_d, z_d, command=cmd)
-            win0 = self.mdp.amp_frame(unflatten_state(hist["s"][:, -F:]))
+            fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else self.mdp.bootstrap_footholds(batch_size)
+            extra = self.mdp.perceive(state, ctx0, fh, xy_d, z_d, command=cmd)
+            win0 = self.amp_frame_fn(unflatten_state(hist["s"][:, -F:]))
 
         set_requires_grad(self.wm, self.critic, self.fpm, enabled=False)
-        state0, ctx0, cmd0 = state, ctx, cmd
-        states, ctxs, contacts, actions, prev_actions, cmds_seen, cmds_next = [], [], [], [], [], [], []
+        state0, cmd0 = state, cmd
+        s_chunks = [[] for _ in range(6)]
+        tf_chunks, fp_chunks, hb_chunks = [], [], []
+        c_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], []
         self.timer.record("pi_setup")
 
-        for _ in range(horizon):
-            prev_actions.append(a_prev)
-            cmds_seen.append(cmd)
-            state, ctx, contact, a_prev, cmd_state, cmd, obs, extra = self.imagine_step(
-                state, ctx, obs, extra, a_prev, cmd_state, xi, xi_n, xy_d, z_d, use_fpm
+        n_chunks = horizon // self.imag_unroll
+        for _ in range(n_chunks):
+            (
+                state,
+                tf,
+                obs,
+                extra,
+                a_prev,
+                cmd_state,
+                cmd,
+                s_st,
+                tf_st,
+                fp_st,
+                hb_st,
+                c_st,
+                a_st,
+                ap_st,
+                cs_st,
+                cn_st,
+            ) = self.imagine_chunk(
+                state, tf, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm
             )
-            states.append(state)
-            ctxs.append(ctx)
-            contacts.append(contact)
-            actions.append(a_prev)
-            cmds_next.append(cmd)
+            for i in range(6):
+                s_chunks[i].append(s_st[i])
+            tf_chunks.append(tf_st)
+            fp_chunks.append(fp_st)
+            hb_chunks.append(hb_st)
+            c_chunks.append(c_st)
+            a_chunks.append(a_st)
+            ap_chunks.append(ap_st)
+            cs_chunks.append(cs_st)
+            cn_chunks.append(cn_st)
         self.timer.record("pi_rollout")
 
-        def flat(xs):
-            return torch.stack(xs).flatten(0, 1)
+        s_h = tuple(torch.cat(s_chunks[i], dim=0) for i in range(6))  # each (H, B, ...)
+        s_prev_h = tuple(torch.cat((state0[i].unsqueeze(0), s_h[i][:-1]), dim=0) for i in range(6))
+        s_all = tuple(x.flatten(0, 1) for x in s_h)
+        s_prev_all = tuple(x.flatten(0, 1) for x in s_prev_h)
+        tf_h = torch.cat(tf_chunks, dim=0)
+        fp_h = torch.cat(fp_chunks, dim=0)
+        hb_h = torch.cat(hb_chunks, dim=0)
+        c_h = torch.cat(c_chunks, dim=0)
+        a_h = torch.cat(a_chunks, dim=0)
+        ap_h = torch.cat(ap_chunks, dim=0)
+        cs_h = torch.cat(cs_chunks, dim=0)
+        cn_h = torch.cat(cn_chunks, dim=0)
 
-        prev_states = [state0] + states[:-1]
-        s_all = tuple(flat([st[i] for st in states]) for i in range(6))
-        s_prev_all = tuple(flat([st[i] for st in prev_states]) for i in range(6))
-        ctx_all = {k: flat([kt[k] for kt in ctxs]) for k in ctxs[0]}
-        cmd_all = flat(cmds_seen)
+        fv_all = self.foot_vel_fn(*s_all)
+        ctx_all = {"tf": tf_h.flatten(0, 1), "fp": fp_h.flatten(0, 1), "hb": hb_h.flatten(0, 1), "fv": fv_all}
+        cmd_all = cs_h.flatten(0, 1)
         rewards, dones = self.reward_and_termination(
-            s_all, s_prev_all, ctx_all, flat(contacts), flat(actions), flat(prev_actions), cmd_all
+            s_all, s_prev_all, ctx_all, c_h.flatten(0, 1), a_h.flatten(0, 1), ap_h.flatten(0, 1), cmd_all
         )
         rewards = rewards.view(horizon, batch_size)
         dones = dones.view(horizon, batch_size)
 
         lerp = float(acfg.lerp)
         if amp_ramp > 0.0:
-            imag_frames = self.mdp.amp_frame(s_all).view(horizon, batch_size, -1).transpose(0, 1)  # (B, H, 76)
+            imag_frames = self.amp_frame_fn(s_all).view(horizon, batch_size, -1).transpose(0, 1)  # (B, H, 76)
             seq = torch.cat((win0, imag_frames), dim=1)  # (B, F + H, 76)
             idx = torch.arange(1, horizon + 1, device=dev)[:, None] + torch.arange(F, device=dev)[None, :]
             wins = seq[:, idx]  # (B, H, F, 76)
@@ -310,7 +391,8 @@ class TrainingUpdates:
         mean_imagined_reward = (alive_before * rewards).detach().sum(0) / horizon / self.dt
         disc = gamma ** torch.arange(horizon, device=dev, dtype=torch.float32).unsqueeze(-1)
         G = (disc * alive_before * rewards).sum(dim=0)
-        v_end = self.critic(self.critic_features(states[-1], contacts[-1], cmds_next[-1], xi_n, ctxs[-1]))
+        ctx_end = {"tf": tf_h[-1], "fp": fp_h[-1]}
+        v_end = self.critic_fn(self.critic_features(state, c_h[-1], cn_h[-1], xi_n, ctx_end))
         G = G + (gamma**horizon) * final_survival * v_end
         loss = -G.mean()
 
@@ -344,40 +426,46 @@ class TrainingUpdates:
         set_requires_grad(self.wm, self.critic, self.fpm, enabled=True)
         self.timer.record("pi_backward")
 
-        # Critic TD(lambda) fit weighted by alive_before (exact InstantAMP critic.py)
+        # Critic TD(lambda) fit weighted by alive_before (compiled + rollout-axis minibatching)
         rews_d, dones_d = rewards.detach(), dones.detach()
         with torch.no_grad():
-            def stack0(x0, xs):
-                return torch.cat((x0.unsqueeze(0), torch.stack(xs)), dim=0).flatten(0, 1)
-
-            s_c = tuple(stack0(state0[i], [st[i].detach() for st in states]) for i in range(6))
-            c_c = stack0(c0, [c.detach() for c in contacts])
-            cmd_c = stack0(cmd0.detach(), [cm.detach() for cm in cmds_next])
+            s_c = tuple(torch.cat((state0[i].unsqueeze(0), s_h[i].detach()), dim=0).flatten(0, 1) for i in range(6))
+            c_c = torch.cat((c0.unsqueeze(0), c_h.detach()), dim=0).flatten(0, 1)
+            cmd_c = torch.cat((cmd0.detach().unsqueeze(0), cn_h.detach()), dim=0).flatten(0, 1)
             xi_c = xi_n.unsqueeze(0).expand(horizon + 1, -1, -1).flatten(0, 1)
-            ctx_c = {k: stack0(ctx0[k].detach(), [kt[k].detach() for kt in ctxs]) for k in ("tf", "fp")}
+            ctx_c = {
+                "tf": torch.cat((ctx0["tf"].detach().unsqueeze(0), tf_h.detach()), dim=0).flatten(0, 1),
+                "fp": torch.cat((ctx0["fp"].detach().unsqueeze(0), fp_h.detach()), dim=0).flatten(0, 1),
+            }
             critic_x = self.critic_features(s_c, c_c, cmd_c, xi_c, ctx_c).view(horizon + 1, batch_size, -1)
             self.critic.norm.update(critic_x)
-            values = self.critic(critic_x)
+            values = self.critic_fn(critic_x)
             target_r = values[-1]
             targets_rev = []
             for t in range(horizon - 1, -1, -1):
                 target_r = rews_d[t] + gamma * (1.0 - dones_d[t]) * ((1.0 - lam_td) * values[t + 1] + lam_td * target_r)
                 targets_rev.append(target_r)
-            targets = torch.stack(targets_rev[::-1])
+            targets = torch.stack(targets_rev[::-1])  # (H, B)
 
-        x_flat = critic_x[:-1].reshape(-1, critic_x.shape[-1])
-        y_flat = targets.reshape(-1)
-        w_flat = alive_before.detach().reshape(-1)
-        num_samples = x_flat.shape[0]
+        # Transpose to (B, H, ...) so rollout-axis minibatches are contiguous slices with zero 98k-element scatter
+        x_bh = critic_x[:-1].transpose(0, 1).contiguous()
+        y_bh = targets.transpose(0, 1).contiguous()
+        w_bh = alive_before.detach().transpose(0, 1).contiguous()
         num_minibatches = int(pi_cfg["critic_minibatches"])
-        mb_size = max(1, num_samples // num_minibatches)
+        mb_b = max(1, batch_size // num_minibatches)
         v_loss = torch.zeros((), device=dev)
         for _ in range(int(pi_cfg["critic_epochs"])):
-            perm = torch.randperm(num_samples, device=dev)
+            perm = torch.randperm(batch_size, device=dev)
+            x_shuf = x_bh[perm]
+            y_shuf = y_bh[perm]
+            w_shuf = w_bh[perm]
             for i in range(num_minibatches):
-                idx = perm[i * mb_size : (i + 1) * mb_size]
-                wb = w_flat[idx]
-                v_loss = (wb * (self.critic(x_flat[idx]) - y_flat[idx]) ** 2).sum() / wb.sum().clamp(min=1.0)
+                lo_i, hi_i = i * mb_b, (i + 1) * mb_b
+                v_loss = self._critic_mb_loss(
+                    x_shuf[lo_i:hi_i].reshape(-1, x_bh.shape[-1]),
+                    y_shuf[lo_i:hi_i].reshape(-1),
+                    w_shuf[lo_i:hi_i].reshape(-1),
+                )
                 self.opt_v.zero_grad(set_to_none=True)
                 v_loss.backward()
                 nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)

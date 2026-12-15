@@ -24,7 +24,7 @@ from .foot_pred import FootholdPredictor, FPMTrainer
 from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
-from .mdp import MDP, CommandConfig, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
+from .mdp import MDP, CommandConfig, RewardConfig, normalize_xi, unflatten_state
 from .optimizers import make_optimizer
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
@@ -193,8 +193,8 @@ class Trainer:
         if use_fpm:
             footholds = self.fpm(self.mdp.system_state(state, cmd))
         else:
-            footholds = bootstrap_footholds(self.sim.N, self.device)
-        ctx = self.mdp.context(state)
+            footholds = self.mdp.bootstrap_footholds(self.sim.N)
+        ctx = self.mdp.context_pose(state)
         extra = self.mdp.perceive(state, ctx, footholds, self.xy_drift, self.z_drift, noise=True, command=cmd)
         return obs, extra
 
