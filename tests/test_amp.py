@@ -228,7 +228,8 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.reward["w_torso_roll"] == -5.0
     assert cfg.reward["w_torso_roll_rate"] == -0.25
     assert cfg.reward["w_pose"] == 0.0
-    assert cfg.reward["w_dev_waist"] == 0.0
+    assert cfg.reward["w_dev_waist"] == -0.15
+    assert cfg.reward["w_dev_arm_side"] == -0.05
     assert cfg.reward["w_dev_hip"] == 0.0
     assert cfg.reward["w_edge"] == -0.5
     assert cfg.reward["w_clearance"] == -1.0
@@ -243,6 +244,7 @@ def test_resume_applies_updated_reward_and_amp_prior(tmp_path):
     assert cfg.terrain["stones_share"] == 0.6
     assert cfg.amp_prior["style_scale"] == 15.0
     assert cfg.amp_prior["conditional"] is True
+    assert cfg.amp_prior["norm_mode"] == "demo"
     assert cfg.amp_prior["flat_update_min"] == 0.8
     assert cfg.amp_prior["terrain_min"] == 0.35
     assert cfg.amp_prior["terrain_scale"] == 0.03
@@ -683,8 +685,17 @@ def test_paired_conditional_amp_modes_per_mode_mu_and_gait_jog():
     trainer = AMPTrainer(cfg, dev)
     assert trainer.is_conditional and trainer.disc.cond_dim == AMP_COND_DIM
     assert trainer.idle is not None and not trainer.idle.is_conditional
+    assert trainer.cfg.norm_mode == "demo" and trainer.idle.cfg.norm_mode == "demo"
 
-    rob = torch.randn(32, 4, AMP_FRAME_DIM)
+    # Demo-anchored normalizer: initialized from demo stats and immune to exploding robot outliers
+    demo_mean = trainer.dataset.frames.mean(dim=0)
+    demo_var = trainer.dataset.frames.var(dim=0, unbiased=False).clamp(min=0.05**2)
+    torch.testing.assert_close(trainer.disc.norm.mean, demo_mean, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(trainer.disc.norm.var, demo_var, atol=1e-6, rtol=0.0)
+    norm_mean_before = trainer.disc.norm.mean.clone()
+    norm_var_before = trainer.disc.norm.var.clone()
+
+    rob = torch.randn(32, 4, AMP_FRAME_DIM) * 50.0
     wt = torch.ones(32)
     c_batch = torch.zeros(32, AMP_COND_DIM)
     c_batch[:16, 1] = 1.0  # walk_fwd
@@ -693,6 +704,8 @@ def test_paired_conditional_amp_modes_per_mode_mu_and_gait_jog():
     assert all(torch.isfinite(torch.tensor(v)) for v in m.values())
     assert bool(trainer.disc.mu_mode_init[1]) and bool(trainer.disc.mu_mode_init[3])
     assert not bool(trainer.disc.mu_mode_init[0])
+    torch.testing.assert_close(trainer.disc.norm.mean, norm_mean_before, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(trainer.disc.norm.var, norm_var_before, atol=0.0, rtol=0.0)
 
     # Per-mode mu centering: score equal to mode's own mu_r yields exactly 0.5
     with torch.no_grad():

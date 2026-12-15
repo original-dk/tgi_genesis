@@ -431,7 +431,7 @@ class GenesisLocoSim:
         dev = self.device
         is_flat = self.is_flat_col[self.terrain_types[env_ids]]
         vx_flat = torch.empty(n, device=dev).uniform_(-2.0, 2.0)
-        vx_obst = torch.empty(n, device=dev).uniform_(-1.0, 1.5)
+        vx_obst = torch.empty(n, device=dev).uniform_(-1.0, 1.0)
         self.vel_command_b[env_ids, 0] = torch.where(is_flat, vx_flat, vx_obst)
         self.vel_command_b[env_ids, 1] = torch.empty(n, device=dev).uniform_(-0.5, 0.5)
         self.vel_command_b[env_ids, 2] = torch.empty(n, device=dev).uniform_(-1.0, 1.0)

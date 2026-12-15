@@ -55,6 +55,7 @@ class AMPConfig:
     stairs_down_dataset_path: str | None = None
     idle_dataset_path: str | None = None
     conditional: bool = False
+    norm_mode: str = "demo"
     flat_update_min: float = 0.0
     jog_lo: float = 1.1
     jog_hi: float = 1.5
@@ -185,6 +186,12 @@ class AMPTrainer:
                 f"Conditional AMP expects {cond_dim} modes in {cfg.dataset_path}, got {self.dataset.num_modes}"
             )
         self.disc = WGANCritic(cfg.frames, AMP_FRAME_DIM, tuple(cfg.hidden), cond_dim=cond_dim).to(device)
+        if cfg.norm_mode == "demo":
+            with torch.no_grad():
+                frames = self.dataset.frames.float()
+                self.disc.norm.mean.copy_(frames.mean(dim=0))
+                self.disc.norm.var.copy_(frames.var(dim=0, unbiased=False).clamp(min=0.05**2))
+                self.disc.norm.count.fill_(float(frames.shape[0]))
         self.opt = torch.optim.Adam(self.disc.parameters(), lr=cfg.lr, betas=(0.5, 0.9))
 
         self.stairs_up: AMPTrainer | None = None
@@ -365,8 +372,9 @@ class AMPTrainer:
             nn.utils.clip_grad_norm_(self.disc.parameters(), 1.0)
             self.opt.step()
 
-            # InstantAMP updates normalizer ONLY on valid robot frames
-            self.disc.norm.update(rob, weights=wt.unsqueeze(-1).expand(-1, rob.shape[1]))
+            # Update running normalizer only in robot-norm mode (demo-norm stays anchored to expert stats)
+            if self.cfg.norm_mode != "demo":
+                self.disc.norm.update(rob, weights=wt.unsqueeze(-1).expand(-1, rob.shape[1]))
 
             # Update EMA of [mu_demo, mu_robot] (global + per-mode when conditional)
             with torch.no_grad():
