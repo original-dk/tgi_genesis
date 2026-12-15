@@ -343,7 +343,6 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
         "amp_gap_jog",
         "amp_r_style",
         "amp_sat",
-        "lr_scale",
         "wm_gated",
         "gn_gated",
     ):

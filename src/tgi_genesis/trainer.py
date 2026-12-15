@@ -25,7 +25,7 @@ from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import MDP, CommandConfig, RewardConfig, normalize_xi, unflatten_state
-from .optimizers import cosine_lr, make_optimizer, set_lr
+from .optimizers import make_optimizer
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
 from .updates import TrainingUpdates
@@ -308,23 +308,9 @@ class Trainer:
         wm_gate = float(wm_cfg["wm_gate"])
         pi_updates = int(pi_cfg["updates"])
         wm_only_iters = int(pi_cfg["wm_only_iters"])
-        total_iters = max(int(config.iterations), 1)
-        lr_hold_iters = min(3000, int(0.2 * total_iters))
-        lr_decay_iters = max(1, total_iters - lr_hold_iters)
-        base_wm_lr = float(wm_cfg["lr"])
-        base_pi_lr = float(pi_cfg["lr"])
-        base_v_lr = float(pi_cfg["critic_lr"])
-        base_amp_lr = float(self.amp_trainer.cfg.lr)
 
         for it in range(self.iteration, int(config.iterations)):
             self.updates.timer.start_iteration()
-
-            # Hold full LR during initial acquisition, then smoothly cosine-anneal to 0.1x for fine-grained polish
-            lr_scale = 1.0 if it < lr_hold_iters else cosine_lr(1.0, it - lr_hold_iters, lr_decay_iters)
-            set_lr(self.opt_wm, base_wm_lr * lr_scale)
-            set_lr(self.opt_pi, base_pi_lr * lr_scale)
-            set_lr(self.opt_v, base_v_lr * lr_scale)
-            set_lr(self.amp_trainer.opt, base_amp_lr * lr_scale)
 
             # 1. Collect simulator steps
             self.collect(env_steps, self.fpm_active(it))
@@ -366,7 +352,6 @@ class Trainer:
                 "wm_contact_acc": float(wm_contact_acc),
                 "wm_gated": float(it >= wm_only_iters and not wm_ok),
                 "fpm_loss": float(fpm_loss),
-                "lr_scale": lr_scale,
                 "amp_ramp": amp_ramp,
             }
             metrics.update(amp_metrics)
