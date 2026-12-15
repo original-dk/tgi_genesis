@@ -63,9 +63,11 @@ class AMPConfig:
     style_scale: float = 5.0
     track_lo: float = 0.25
     lr: float = 1e-4
+    weight_decay: float = 1e-4
     gp_weight: float = 10.0
     drift: float = 1e-2
     wrong_cond_frac: float = 0.15
+    disc_noise: float = 0.02
     batch_size: int = 4096
     steps: int = 2
     recent: int = 100
@@ -176,7 +178,9 @@ class AMPTrainer:
         self.device = device
         self.dataset = AMPMotionDataset(cfg.dataset_path, cfg.frames, device)
         self.disc = WGANCritic(cfg.frames, AMP_FRAME_DIM, tuple(cfg.hidden), cond_dim=AMP_COND_DIM).to(device)
-        self.opt = torch.optim.Adam(self.disc.parameters(), lr=cfg.lr, betas=(0.5, 0.9))
+        self.opt = torch.optim.AdamW(
+            self.disc.parameters(), lr=cfg.lr, betas=(0.5, 0.9), weight_decay=float(cfg.weight_decay)
+        )
         self.last_imag_sat = torch.zeros((), device=device)
 
     def ramp(self, iteration: int) -> float:
@@ -304,6 +308,11 @@ class AMPTrainer:
 
         xd = self.disc.norm(demo).detach()
         xr = self.disc.norm(rob).detach()
+        # Tiny instance noise during critic updates only: smooths finite demo clips against long-run memorization
+        dn = float(self.cfg.disc_noise)
+        if dn > 0.0:
+            xd = xd + torch.randn_like(xd) * dn
+            xr = xr + torch.randn_like(xr) * dn
 
         d_demo_all = self.disc.forward_normalized(xd.reshape(bs, -1), c)
         d_robot_all = self.disc.forward_normalized(xr.reshape(bs, -1), c)
@@ -318,6 +327,8 @@ class AMPTrainer:
                 w_idx = wrong_mask.nonzero(as_tuple=False).squeeze(-1)
                 demo_wrong = self.dataset.sample_by_mode(wrong_modes[w_idx])
                 xw = self.disc.norm(demo_wrong).detach()
+                if dn > 0.0:
+                    xw = xw + torch.randn_like(xw) * dn
                 d_wrong = self.disc.forward_normalized(xw.reshape(w_idx.shape[0], -1), c[w_idx])
                 d_fake_all = d_robot_all.clone()
                 d_fake_all[w_idx] = d_wrong
@@ -400,3 +411,5 @@ class AMPTrainer:
         self.disc.load_state_dict(state["disc"])
         if "opt" in state:
             self.opt.load_state_dict(state["opt"])
+            for g in self.opt.param_groups:
+                g["weight_decay"] = float(self.cfg.weight_decay)
