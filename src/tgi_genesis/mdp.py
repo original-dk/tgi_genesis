@@ -48,9 +48,9 @@ class RewardConfig:
     """Exact InstantAMP flat-locomotion reward weights (excluding termination=-200 and rise)."""
 
     w_lin: float = 1.0
-    std_lin: float = 1.0
+    std_lin: float = 0.5
     w_ang: float = 1.0
-    std_ang: float = 3.14
+    std_ang: float = 0.5
     w_body_ang_vel_xy: float = 0.5
     w_joint_acc: float = -2.5e-7
     w_limits: float = -10.0
@@ -72,9 +72,10 @@ class CommandConfig:
     heading_range: tuple[float, float] = (-math.pi / 2.0, math.pi / 2.0)
     resample_time: tuple[float, float] = (3.0, 8.0)
     rel_standing: float = 0.05
-    rel_turning: float = 0.05
+    rel_turning: float = 0.10
+    rel_straight: float = 0.25
     rel_heading: float = 0.25
-    heading_k: float = 0.5
+    heading_k: float = 1.0
 
 
 def sample_cmd_state(n: int, device: str | torch.device, cfg: CommandConfig | None = None) -> torch.Tensor:
@@ -88,7 +89,14 @@ def sample_cmd_state(n: int, device: str | torch.device, cfg: CommandConfig | No
     u_mode = torch.rand(n, device=device)
     is_standing = (u_mode < c.rel_standing).float()
     is_turning = ((u_mode >= c.rel_standing) & (u_mode < c.rel_standing + c.rel_turning)).float()
-    # Ensure turning envs rotate fast enough to route cleanly into the 'turn' AMP bucket (> 0.05)
+    is_straight = (
+        (u_mode >= c.rel_standing + c.rel_turning) & (u_mode < c.rel_standing + c.rel_turning + c.rel_straight)
+    )
+    # Explicit pure straight-line walking/jogging (vy=0, wz=0) to eliminate long-line yaw/lateral drift
+    vy = torch.where(is_straight, torch.zeros_like(vy), vy)
+    wz = torch.where(is_straight, torch.zeros_like(wz), wz)
+    is_heading = torch.where(is_straight, torch.zeros_like(is_heading), is_heading)
+    # Ensure turning envs rotate fast enough to route cleanly into turn_l / turn_r (> 0.05)
     wz_max = max(abs(c.ang_vel_z[0]), abs(c.ang_vel_z[1]), 0.25)
     turn_sign = torch.where(torch.rand(n, device=device) < 0.5, -1.0, 1.0)
     turn_wz = turn_sign * torch.empty(n, device=device).uniform_(0.2, wz_max)
@@ -523,11 +531,16 @@ class MDP:
         return torch.cat((q, qd, w_b, g_b, kp_rel), dim=-1)
 
     def track_lin(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
-        """Exact InstantAMP linear-velocity tracking in pelvis yaw frame (includes vz), in (0, 1]."""
+        """InstantAMP linear-velocity tracking in pelvis yaw frame (includes vz), in (0, 1]."""
         _, base_rot_mat_w, base_lin_vel_w, _, _, _ = state
         v_yaw = mv3(yaw_mat(base_rot_mat_w).transpose(-1, -2), base_lin_vel_w)
         target = torch.cat((command[..., :2], torch.zeros_like(command[..., :1])), dim=-1)
         return torch.exp(-((v_yaw - target) ** 2).sum(-1) / (self.cfg.std_lin**2))
+
+    def track_ang(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
+        """World-frame yaw-rate tracking kernel in (0, 1]."""
+        base_ang_vel_w = state[3]
+        return torch.exp(-((base_ang_vel_w[..., 2] - command[..., 2]) ** 2) / (self.cfg.std_ang**2))
 
     def reward_components(
         self,
@@ -540,7 +553,7 @@ class MDP:
         command: torch.Tensor,
         dt: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Exact InstantAMP 9-term flat-ground reward scaled by ``dt``: ``(task_reward, reg_reward)``."""
+        """InstantAMP flat-ground reward scaled by ``dt``: ``(task_reward, reg_reward)``."""
         cf = self.cfg
         _, base_rot_mat_w, _, base_ang_vel_w, joint_pos, joint_vel = state
         w_b = mv3(base_rot_mat_w.transpose(-1, -2), base_ang_vel_w)
@@ -548,10 +561,9 @@ class MDP:
         r_lin = self.track_lin(state, command)
         r_ang = torch.exp(
             -(
-                ((base_ang_vel_w[..., 2] - command[..., 2]) ** 2) * (3.14**2 / (cf.std_ang**2))
-                + (w_b[..., :2] ** 2).sum(-1)
+                ((base_ang_vel_w[..., 2] - command[..., 2]) ** 2) / (cf.std_ang**2)
+                + (w_b[..., :2] ** 2).sum(-1) / (3.14**2)
             )
-            / (3.14**2)
         )
         r_root_rot = torch.exp(-(w_b[..., :2] ** 2).sum(-1) / (3.14**2))
 

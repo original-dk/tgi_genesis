@@ -199,12 +199,14 @@ class GenesisLocoSim:
             torch.tensor(hi_list, dtype=torch.float32, device=self.device),
         )
 
-        # Command & AMP_mjlab push buffers
+        # Command & InstantAMP horizontal push buffers (5-10s interval, world xy overwrite U[-1, 1])
         self._cmd_state = sample_cmd_state(num_envs, self.device, self.command_cfg)
         self.vel_command_b = torch.zeros(num_envs, 3, device=self.device)
-        self.push_interval = (1.0, 3.0)
-        self.push_vel_span = torch.tensor([1.0, 0.5, 0.4, 0.52, 0.52, 0.78], device=self.device)
+        self.push_interval = (5.0, 10.0)
+        self.push_vel = 1.0
+        self.post_push_cooldown = 0.5
         self.push_timer = torch.zeros(num_envs, device=self.device)
+        self.post_push_timer = torch.zeros(num_envs, device=self.device)
         self.next_push = self._sample_push_time(num_envs)
 
         self.a_prev = torch.zeros(num_envs, NUM_JOINTS, device=self.device)
@@ -373,6 +375,7 @@ class GenesisLocoSim:
         self.prev_target[env_ids] = joint_pos
         self.ep_len[env_ids] = 0
         self.push_timer[env_ids] = 0.0
+        self.post_push_timer[env_ids] = 0.0
         self.next_push[env_ids] = self._sample_push_time(n)
         self._cmd_state[env_ids] = sample_cmd_state(n, dev, self.command_cfg)
         self._update_observed_commands()
@@ -387,12 +390,11 @@ class GenesisLocoSim:
         lin_v = self.robot.get_vel()[ids].clone()
         ang_v = self.robot.get_ang()[ids].clone()
         rot = quat_to_mat(self.robot.get_quat()[ids])
-        delta = (2.0 * torch.rand(ids.numel(), 6, device=self.device) - 1.0) * self.push_vel_span
-        lin_v = lin_v + delta[:, :3]
-        ang_v_w = ang_v + delta[:, 3:6]
-        ang_v_b = (rot.transpose(-1, -2) @ ang_v_w.unsqueeze(-1)).squeeze(-1)
+        lin_v[:, :2] = (2.0 * torch.rand(ids.numel(), 2, device=self.device) - 1.0) * self.push_vel
+        ang_v_b = (rot.transpose(-1, -2) @ ang_v.unsqueeze(-1)).squeeze(-1)
         self.robot.set_dofs_velocity(torch.cat((lin_v, ang_v_b), dim=-1), self.base_dof_indices, envs_idx=ids)
         self.push_timer[ids] = 0.0
+        self.post_push_timer[ids] = self.post_push_cooldown
         self.next_push[ids] = self._sample_push_time(ids.numel())
 
     def _error_envs_mask(self) -> torch.Tensor:
@@ -459,7 +461,9 @@ class GenesisLocoSim:
         timeout = self.ep_len >= self.max_episode_steps
         done = term | timeout
 
+        amp_ok = (self.post_push_timer <= 0.0).float()
         self.push_timer += self.dt
+        self.post_push_timer = (self.post_push_timer - self.dt).clamp(min=0.0)
         self._cmd_state = tick_cmd_state(self._cmd_state, self.dt, self.command_cfg)
         self._update_observed_commands()
 
@@ -475,6 +479,7 @@ class GenesisLocoSim:
             "xi": xi,
             "term": term.clone(),
             "done": done.clone(),
+            "amp_ok": amp_ok,
             "ep_step": ep_step,
         }
 

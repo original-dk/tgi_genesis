@@ -10,7 +10,7 @@ from .trainer import Trainer
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Train flat-ground 7-mode Conditional InstantAMP (Unitree G1) on Genesis.")
+    parser = argparse.ArgumentParser(description="Train flat-ground 8-mode Conditional InstantAMP (Unitree G1) on Genesis.")
     parser.add_argument("--config", default="config_amp.json", help="Path to JSON experiment config.")
     parser.add_argument("--resume", default=None, help="Checkpoint path to resume from (overrides config.resume).")
     parser.add_argument("--iterations", type=int, help="Override the absolute ending iteration.")

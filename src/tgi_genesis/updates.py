@@ -1,4 +1,4 @@
-"""Pure InstantAMP world-model, 7-mode conditional AMP, BPTT policy, and Critic update equations."""
+"""Pure InstantAMP world-model, 8-mode conditional AMP, BPTT policy, and Critic update equations."""
 
 from __future__ import annotations
 
@@ -169,9 +169,9 @@ class TrainingUpdates:
         out: dict[str, float] = {}
         for _ in range(int(cfg.steps)):
             windows = self.buffer.sample_windows(
-                bs, F, keys=("s", "s1", "cmd", "done"), recent=int(cfg.recent), env_ids=self.amp_envs
+                bs, F, keys=("s", "s1", "cmd", "done", "amp_ok"), recent=int(cfg.recent), env_ids=self.amp_envs
             )
-            wt = (windows["mask"][:, -1] > 0.5).float()
+            wt = (windows["mask"][:, -1] > 0.5).float() * windows["amp_ok"].amin(dim=1)
             with torch.no_grad():
                 feats = self.amp_frame_fn(unflatten_state(windows["s"]))
             cond = command_to_amp_cond(windows["cmd"][:, -1], float(cfg.jog_lo), float(cfg.jog_hi))
@@ -373,9 +373,10 @@ class TrainingUpdates:
                 .view(horizon, batch_size, -1)
                 .transpose(0, 1)
             )
-            style = self.amp_trainer.style_reward(wins, cond).transpose(0, 1)  # (H, B), BPTT through D
+            style = self.amp_trainer.style_reward(wins, cond, update_imag_mu=True).transpose(0, 1)  # (H, B), BPTT through D
             r_lin = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
-            gate = float(acfg.track_lo) + r_lin
+            r_ang = self.mdp.track_ang(s_all, cmd_all).view(horizon, batch_size)
+            gate = float(acfg.track_lo) + r_lin * r_ang
             r_amp = lerp * self.dt * amp_ramp * gate * style
             rewards = (1.0 - lerp) * rewards + r_amp
             self.last_amp_r_style = (r_amp.detach() / self.dt).mean()

@@ -19,6 +19,7 @@ BUFFER_FIELDS = {
     "xi": (XI_DIM, torch.float32),
     "ep_step": ((), torch.int32),
     "done": ((), torch.bool),
+    "amp_ok": ((), torch.float32),
 }
 
 

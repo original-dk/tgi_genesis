@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/instantamp_flat7",
+  "log_dir": "runs/instantamp_flat8",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -54,9 +54,10 @@
     "heading_range": [-1.5707963267948966, 1.5707963267948966],
     "resample_time": [3.0, 8.0],
     "rel_standing": 0.05,
-    "rel_turning": 0.05,
+    "rel_turning": 0.10,
+    "rel_straight": 0.25,
     "rel_heading": 0.25,
-    "heading_k": 0.5
+    "heading_k": 1.0
   },
 
   "world_model": {
@@ -101,9 +102,9 @@
   },
 
   "amp_prior": {
-    "dataset_path": "data/amp_g1_wgan_flat7.npz",
-    "jog_lo": 1.1,
-    "jog_hi": 1.5,
+    "dataset_path": "data/amp_g1_wgan_flat8.npz",
+    "jog_lo": 0.95,
+    "jog_hi": 1.25,
     "frames": 10,
     "hidden": [1024, 512],
     "lerp": 0.5,
@@ -121,9 +122,9 @@
 
   "reward": {
     "w_lin": 1.0,
-    "std_lin": 1.0,
+    "std_lin": 0.5,
     "w_ang": 1.0,
-    "std_ang": 3.14,
+    "std_ang": 0.5,
     "w_body_ang_vel_xy": 0.5,
     "w_joint_acc": -2.5e-7,
     "w_limits": -10.0,

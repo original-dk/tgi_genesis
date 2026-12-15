@@ -1,8 +1,8 @@
-"""BONES-SEED G1 CSV motion preprocessing and GPU-resident 7-mode InstantAMP + RSI dataset.
+"""BONES-SEED G1 CSV motion preprocessing and GPU-resident 8-mode InstantAMP + RSI dataset.
 
 Converts 120 Hz BONES-SEED G1 CSV files (cm, degrees, xyz Euler) into 50 Hz (dt=0.02 s):
 - 76-dim InstantAMP frame features: ``[q(29), qd(29), w_b(3), g_b(3), key_pos_rel_heading(12)]``
-- 7-mode conditional labels: ``(idle, turn, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side)``
+- 8-mode conditional labels: ``(idle, turn_l, turn_r, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side)``
 - Pure motion-frame RSI states: ``root_z``, ``root_quat (wxyz)``, ``root_lin_vel (world)``, ``root_ang_vel (world)``
 """
 
@@ -22,8 +22,8 @@ from .kinematics import G1Kinematics
 from .rotations import mat_to_quat, mv3, yaw_mat
 
 AMP_FRAME_DIM = NUM_JOINTS + NUM_JOINTS + 3 + 3 + 12  # 76
-AMP_MODES: tuple[str, ...] = ("idle", "turn", "walk_fwd", "jog_fwd", "walk_bwd", "jog_bwd", "side")
-AMP_COND_DIM = len(AMP_MODES)  # 7
+AMP_MODES: tuple[str, ...] = ("idle", "turn_l", "turn_r", "walk_fwd", "jog_fwd", "walk_bwd", "jog_bwd", "side")
+AMP_COND_DIM = len(AMP_MODES)  # 8
 
 IDLE_CLIPS: tuple[str, ...] = (
     "220714/step_rotate_idle_000_002__A026.csv",
@@ -36,14 +36,15 @@ LOCOMOTION_CLIPS: tuple[str, ...] = (
     "220713/walk_forward_stop_001__A021.csv",
     "220713/walk_backward_loop_001__A021.csv",
     "220713/walk_backward_loop_002__A021.csv",
-    "220713/walk_sideway_045_loop_001__A021.csv",
-    "221010/walk_arc_cw_loop_001__A046.csv",
-    "221010/turn_walk_360_002__A046.csv",
+    "220713/walk_sideway_left_loop_001__A021.csv",
+    "220713/walk_sideway_right_loop_001__A021.csv",
     "221010/idle_turn_360_001__A046.csv",
+    "221010/idle_turn_360_002__A046.csv",
+    "221010/idle_turn_360_003__A046.csv",
     "220713/jog_forward_start_001__A021.csv",
     "220713/jog_forward_loop_001__A021.csv",
+    "220713/jog_forward_loop_003__A021.csv",
     "220713/jog_forward_stop_001__A021.csv",
-    "221010/jog_arc_cw_loop_001__A045.csv",
     "220713/jog_backward_start_001__A021.csv",
     "220713/jog_backward_loop_001__A021.csv",
     "220713/jog_backward_loop_002__A021.csv",
@@ -51,22 +52,24 @@ LOCOMOTION_CLIPS: tuple[str, ...] = (
 )
 
 
-def infer_amp_mode(clip_name: str) -> int:
-    """Map a BONES-SEED clip path to its mode index in ``AMP_MODES``."""
+def infer_amp_mode(clip_name: str, mean_wz: float | None = None) -> int:
+    """Map a BONES-SEED clip path (and optional mean yaw rate) to its mode index in ``AMP_MODES``."""
     low = clip_name.lower()
     if "idle_turn" in low:
-        return 1  # turn
+        if mean_wz is not None:
+            return 1 if mean_wz >= 0.0 else 2  # turn_l (+wz) vs turn_r (-wz)
+        return 1 if "_m." in low else 2
     if "idle" in low:
         return 0  # idle
     if "jog_backward" in low or "backward_jog" in low:
-        return 5  # jog_bwd
+        return 6  # jog_bwd
     if "walk_backward" in low or "backward_walk" in low:
-        return 4  # walk_bwd
+        return 5  # walk_bwd
     if "jog" in low:
-        return 3  # jog_fwd
+        return 4  # jog_fwd
     if "sideway" in low:
-        return 6  # side
-    return 2  # walk_fwd
+        return 7  # side
+    return 3  # walk_fwd
 
 
 def _trim_active_window(
@@ -161,7 +164,7 @@ def load_bones_seed_csv(
 
 def build_amp_dataset(
     src_root: str | Path,
-    out_path: str | Path = "data/amp_g1_wgan_flat7.npz",
+    out_path: str | Path = "data/amp_g1_wgan_flat8.npz",
     *,
     idle_clips: tuple[str, ...] = IDLE_CLIPS,
     loco_clips: tuple[str, ...] = LOCOMOTION_CLIPS,
@@ -169,7 +172,7 @@ def build_amp_dataset(
     src_fps: float = 120.0,
     target_fps: float = round(1.0 / CONTROL_DT),
 ) -> dict[str, float | int | str]:
-    """Pack BONES-SEED CSVs into a 50 Hz 7-mode 76-dim InstantAMP + RSI ``.npz`` file."""
+    """Pack BONES-SEED CSVs into a 50 Hz 8-mode 76-dim InstantAMP + RSI ``.npz`` file."""
     root = Path(src_root)
     kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), list(G1_JOINT_NAMES), torch.device("cpu"))
 
@@ -182,6 +185,7 @@ def build_amp_dataset(
     }
     clip_names: list[str] = []
     clip_lengths: list[int] = []
+    clip_modes: list[int] = []
 
     jobs: list[tuple[str, bool]] = [(rel, False) for rel in idle_clips] + [(rel, True) for rel in loco_clips]
     for rel, do_trim in jobs:
@@ -196,11 +200,13 @@ def build_amp_dataset(
             seq, rsi = load_bones_seed_csv(p, kin, src_fps=src_fps, target_fps=target_fps, trim=do_trim)
             if len(seq) < 12:
                 continue
+            name_rel = str(p.relative_to(root)).replace("\\", "/")
             frame_list.append(seq)
             for rk, lst in rsi_lists.items():
                 lst.append(rsi[rk])
-            clip_names.append(str(p.relative_to(root)).replace("\\", "/"))
+            clip_names.append(name_rel)
             clip_lengths.append(len(seq))
+            clip_modes.append(infer_amp_mode(name_rel, mean_wz=float(rsi["root_ang_vel"][:, 2].mean())))
 
     frames = np.concatenate(frame_list, axis=0)
     root_z = np.concatenate(rsi_lists["root_z"], axis=0)
@@ -211,7 +217,7 @@ def build_amp_dataset(
         frames=frames,
         clip_names=np.asarray(clip_names),
         clip_lengths=np.asarray(clip_lengths, dtype=np.int32),
-        clip_modes=np.asarray([infer_amp_mode(c) for c in clip_names], dtype=np.int32),
+        clip_modes=np.asarray(clip_modes, dtype=np.int32),
         mode_names=np.asarray(AMP_MODES),
         fps=np.float32(target_fps),
         frame_dim=np.int32(AMP_FRAME_DIM),
@@ -234,7 +240,7 @@ def build_amp_dataset(
 
 
 class AMPMotionDataset:
-    """GPU-resident 7-mode 76-dim InstantAMP + RSI dataset."""
+    """GPU-resident 8-mode 76-dim InstantAMP + RSI dataset."""
 
     def __init__(self, npz_path: str | Path, window: int, device: torch.device):
         data = np.load(npz_path, allow_pickle=False)
@@ -309,9 +315,9 @@ class AMPMotionDataset:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Pack BONES-SEED G1 CSV motions into 7-mode InstantAMP + RSI .npz.")
+    parser = argparse.ArgumentParser(description="Pack BONES-SEED G1 CSV motions into 8-mode InstantAMP + RSI .npz.")
     parser.add_argument("--src", default=r"D:\Downloads\g1\g1\csv", help="Root directory of BONES-SEED G1 CSVs.")
-    parser.add_argument("--out", default="data/amp_g1_wgan_flat7.npz", help="Output .npz path.")
+    parser.add_argument("--out", default="data/amp_g1_wgan_flat8.npz", help="Output .npz path.")
     parser.add_argument("--no-mirror", action="store_true", help="Do not include *_M.csv mirrored clips.")
     args = parser.parse_args(argv)
     stats = build_amp_dataset(args.src, args.out, include_mirrored=not args.no_mirror)

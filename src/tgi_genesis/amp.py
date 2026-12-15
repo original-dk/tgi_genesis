@@ -1,12 +1,12 @@
-"""Pure InstantAMP 7-mode Conditional WGAN-GP motion prior for differentiable world-model BPTT.
+"""Pure InstantAMP 8-mode Conditional WGAN-GP motion prior for differentiable world-model BPTT.
 
-Follows RoboticsResearchHubVN/InstantAMP verbatim, extended to 7-mode conditional AMP:
+Follows RoboticsResearchHubVN/InstantAMP verbatim, extended to 8-mode conditional AMP:
 - 10-frame window of 76-dim features: ``[q(29), qd(29), w_b(3), g_b(3), key_pos_rel_heading(12)]``
-- 7-dim command condition ``c = [idle, turn, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side]``
-- ELU MLP critic ``[frames * 76 + 7, 1024, 512, 1]`` with running normalizer (``sqrt(var + eps^2)``, ``max_count=2e8``)
+- 8-dim command condition ``c = [idle, turn_l, turn_r, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side]``
+- ELU MLP critic ``[frames * 76 + 8, 1024, 512, 1]`` with running normalizer (``sqrt(var + eps^2)``, ``max_count=2e8``)
 - WGAN-GP loss: ``mean D(robot, c) - mean D(demo, c) + 1e-3 * mean D(demo, c)^2 + 10 * mean((||∇_x D(x_hat, c)||_2 - 1)^2)``
-- Style reward centered at per-mode EMA robot score ``mu_robot(c)``:
-  ``0.5 * (1 + tanh((d - mu_robot(c)) / style_scale))``, differentiable through the critic for BPTT.
+- Style reward centered at per-mode EMA robot score (imagined ``mu_imag(c)`` in BPTT to avoid tanh saturation):
+  ``0.5 * (1 + tanh((d - mu(c)) / style_scale))``, differentiable through the critic for BPTT.
 """
 
 from __future__ import annotations
@@ -24,8 +24,8 @@ SCORE_FLOOR = 0.5
 NORM_CLIP = 10.0
 
 
-def command_to_amp_cond(command: torch.Tensor, jog_lo: float = 1.1, jog_hi: float = 1.5) -> torch.Tensor:
-    """Map ``command = [vx, vy, wz]`` to 7-dim weights ``[idle, turn, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side]``."""
+def command_to_amp_cond(command: torch.Tensor, jog_lo: float = 0.95, jog_hi: float = 1.25) -> torch.Tensor:
+    """Map ``command = [vx, vy, wz]`` to 8-dim weights ``[idle, turn_l, turn_r, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side]``."""
     cmd = command.detach().float()
     vx, vy, wz = cmd[..., 0], cmd[..., 1], cmd[..., 2]
     v2 = vx * vx + vy * vy
@@ -41,19 +41,21 @@ def command_to_amp_cond(command: torch.Tensor, jog_lo: float = 1.1, jog_hi: floa
     jog_alpha = ((vx.abs() - jog_lo) / max(jog_hi - jog_lo, 1e-4)).clamp(0.0, 1.0)
     c_idle = 1.0 - moving
     c_turn = moving * (1.0 - translating)
+    c_turn_l = c_turn * (wz > 0.0).float()
+    c_turn_r = c_turn * (wz <= 0.0).float()
     c_walk_fwd = translating * w_fwd * (1.0 - jog_alpha)
     c_jog_fwd = translating * w_fwd * jog_alpha
     c_walk_bwd = translating * w_bwd * (1.0 - jog_alpha)
     c_jog_bwd = translating * w_bwd * jog_alpha
     c_side = translating * w_side
-    return torch.stack((c_idle, c_turn, c_walk_fwd, c_jog_fwd, c_walk_bwd, c_jog_bwd, c_side), dim=-1)
+    return torch.stack((c_idle, c_turn_l, c_turn_r, c_walk_fwd, c_jog_fwd, c_walk_bwd, c_jog_bwd, c_side), dim=-1)
 
 
 @dataclass
 class AMPConfig:
-    dataset_path: str = "data/amp_g1_wgan_flat7.npz"
-    jog_lo: float = 1.1
-    jog_hi: float = 1.5
+    dataset_path: str = "data/amp_g1_wgan_flat8.npz"
+    jog_lo: float = 0.95
+    jog_hi: float = 1.25
     frames: int = 10
     hidden: tuple[int, ...] = (1024, 512)
     lerp: float = 0.5
@@ -109,7 +111,7 @@ class RunningObsNorm(nn.Module):
 
 
 class WGANCritic(nn.Module):
-    """ELU MLP WGAN-GP critic on flattened ``(frames, 76)`` windows conditioned on 7-dim ``c``."""
+    """ELU MLP WGAN-GP critic on flattened ``(frames, 76)`` windows conditioned on 8-dim ``c``."""
 
     def __init__(
         self,
@@ -134,13 +136,15 @@ class WGANCritic(nn.Module):
         self.register_buffer("mu", torch.zeros(2))
         self.register_buffer("mu_mode", torch.zeros(self.cond_dim, 2))
         self.register_buffer("mu_mode_init", torch.zeros(self.cond_dim, dtype=torch.bool))
+        self.register_buffer("mu_imag", torch.zeros(self.cond_dim))
+        self.register_buffer("mu_imag_init", torch.zeros(self.cond_dim, dtype=torch.bool))
 
     def forward_normalized(self, x_norm_flat: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         x_in = torch.cat((x_norm_flat, cond.to(dtype=x_norm_flat.dtype)), dim=-1)
         return self.net(x_in).squeeze(-1)
 
     def forward(self, windows: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        """windows: (..., frames, 76), cond: (..., 7) -> scalar critic scores (...,)."""
+        """windows: (..., frames, 76), cond: (..., 8) -> scalar critic scores (...,)."""
         x = self.norm(windows).reshape(*windows.shape[:-2], -1)
         return self.forward_normalized(x, cond)
 
@@ -158,7 +162,7 @@ def _freeze_params(module: nn.Module):
 
 
 class AMPTrainer:
-    """InstantAMP 7-mode Conditional WGAN-GP critic trainer and differentiable style reward."""
+    """InstantAMP 8-mode Conditional WGAN-GP critic trainer and differentiable style reward."""
 
     def __init__(self, cfg: AMPConfig, device: torch.device):
         self.cfg = cfg
@@ -172,8 +176,25 @@ class AMPTrainer:
             return 1.0 if iteration >= self.cfg.delay_iters else 0.0
         return float(max(0.0, min(1.0, (iteration - self.cfg.delay_iters) / float(self.cfg.ramp_iters))))
 
-    def style_from_scores(self, d: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        """InstantAMP ``style(st, d, scale)`` in ``(0, 1)``, centered at per-mode ``mu_robot(c)``."""
+    @torch.no_grad()
+    def _update_imag_mu(self, d: torch.Tensor, cond: torch.Tensor) -> None:
+        d_f = d.detach().reshape(-1).float()
+        c_f = cond.detach().reshape(-1, self.disc.cond_dim).float()
+        c_sum = c_f.sum(dim=0)
+        valid = c_sum >= 1.0
+        if not valid.any():
+            return
+        mean_d = (c_f * d_f.unsqueeze(-1)).sum(dim=0) / c_sum.clamp(min=1.0)
+        first = valid & (~self.disc.mu_imag_init)
+        upd = valid & self.disc.mu_imag_init
+        if first.any():
+            self.disc.mu_imag[first] = mean_d[first]
+            self.disc.mu_imag_init[first] = True
+        if upd.any():
+            self.disc.mu_imag[upd] = self.disc.mu_imag[upd] * EMA + mean_d[upd] * (1.0 - EMA)
+
+    def style_from_scores(self, d: torch.Tensor, cond: torch.Tensor, *, use_imag: bool = False) -> torch.Tensor:
+        """InstantAMP ``style(st, d, scale)`` in ``(0, 1)``, centered at per-mode EMA robot score."""
         eff_mu = torch.where(
             self.disc.mu_mode_init.unsqueeze(-1),
             self.disc.mu_mode,
@@ -181,6 +202,9 @@ class AMPTrainer:
         )
         mu_c = torch.matmul(cond.to(dtype=eff_mu.dtype), eff_mu)
         mu_d, mu_r = mu_c[..., 0], mu_c[..., 1]
+        if use_imag:
+            eff_imag = torch.where(self.disc.mu_imag_init, self.disc.mu_imag, eff_mu[:, 1])
+            mu_r = torch.matmul(cond.to(dtype=eff_imag.dtype), eff_imag)
         scale = float(self.cfg.style_scale)
         if scale > 0.0:
             return 0.5 * (1.0 + torch.tanh((d - mu_r) / scale))
@@ -188,11 +212,13 @@ class AMPTrainer:
         half_gap = torch.clamp(0.5 * (mu_d - mu_r), min=SCORE_FLOOR)
         return 0.5 * (1.0 + torch.tanh((d - mid) / half_gap))
 
-    def style_reward(self, windows: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        """Differentiable style reward in ``(0, 1)`` for imagined windows ``(..., frames, 76)``."""
+    def style_reward(self, windows: torch.Tensor, cond: torch.Tensor, *, update_imag_mu: bool = False) -> torch.Tensor:
+        """Differentiable style reward in ``(0, 1)`` for windows ``(..., frames, 76)``."""
         with _freeze_params(self.disc):
             d = self.disc(windows, cond)
-            return self.style_from_scores(d, cond)
+            if update_imag_mu:
+                self._update_imag_mu(d, cond)
+            return self.style_from_scores(d, cond, use_imag=update_imag_mu)
 
     def update_step(
         self,

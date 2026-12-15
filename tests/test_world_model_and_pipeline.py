@@ -111,6 +111,7 @@ class FakeLocoSim:
             "xi": self._xi.clone(),
             "term": term,
             "done": done,
+            "amp_ok": torch.ones(self.N, device=self.device),
             "ep_step": ep_step,
         }
         self.a_prev = action_mj.clone()

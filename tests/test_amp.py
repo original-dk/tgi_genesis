@@ -1,4 +1,4 @@
-"""Unit tests for pure flat-ground 7-mode Conditional InstantAMP, 9-term rewards, RSI dataset, and BPTT loop."""
+"""Unit tests for pure flat-ground 8-mode Conditional InstantAMP, 9-term rewards, RSI dataset, and BPTT loop."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ from tgi_genesis.mdp import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DATASET_PATH = REPO_ROOT / "data" / "amp_g1_wgan_flat7.npz"
+DATASET_PATH = REPO_ROOT / "data" / "amp_g1_wgan_flat8.npz"
 
 
 def _random_state(batch: int = 8, requires_grad: bool = False):
@@ -57,11 +57,11 @@ def _make_flat_mdp(dev: torch.device | str = "cpu", rcfg: RewardConfig | None = 
     )
 
 
-def test_flat7_dataset_and_rsi_bank():
-    assert DATASET_PATH.exists(), f"Missing packed 7-mode RSI dataset: {DATASET_PATH}"
+def test_flat8_dataset_and_rsi_bank():
+    assert DATASET_PATH.exists(), f"Missing packed 8-mode RSI dataset: {DATASET_PATH}"
     ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"))
     assert ds.frame_dim == AMP_FRAME_DIM == 76
-    assert ds.num_modes == AMP_COND_DIM == len(AMP_MODES) == 7
+    assert ds.num_modes == AMP_COND_DIM == len(AMP_MODES) == 8
 
     wins = ds.sample(64)
     assert wins.shape == (64, 10, 76) and torch.isfinite(wins).all()
@@ -70,7 +70,7 @@ def test_flat7_dataset_and_rsi_bank():
 
     mode_ids = torch.arange(AMP_COND_DIM).repeat(4)
     by_mode = ds.sample_by_mode(mode_ids)
-    assert by_mode.shape == (28, 10, 76) and torch.isfinite(by_mode).all()
+    assert by_mode.shape == (32, 10, 76) and torch.isfinite(by_mode).all()
 
     rsi = ds.rsi_bank()
     n = ds.frames.shape[0]
@@ -94,14 +94,15 @@ def test_amp_frame_differentiable_and_translation_invariant():
     assert s[5].grad.abs().sum() > 0
 
 
-def test_7mode_cond_running_norm_and_wgan_step():
+def test_8mode_cond_running_norm_and_wgan_step():
     cmds = torch.tensor(
         [
             [0.0, 0.0, 0.0],    # idle
             [0.0, 0.0, 0.04],   # idle (<= 0.05)
-            [0.0, 0.0, 0.8],    # turn
+            [0.0, 0.0, 0.8],    # turn_l
+            [0.0, 0.0, -0.8],   # turn_r
             [0.6, 0.0, 0.0],    # walk_fwd
-            [1.3, 0.0, 0.0],    # 50/50 walk_fwd / jog_fwd
+            [1.1, 0.0, 0.0],    # 50/50 walk_fwd / jog_fwd
             [1.8, 0.0, 0.0],    # jog_fwd
             [-0.6, 0.0, 0.0],   # walk_bwd
             [-1.8, 0.0, 0.0],   # jog_bwd
@@ -110,19 +111,20 @@ def test_7mode_cond_running_norm_and_wgan_step():
         ],
         dtype=torch.float32,
     )
-    conds = command_to_amp_cond(cmds, jog_lo=1.1, jog_hi=1.5)
+    conds = command_to_amp_cond(cmds, jog_lo=0.95, jog_hi=1.25)
     expected = torch.tensor(
         [
-            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5],
         ],
         dtype=torch.float32,
     )
@@ -142,7 +144,7 @@ def test_7mode_cond_running_norm_and_wgan_step():
     rn.update(torch.full((8, 4), 100.0))  # must freeze
     torch.testing.assert_close(rn.mean, saved_mean)
 
-    # WGAN-GP step + per-mode mu centering + BPTT gradient check
+    # WGAN-GP step + per-mode mu centering + mu_imag anti-saturation + BPTT gradient check
     cfg = AMPConfig(
         dataset_path=str(DATASET_PATH),
         frames=4,
@@ -152,31 +154,32 @@ def test_7mode_cond_running_norm_and_wgan_step():
         steps=1,
     )
     trainer = AMPTrainer(cfg, torch.device("cpu"))
-    assert trainer.disc.cond_dim == 7
+    assert trainer.disc.cond_dim == 8
     rob = torch.randn(32, 4, AMP_FRAME_DIM)
     wt = torch.ones(32)
     c_batch = torch.zeros(32, AMP_COND_DIM)
     c_batch[:16, 0] = 1.0  # idle
-    c_batch[16:, 2] = 1.0  # walk_fwd
+    c_batch[16:, 3] = 1.0  # walk_fwd
     m = trainer.update_step(rob, wt, c_batch)
     assert all(torch.isfinite(torch.tensor(v)) for v in m.values())
     assert m["amp_gp"] >= 0.0 and m["amp_usable"] == 1.0
-    assert bool(trainer.disc.mu_mode_init[0]) and bool(trainer.disc.mu_mode_init[2])
+    assert bool(trainer.disc.mu_mode_init[0]) and bool(trainer.disc.mu_mode_init[3])
     assert not bool(trainer.disc.mu_mode_init[1])
 
     with torch.no_grad():
         trainer.disc.mu_mode[0, 1] = -10.0
-        trainer.disc.mu_mode[2, 1] = -30.0
-        trainer.disc.mu_mode_init[[0, 2]] = True
+        trainer.disc.mu_mode[3, 1] = -30.0
+        trainer.disc.mu_mode_init[[0, 3]] = True
     c_test = torch.zeros(2, AMP_COND_DIM)
     c_test[0, 0] = 1.0
-    c_test[1, 2] = 1.0
+    c_test[1, 3] = 1.0
     torch.testing.assert_close(trainer.style_from_scores(torch.tensor([-10.0, -30.0]), c_test), torch.tensor([0.5, 0.5]))
 
     trainer.opt.zero_grad(set_to_none=True)
     wins = torch.randn(len(cmds), 4, AMP_FRAME_DIM, requires_grad=True)
-    r = trainer.style_reward(wins, conds)
+    r = trainer.style_reward(wins, conds, update_imag_mu=True)
     assert r.shape == (len(cmds),) and (r > 0.0).all() and (r < 1.0).all()
+    assert bool(trainer.disc.mu_imag_init[0]) and bool(trainer.disc.mu_imag_init[1]) and bool(trainer.disc.mu_imag_init[2])
     r.mean().backward()
     assert wins.grad is not None and wins.grad.abs().sum() > 0
     assert all(p.grad is None or torch.allclose(p.grad, torch.zeros_like(p.grad)) for p in trainer.disc.parameters())
@@ -225,9 +228,11 @@ def test_instantamp_9_term_rewards_exact_formulas():
 
     task, reg = mdp.reward_components(s1, s0, ctx, contact, a, a_prev, cmd, dt)
 
-    exp_lin = math.exp(-(0.5**2) / (1.0**2))
-    exp_ang = math.exp(-(0.0 + 0.25) / (3.14**2))
+    exp_lin = math.exp(-(0.5**2) / (0.5**2))
+    exp_ang = math.exp(-(0.0 / (0.5**2) + 0.25 / (3.14**2)))
     exp_root_rot = math.exp(-0.25 / (3.14**2))
+    assert abs(float(mdp.track_ang(s1, cmd)[0]) - 1.0) < 1e-6
+    assert abs(float(mdp.track_ang(s1, torch.zeros_like(cmd))[0]) - math.exp(-(0.8**2) / (0.5**2))) < 1e-6
     exp_acc = NUM_JOINTS * ((2.0 / dt) ** 2)
     exp_lim = float((torch.relu(mdp.soft_lo - q1) + torch.relu(q1 - mdp.soft_hi)).sum())
     exp_task = (1.0 * exp_lin + 1.0 * exp_ang) * dt
@@ -248,7 +253,7 @@ def test_instantamp_9_term_rewards_exact_formulas():
 
 
 def test_shared_command_state_and_tick():
-    cfg = CommandConfig(lin_vel_x=(-2.0, 2.0), rel_standing=0.1, rel_turning=0.1, rel_heading=0.25)
+    cfg = CommandConfig(lin_vel_x=(-2.0, 2.0), rel_standing=0.1, rel_turning=0.1, rel_straight=0.25, rel_heading=0.25)
     cs = sample_cmd_state(2048, "cpu", cfg)
     assert cs.shape == (2048, 8)
     assert float(cs[:, 0].min()) >= -2.0 and float(cs[:, 0].max()) <= 2.0
@@ -256,7 +261,8 @@ def test_shared_command_state_and_tick():
     obs_cmd = eval_command(cs, rot, cfg)
     standing = cs[:, 5] > 0.5
     turning = cs[:, 6] > 0.5
-    assert standing.any() and turning.any()
+    straight = (~standing) & (~turning) & (obs_cmd[:, 1] == 0.0) & (obs_cmd[:, 2] == 0.0)
+    assert standing.any() and turning.any() and straight.float().mean() > 0.15
     assert not (standing & turning).any()
     assert torch.allclose(obs_cmd[standing], torch.zeros_like(obs_cmd[standing]))
     assert torch.allclose(obs_cmd[turning, :2], torch.zeros_like(obs_cmd[turning, :2]))
