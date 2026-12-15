@@ -60,13 +60,12 @@
   },
 
   "world_model": {
-    "hidden": [1024, 1024, 1024],
+    "hidden": [512, 512, 512],
     "window": 8,
     "batches": 3,
     "batch_size": 2048,
     "contact_weight": 0.5,
-    "force_weight": 0.5,
-    "lr": 0.0002,
+    "lr": 0.0004,
     "muon_min_dim": 1,
     "muon_lr_mult": 1.0,
     "wm_gate": 2.0

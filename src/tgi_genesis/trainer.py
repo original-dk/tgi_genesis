@@ -21,7 +21,7 @@ from .amp import AMPConfig, AMPTrainer, command_to_amp_cond
 from .amp_data import AMP_FRAME_DIM
 from .buffer import ReplayBuffer
 from .foot_pred import FootholdPredictor, FPMTrainer
-from .g1 import CONTACT_BODIES, EXTRA_OBS_DIM, PROPRIO_DIM, SOLE_HALF, XY_DRIFT, Z_DRIFT
+from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import MDP, CommandConfig, RewardConfig, bootstrap_footholds, normalize_xi, unflatten_state
@@ -29,7 +29,7 @@ from .optimizers import make_optimizer
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
 from .updates import TrainingUpdates
-from .world_model import ImpulseWorldModel
+from .world_model import WorldModel
 
 
 class Trainer:
@@ -83,12 +83,9 @@ class Trainer:
         pi_cfg = config.policy
         fpm_cfg = config.fpm
 
-        self.world_model = ImpulseWorldModel(
+        self.world_model = WorldModel(
             self.mdp.terrain.wm_dim,
             tuple(wm_cfg["hidden"]),
-            kin.joint_mask(CONTACT_BODIES),
-            SOLE_HALF,
-            column_dim=0,
         ).to(self.device)
         self.policy = Policy(
             obs_dim=PROPRIO_DIM,
@@ -197,7 +194,7 @@ class Trainer:
             footholds = self.fpm(self.mdp.system_state(state, cmd))
         else:
             footholds = bootstrap_footholds(self.sim.N, self.device)
-        ctx = self.mdp.context(state, include_geo=False)
+        ctx = self.mdp.context(state)
         extra = self.mdp.perceive(state, ctx, footholds, self.xy_drift, self.z_drift, noise=True, command=cmd)
         return obs, extra
 
@@ -224,7 +221,7 @@ class Trainer:
             s0 = unflatten_state(transition["s"])
             s1 = unflatten_state(transition["s1"])
 
-            ctx1 = self.mdp.context(s1, include_geo=False)
+            ctx1 = self.mdp.context(s1)
             task_r, reg_r = self.mdp.reward_components(
                 s1, s0, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
             )
@@ -266,7 +263,9 @@ class Trainer:
                     )
                 )
             if wm.output_normalizer.count < wm.output_normalizer.max_count:
-                wm.output_normalizer.update(wm.targets(s0, s1))
+                wm.output_normalizer.update(wm.targets(s0, s1, self.sim.dt))
+            if wm.increment_normalizer.count < wm.increment_normalizer.max_count:
+                wm.increment_normalizer.update(wm.increments(s0, s1))
 
             self.sim_steps += self.sim.N
             self.step_count_window += self.sim.N

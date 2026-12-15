@@ -1,4 +1,4 @@
-"""Contact-impulse world model: free motion plus exact contact-wrench Jacobian J^T W for G1 soles."""
+"""Lightweight InstantAMP semi-implicit structured MLP world model (3x512, DRIFT_W=0.625)."""
 
 from __future__ import annotations
 
@@ -6,17 +6,18 @@ import torch
 from torch import nn
 
 from .common import RunningNorm, mlp, run_mlp
-from .g1 import NUM_FEET, NUM_JOINTS, SOLE_HALF, XI_NORM_DIM
+from .g1 import CONTROL_DT, NUM_FEET, NUM_JOINTS, XI_NORM_DIM
 from .mdp import INV_DIM, invariant_features
 from .rotations import mm3, mv3, so3_exp, so3_log, yaw_mat
 
-DYN_OUT_DIM = 3 + 3 + 3 + 3 + NUM_JOINTS + NUM_JOINTS
+DYN_OUT_DIM = 3 + 3 + 3 + 3 + NUM_JOINTS + NUM_JOINTS  # 70
+DRIFT_W = 0.625  # (n + 1) / (2 n) for n = 4 semi-implicit physics substeps (InstantAMP/XSoma)
 
 
 class WorldModel(nn.Module):
-    """Deterministic s_{t+1} = f(s_t, a_t, a_{t-1}, xi, terrain) on frame-local increments + foot contact logits."""
+    """Semi-implicit structured MLP: s_{t+1} = integrate(s_t, f(x)) + foot contact logits (72 dims total)."""
 
-    def __init__(self, terrain_dim: int, hidden_dims: tuple[int, ...] | list[int] = (1024, 1024, 1024)):
+    def __init__(self, terrain_dim: int, hidden_dims: tuple[int, ...] | list[int] = (512, 512, 512)):
         super().__init__()
         self.input_dim = INV_DIM + terrain_dim + 2 * NUM_JOINTS + XI_NORM_DIM
         self.network = mlp(
@@ -26,6 +27,7 @@ class WorldModel(nn.Module):
         nn.init.zeros_(self.network[-1].bias)
         self.input_normalizer = RunningNorm(self.input_dim)
         self.output_normalizer = RunningNorm(DYN_OUT_DIM, epsilon=1e-4)
+        self.increment_normalizer = RunningNorm(DYN_OUT_DIM, epsilon=1e-4)
 
     def inputs(
         self,
@@ -41,7 +43,23 @@ class WorldModel(nn.Module):
         )
 
     @staticmethod
-    def targets(state: tuple[torch.Tensor, ...], next_state: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    def _drift(
+        state: tuple[torch.Tensor, ...],
+        v1: torch.Tensor,
+        w1: torch.Tensor,
+        qd1: torch.Tensor,
+        dt: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        _, r_mat, v, w, _, qd = state
+        a, b = dt * (1.0 - DRIFT_W), dt * DRIFT_W
+        return (
+            mv3(yaw_mat(r_mat).transpose(-1, -2), a * v + b * v1),
+            mv3(r_mat.transpose(-1, -2), a * w + b * w1),
+            a * qd + b * qd1,
+        )
+
+    @staticmethod
+    def increments(state: tuple[torch.Tensor, ...], next_state: tuple[torch.Tensor, ...]) -> torch.Tensor:
         p, r_mat, v, w, q, qd = state
         p1, r1, v1, w1, q1, qd1 = next_state
         heading_rot = yaw_mat(r_mat)
@@ -58,17 +76,40 @@ class WorldModel(nn.Module):
             dim=-1,
         )
 
-    def integrate(self, state: tuple[torch.Tensor, ...], increments: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    @classmethod
+    def targets(
+        cls,
+        state: tuple[torch.Tensor, ...],
+        next_state: tuple[torch.Tensor, ...],
+        dt: float = CONTROL_DT,
+    ) -> torch.Tensor:
+        """Network target: increments minus semi-implicit velocity drift of (v1, w1, qd1)."""
+        inc = cls.increments(state, next_state)
+        dp, dth, dv, dw, dq, dqd = inc.split((3, 3, 3, 3, NUM_JOINTS, NUM_JOINTS), dim=-1)
+        gp, gth, gq = cls._drift(state, next_state[2], next_state[3], next_state[5], dt)
+        return torch.cat((dp - gp, dth - gth, dv, dw, dq - gq, dqd), dim=-1)
+
+    @classmethod
+    def integrate(
+        cls,
+        state: tuple[torch.Tensor, ...],
+        deltas: torch.Tensor,
+        dt: float = CONTROL_DT,
+    ) -> tuple[torch.Tensor, ...]:
+        """Advance velocities first, then integrate pose & joints with semi-implicit drift + correction."""
         p, r_mat, v, w, q, qd = state
-        heading_rot = yaw_mat(r_mat)
-        dp, dth, dv, dw, dq, dqd = increments.split((3, 3, 3, 3, NUM_JOINTS, NUM_JOINTS), dim=-1)
+        dp, dth, dv, dw, dq, dqd = deltas.split((3, 3, 3, 3, NUM_JOINTS, NUM_JOINTS), dim=-1)
+        v1 = v + mv3(r_mat, dv)
+        w1 = w + mv3(r_mat, dw)
+        qd1 = qd + dqd
+        gp, gth, gq = cls._drift(state, v1, w1, qd1, dt)
         return (
-            p + mv3(heading_rot, dp),
-            mm3(r_mat, so3_exp(dth)),
-            v + mv3(r_mat, dv),
-            w + mv3(r_mat, dw),
-            q + dq,
-            qd + dqd,
+            p + mv3(yaw_mat(r_mat), dp + gp),
+            mm3(r_mat, so3_exp(dth + gth)),
+            v1,
+            w1,
+            q + dq + gq,
+            qd1,
         )
 
     def step(
@@ -78,6 +119,7 @@ class WorldModel(nn.Module):
         joint_target: torch.Tensor,
         prev_joint_target: torch.Tensor,
         normalized_xi: torch.Tensor,
+        dt: float = CONTROL_DT,
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         raw = run_mlp(
             self.network,
@@ -85,8 +127,8 @@ class WorldModel(nn.Module):
                 self.inputs(state, terrain_features, joint_target, prev_joint_target, normalized_xi)
             ),
         )
-        increments = raw[..., :DYN_OUT_DIM] * self.output_normalizer.std() + self.output_normalizer.mean
-        return self.integrate(state, increments), raw[..., DYN_OUT_DIM:]
+        deltas = raw[..., :DYN_OUT_DIM] * self.output_normalizer.std() + self.output_normalizer.mean
+        return self.integrate(state, deltas, dt), raw[..., DYN_OUT_DIM:]
 
     @staticmethod
     def state_error(predicted_state: tuple[torch.Tensor, ...], state: tuple[torch.Tensor, ...]) -> torch.Tensor:
@@ -105,152 +147,3 @@ class WorldModel(nn.Module):
             ),
             dim=-1,
         )
-
-
-class ImpulseWorldModel(WorldModel):
-    """Contact-impulse world model for G1 soles.
-
-    Next state is free motion plus contact-wrench impulse through the exact contact Jacobian:
-
-        s_{t+1} = s_t + f(x) + B(x) J(s_t)^T W,   W_b = (F_b, M_b) for each sole b.
-
-    The baseline uses one support wrench per sole. With column features, an independent
-    vertical-face force acts at the selected sole point. Both contribute to the same
-    net foot force, contact label and generalized wrench.
-    """
-
-    GATE_EPS = 0.04
-    GATE_TAU = 0.01
-    F0 = 100.0
-    MU = 1.0
-    MU_Z = 0.02
-    Q_SCALE = (350.0, 100.0, 50.0)
-
-    def __init__(
-        self,
-        terrain_dim: int,
-        hidden_dims: tuple[int, ...] | list[int],
-        joint_mask: torch.Tensor,
-        sole_half: tuple[float, float] = SOLE_HALF,
-        *,
-        column_dim: int = 0,
-    ):
-        super().__init__(terrain_dim, hidden_dims)
-        self.num_bodies = joint_mask.shape[0]
-        self.num_gen = 6 + joint_mask.shape[1]
-        self.params_per_sole = 7  # load logit, magnitude, tangential(2), moment(3)
-        self.column_dim = column_dim
-        self.wall_dim = 4 * self.num_bodies if column_dim else 0
-        self.base_out = DYN_OUT_DIM + self.params_per_sole * self.num_bodies + DYN_OUT_DIM * self.num_gen
-        self.network = mlp(
-            self.input_dim + column_dim, list(hidden_dims), self.base_out + self.wall_dim,
-            activation=nn.SiLU, layer_norm=True,
-        )
-        nn.init.zeros_(self.network[-1].weight)
-        nn.init.zeros_(self.network[-1].bias)
-        self.register_buffer("joint_mask", joint_mask.float())
-        self.register_buffer("moment_arm", torch.tensor((sole_half[1], sole_half[0], self.MU_Z)))
-
-    def load_checkpoint(self, saved: dict[str, torch.Tensor]) -> bool:
-        """Expand only a legacy WM. Preserve all old row offsets, including inverse inertia."""
-        first = "network.0.weight"
-        if not self.column_dim or saved[first].shape == self.network[0].weight.shape:
-            self.load_state_dict(saved)
-            return False
-        last = f"network.{len(self.network) - 1}"
-        weight, bias = last + ".weight", last + ".bias"
-        if saved[first].shape[1] != self.input_dim or saved[weight].shape[0] != self.base_out:
-            raise ValueError("Incompatible checkpoint for column contact WM")
-        expanded = dict(saved)
-        expanded[first] = nn.functional.pad(saved[first], (0, self.column_dim))
-        expanded[weight] = nn.functional.pad(saved[weight], (0, 0, 0, self.wall_dim))
-        expanded[bias] = nn.functional.pad(saved[bias], (0, self.wall_dim))
-        # Initially add little wall load to a trained model, but leave the gate trainable.
-        expanded[bias][self.base_out::4] = -4.0
-        self.load_state_dict(expanded)
-        return True
-
-    def _wall_force(self, raw, geo):
-        """Friction spans the horizontal wall tangent and the vertical axis."""
-        y = raw.unflatten(-1, (self.num_bodies, 4))
-        n = geo["wall_n"]
-        nx, ny, _ = n.unbind(-1)
-        gate = torch.sigmoid((self.GATE_EPS - geo["wall_phi"]) / self.GATE_TAU)
-        prob = gate * torch.sigmoid(y[..., 0]) * (nx.abs() + ny.abs())
-        load = prob * nn.functional.softplus(y[..., 1]) * self.F0
-        u, v = y[..., 2], y[..., 3]
-        tangent = torch.stack((-ny * u, nx * u, v), -1)
-        norm = torch.sqrt(u.square() + v.square() + 1e-8)
-        force = load[..., None] * (n + (self.MU * torch.tanh(norm) / norm)[..., None] * tangent)
-        return prob, force
-
-    def step_full(
-        self,
-        state: tuple[torch.Tensor, ...],
-        terrain_features: torch.Tensor,
-        joint_target: torch.Tensor,
-        prev_joint_target: torch.Tensor,
-        normalized_xi: torch.Tensor,
-        geo: dict[str, torch.Tensor],
-    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (next_state, foot_contact_logits, world_contact_forces, load_probabilities)."""
-        p, r_mat = state[0], state[1]
-        heading_rot = yaw_mat(r_mat)
-        inputs = self.input_normalizer(
-            self.inputs(state, terrain_features, joint_target, prev_joint_target, normalized_xi)
-        )
-        if self.column_dim:
-            # Already scaled to [-1, 1]. Keep legacy running statistics and critic inputs unchanged.
-            normals = geo["column_n"].flatten(-3, -2) @ heading_rot
-            inputs = torch.cat((inputs, geo["column_d"].flatten(-2), normals.flatten(-2)), -1)
-        raw = run_mlp(self.network, inputs)
-        y_free = raw[..., :DYN_OUT_DIM]
-        c_end = DYN_OUT_DIM + self.params_per_sole * self.num_bodies
-        yc = raw[..., DYN_OUT_DIM:c_end].unflatten(-1, (self.num_bodies, self.params_per_sole))
-        inv_inertia = raw[..., c_end:self.base_out].unflatten(-1, (DYN_OUT_DIM, self.num_gen))
-
-        phi, normal, contact_pt = geo["phi"], geo["n"], geo["x"]
-        gate = torch.sigmoid((self.GATE_EPS - phi) / self.GATE_TAU)
-        p_load = gate * torch.sigmoid(yc[..., 0])
-        lam = p_load * nn.functional.softplus(yc[..., 1]) * self.F0
-
-        tan_local = nn.functional.pad(yc[..., 2:4], (0, 1))
-        tan_world = (heading_rot.unsqueeze(-3) @ tan_local.unsqueeze(-1)).squeeze(-1)
-        tan_perp = tan_world - (tan_world * normal).sum(-1, keepdim=True) * normal
-        tan_norm = torch.sqrt((tan_perp**2).sum(-1, keepdim=True) + 1e-8)
-        forces_w = lam.unsqueeze(-1) * (normal + self.MU * torch.tanh(tan_norm) * tan_perp / tan_norm)
-
-        moments_local = lam.unsqueeze(-1) * self.moment_arm * torch.tanh(yc[..., 4:7])
-        moments_w = (geo["foot_R"] @ moments_local.unsqueeze(-1)).squeeze(-1)
-        if self.column_dim:
-            wall_prob, wall_force = self._wall_force(raw[..., self.base_out:], geo)
-            p_load = p_load + (1 - p_load) * wall_prob
-            # Shift the wall wrench to the foot site before applying the existing Jacobian.
-            moments_w = moments_w + torch.cross(geo["wall_x"] - contact_pt, wall_force, dim=-1)
-            forces_w = forces_w + wall_force
-
-        # Generalized contact wrench J^T W: base force & moment in base frame, joint torques
-        base_force_w = forces_w.sum(-2)
-        base_moment_w = (torch.cross(contact_pt - p.unsqueeze(-2), forces_w, dim=-1) + moments_w).sum(-2)
-        lever = contact_pt.unsqueeze(-2) - geo["org"].unsqueeze(-3)  # (..., nb, nj, 3)
-        joint_mom = torch.cross(lever, forces_w.unsqueeze(-2).expand_as(lever), dim=-1) + moments_w.unsqueeze(-2)
-        joint_tau = ((geo["ax"].unsqueeze(-3) * joint_mom).sum(-1) * self.joint_mask).sum(-2)
-
-        world_to_base = r_mat.transpose(-1, -2)
-        f_scale, m_scale, t_scale = self.Q_SCALE
-        gen_wrench = torch.cat(
-            (
-                mv3(world_to_base, base_force_w) / f_scale,
-                mv3(world_to_base, base_moment_w) / m_scale,
-                joint_tau / t_scale,
-            ),
-            dim=-1,
-        )
-
-        y_dyn = y_free + (inv_inertia @ gen_wrench.unsqueeze(-1)).squeeze(-1)
-        increments = y_dyn * self.output_normalizer.std() + self.output_normalizer.mean
-        next_state = self.integrate(state, increments)
-
-        p_clamped = p_load.clamp(1e-5, 1.0 - 1e-5)
-        contact_logits = torch.log(p_clamped) - torch.log1p(-p_clamped)
-        return next_state, contact_logits, forces_w, p_load

@@ -217,7 +217,7 @@ def test_instantamp_9_term_rewards_exact_formulas():
         qd1,
     )
     cmd = torch.tensor([[1.0, 0.0, 0.8]])
-    ctx = mdp.context(s1, include_geo=False)
+    ctx = mdp.context(s1)
     ctx["fv"] = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 2.0, 0.0]]])  # sq xy norms: 1.0 and 4.0
     contact = torch.tensor([[1.0, 0.5]])  # slip = 1*1 + 0.5*4 = 3.0 (even when standing/moving, no active mask)
     a = torch.ones(1, NUM_JOINTS)

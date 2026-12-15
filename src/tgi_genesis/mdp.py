@@ -274,6 +274,16 @@ class FootholdScan:
         noise: bool = True,
     ) -> torch.Tensor:
         """footholds_root: (..., 2, 2) in pelvis frame -> (..., 102) foothold scan."""
+        if self.hm.is_flat:
+            heights = torso_pos_w[..., 2, None, None] - SCAN_OFFSET
+            if z_drift is not None:
+                heights = heights + z_drift[..., None, None]
+            heights = heights.expand(*footholds_root.shape[:-1], PATCH_N * PATCH_N)
+            out = torch.cat((footholds_root, heights), dim=-1)
+            if noise:
+                out = out + _uniform(out, SCAN_NOISE)
+            return out.clamp(-1.0, 1.0).flatten(-2)
+
         fb = torch.cat((footholds_root, torch.zeros_like(footholds_root[..., :1])), dim=-1)
         feet_w = base_pos_w.unsqueeze(-2) + (base_rot_mat_w.unsqueeze(-3) @ fb.unsqueeze(-1)).squeeze(-1)
         rel = feet_w - torso_pos_w.unsqueeze(-2)
@@ -339,9 +349,7 @@ class MDP:
         )
         self.corr_l_unit = torch.tensor((-1.0, 0.0, 1.0), device=device)
 
-    def context(
-        self, state: tuple[torch.Tensor, ...], *, include_geo: bool = True
-    ) -> dict[str, torch.Tensor | dict[str, torch.Tensor]]:
+    def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
         foot_pos_w, foot_vel_w, body_rot_w, body_pos_w = self.kin.forward(*state)
         foot_rot_w = body_rot_w[..., 1:3, :, :]
@@ -349,7 +357,7 @@ class MDP:
 
         g = self.terrain.foot_grid
         sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * g[:, 0] + foot_rot_w[..., 2, 1:2] * g[:, 1]
-        ctx: dict[str, torch.Tensor | dict[str, torch.Tensor]] = {
+        return {
             "fp": foot_pos_w,
             "fv": foot_vel_w,
             "rot": body_rot_w,
@@ -360,25 +368,6 @@ class MDP:
             "torso_R": body_rot_w[..., 0, :, :],
             "sole_min_z": sole_z.gather(-1, sole_z.detach().argmin(-1, keepdim=True)).squeeze(-1),
         }
-        if include_geo:
-            ctx["geo"] = self._geo(state, foot_pos_w, foot_rot_w)
-        return ctx
-
-    def _geo(
-        self, state: tuple[torch.Tensor, ...], foot_pos_w: torch.Tensor, foot_rot_w: torch.Tensor
-    ) -> dict[str, torch.Tensor]:
-        axes, origins = self.kin.joint_frames(state[0], state[1], state[4])
-        geo = self.terrain.foot_contact_geometry(foot_pos_w, foot_rot_w)
-        geo["ax"] = axes
-        geo["org"] = origins
-        return geo
-
-    def wm_inputs(self, state: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        base_pos_w, base_rot_mat_w = state[0], state[1]
-        foot_pos_w, _, body_rot_w, _ = self.kin.forward(*state)
-        foot_rot_w = body_rot_w[..., 1:3, :, :]
-        tf = self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, foot_rot_w)[0]
-        return tf, self._geo(state, foot_pos_w, foot_rot_w)
 
     def wm_terrain(self, state: tuple[torch.Tensor, ...]) -> torch.Tensor:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -456,12 +445,16 @@ class MDP:
         command: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """66-dim uniform 2 cm leading-edge corridor profile: per-foot [rel_h(32), foot_clear(1)]."""
-        pts, fp_xy, _ = self._corridor_points(state, ctx, xy_drift, command)
         min_sole_z = ctx["fp"][..., 2].detach().amin(dim=-1, keepdim=True)
-        h_sub = self.terrain.hm.query_nearest(pts).amax(dim=-1)
-        h_under = self.terrain.hm.query_nearest(fp_xy)
-        h_ref = torch.maximum(h_under, min_sole_z)
-        rel_h = h_sub - h_ref.unsqueeze(-1)
+        if self.terrain.hm.is_flat:
+            h_ref = min_sole_z.clamp(min=0.0).expand_as(ctx["fp"][..., 2])
+            rel_h = (-h_ref).unsqueeze(-1).expand(*h_ref.shape, CORRIDOR_POINTS)
+        else:
+            pts, fp_xy, _ = self._corridor_points(state, ctx, xy_drift, command)
+            h_sub = self.terrain.hm.query_nearest(pts).amax(dim=-1)
+            h_under = self.terrain.hm.query_nearest(fp_xy)
+            h_ref = torch.maximum(h_under, min_sole_z)
+            rel_h = h_sub - h_ref.unsqueeze(-1)
         if noise:
             rel_h = rel_h + _uniform(rel_h, CORRIDOR_NOISE)
         rel_h = rel_h.clamp(-0.5, 0.5)

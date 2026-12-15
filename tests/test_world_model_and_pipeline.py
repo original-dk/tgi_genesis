@@ -1,4 +1,4 @@
-"""End-to-end CPU tests for ImpulseWorldModel, MDP, FPM, ReplayBuffer, and pure flat Trainer."""
+"""End-to-end CPU tests for semi-implicit 3x512 WorldModel, flat HeightMap short-circuit, FPM, and Trainer."""
 
 from __future__ import annotations
 
@@ -10,20 +10,18 @@ import torch
 from tgi_genesis.config import load_config
 from tgi_genesis.g1 import (
     ACTION_SCALE,
-    CONTACT_BODIES,
     G1_JOINT_NAMES,
     G1_MJCF_PATH,
     NUM_JOINTS,
-    SOLE_HALF,
     XI_DIM,
     default_joint_pos_list,
 )
-from tgi_genesis.heightmap import TerrainFeatures
+from tgi_genesis.heightmap import HeightMap, TerrainFeatures
 from tgi_genesis.kinematics import G1Kinematics
 from tgi_genesis.mdp import (
     MDP,
     CommandConfig,
-    RewardConfig,
+    bootstrap_footholds,
     eval_command,
     flatten_state,
     normalize_xi,
@@ -31,7 +29,7 @@ from tgi_genesis.mdp import (
 )
 from tgi_genesis.terrain_gen import generate_terrain_grid
 from tgi_genesis.trainer import Trainer
-from tgi_genesis.world_model import ImpulseWorldModel
+from tgi_genesis.world_model import WorldModel
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -98,8 +96,6 @@ class FakeLocoSim:
         phase = (self._step_idx // 3) % 2
         c1 = torch.zeros(self.N, 2, device=self.device)
         c1[:, phase] = 1.0
-        f1 = torch.zeros(self.N, 2, 3, device=self.device)
-        f1[:, phase, 2] = 350.0
 
         self.ep_len += 1
         done = self.ep_len >= 40
@@ -110,7 +106,6 @@ class FakeLocoSim:
             "a_prev": a_prev,
             "s1": s1,
             "c1": c1,
-            "f1": f1,
             "cmd": self._cmd.clone(),
             "cmd_state": self._cmd_state.clone(),
             "xi": self._xi.clone(),
@@ -129,48 +124,65 @@ class FakeLocoSim:
         return out
 
 
-def test_impulse_world_model_gap_gate_and_gradients():
+def test_semi_implicit_world_model_roundtrip_and_flat_short_circuit():
     model = mujoco.MjModel.from_xml_path(G1_MJCF_PATH)
     kin = G1Kinematics(model, G1_JOINT_NAMES, "cpu")
-    grid = generate_terrain_grid(
-        size=(4.0, 4.0), border_width=1.0, num_rows=1, num_cols=1, hm_res=0.05, seed=0, flat_only=True
-    )
-    hm = grid.to_heightmap("cpu")
-    tf = TerrainFeatures(hm, "cpu")
     default_q = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES))
     lo, hi = kin.soft_joint_limits(0.9)
-    mdp = MDP(kin, tf, default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE), RewardConfig())
-    wm = ImpulseWorldModel(tf.wm_dim, (64, 64), kin.joint_mask(CONTACT_BODIES), SOLE_HALF)
 
-    air_state = (
-        torch.tensor([[0.0, 0.0, 2.5]]),
+    hm_fast = HeightMap(torch.zeros(40, 40), (-2.0, -2.0), 0.1)
+    assert hm_fast.is_flat
+    hm_slow = HeightMap(torch.zeros(40, 40), (-2.0, -2.0), 0.1)
+    hm_slow.is_flat = False  # Force full bilinear/nearest gather path to verify bit-for-bit parity
+
+    mdp_fast = MDP(kin, TerrainFeatures(hm_fast, "cpu"), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+    mdp_slow = MDP(kin, TerrainFeatures(hm_slow, "cpu"), default_q, G1_JOINT_NAMES, lo, hi, torch.full((NUM_JOINTS,), ACTION_SCALE))
+
+    s0 = (
+        torch.tensor([[0.2, -0.1, 0.78]]),
         torch.eye(3).unsqueeze(0),
-        torch.zeros(1, 3),
-        torch.zeros(1, 3),
-        default_q.unsqueeze(0),
-        torch.zeros(1, NUM_JOINTS),
+        torch.tensor([[0.6, -0.2, 0.05]]),
+        torch.tensor([[0.1, -0.1, 0.3]]),
+        default_q.unsqueeze(0).clone(),
+        torch.randn(1, NUM_JOINTS) * 0.5,
     )
-    terrain_f, geo = mdp.wm_inputs(air_state)
+    s1 = (
+        torch.tensor([[0.212, -0.104, 0.781]]),
+        torch.eye(3).unsqueeze(0),
+        torch.tensor([[0.62, -0.18, 0.03]]),
+        torch.tensor([[0.08, -0.12, 0.28]]),
+        default_q.unsqueeze(0) + 0.02,
+        s0[5] + 0.1,
+    )
+
+    # Flat short-circuit must match full HeightMap queries bit-for-bit on flat ground
+    ctx_f, ctx_s = mdp_fast.context(s0), mdp_slow.context(s0)
+    torch.testing.assert_close(ctx_f["tf"], ctx_s["tf"], atol=1e-6, rtol=0.0)
+    cmd = torch.tensor([[0.6, 0.0, 0.0]])
+    fh = bootstrap_footholds(1, "cpu")
+    ex_f = mdp_fast.perceive(s0, ctx_f, fh, noise=False, command=cmd)
+    ex_s = mdp_slow.perceive(s0, ctx_s, fh, noise=False, command=cmd)
+    torch.testing.assert_close(ex_f, ex_s, atol=1e-6, rtol=0.0)
+    cs_f = mdp_fast.terrain.critic_scan(s0[0], s0[1])
+    cs_s = mdp_slow.terrain.critic_scan(s0[0], s0[1])
+    torch.testing.assert_close(cs_f, cs_s, atol=1e-6, rtol=0.0)
+
+    # Semi-implicit WorldModel roundtrip: integrate(s0, targets(s0, s1, dt), dt) == s1
+    dt = 0.02
+    tgt = WorldModel.targets(s0, s1, dt)
+    rec = WorldModel.integrate(s0, tgt, dt)
+    for a, b in zip(rec, s1, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+
+    # Differentiable step w.r.t. action target & state
+    wm = WorldModel(mdp_fast.terrain.wm_dim, (64, 64))
+    s_req = tuple(t.clone().requires_grad_(True) for t in s0)
+    action_tgt = default_q.unsqueeze(0).clone().requires_grad_(True)
     xi_n = normalize_xi(torch.zeros(1, XI_DIM))
-    _, _, forces_air, p_load_air = wm.step_full(air_state, terrain_f, default_q.unsqueeze(0), default_q.unsqueeze(0), xi_n, geo)
-    assert forces_air.abs().max() < 1e-4
-    assert p_load_air.max() < 1e-4
-
-    ground_state = (
-        torch.tensor([[0.0, 0.0, 0.78]], requires_grad=True),
-        torch.eye(3).unsqueeze(0),
-        torch.zeros(1, 3),
-        torch.zeros(1, 3),
-        default_q.unsqueeze(0).clone().requires_grad_(True),
-        torch.zeros(1, NUM_JOINTS),
-    )
-    target = default_q.unsqueeze(0).clone().requires_grad_(True)
-    terrain_f, geo = mdp.wm_inputs(ground_state)
-    next_s, logits, forces, _ = wm.step_full(ground_state, terrain_f, target, default_q.unsqueeze(0), xi_n, geo)
-    loss = next_s[0].sum() + logits.sum() + forces.sum()
-    loss.backward()
-    assert target.grad is not None and torch.isfinite(target.grad).all()
-    assert ground_state[0].grad is not None and torch.isfinite(ground_state[0].grad).all()
+    ns, logits = wm.step(s_req, mdp_fast.wm_terrain(s_req), action_tgt, default_q.unsqueeze(0), xi_n, dt)
+    (ns[0].sum() + logits.sum()).backward()
+    assert action_tgt.grad is not None and torch.isfinite(action_tgt.grad).all()
+    assert s_req[0].grad is not None and torch.isfinite(s_req[0].grad).all()
 
 
 def test_trainer_full_loop_and_resume(tmp_path):

@@ -39,6 +39,7 @@ class HeightMap:
         stair: torch.Tensor | None = None,
     ):
         self.h = heights.float()
+        self.is_flat = bool(torch.all(self.h == 0.0))
         self.ox, self.oy = float(origin_xy[0]), float(origin_xy[1])
         self.res = float(res)
         self.nx, self.ny = self.h.shape
@@ -49,10 +50,14 @@ class HeightMap:
 
     def query(self, xy: torch.Tensor) -> torch.Tensor:
         """Bilinear terrain height at world xy (..., 2); differentiable w.r.t. xy."""
+        if self.is_flat:
+            return torch.zeros_like(xy[..., 0])
         return _bilinear_sample(self.h, xy, self.ox, self.oy, self.res)
 
     def query_nearest(self, xy: torch.Tensor) -> torch.Tensor:
         """Nearest-node terrain height at world xy (..., 2)."""
+        if self.is_flat:
+            return torch.zeros_like(xy[..., 0])
         return self.h[self.nearest_indices(xy)]
 
     def nearest_indices(self, xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -217,6 +222,19 @@ class TerrainFeatures:
         foot_rot_w: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns (features, foot_clearance, sole_roughness, unsupported_pair)."""
+        if self.hm.is_flat:
+            lead = base_pos_w.shape[:-1]
+            nb = self.base_grid.shape[0]
+            nf = self.foot_grid.shape[0]
+            pelvis_height = base_pos_w[..., 2:3]
+            base_scan = base_pos_w.new_zeros(*lead, nb)
+            clearance = foot_pos_w[..., 2]
+            rel_flat = base_pos_w.new_zeros(*lead, 2 * nf)
+            features = torch.cat((pelvis_height, base_scan, clearance, rel_flat), dim=-1)
+            roughness = torch.zeros_like(clearance)
+            unsupported = base_pos_w.new_zeros(*lead, 2, 2)
+            return features, clearance, roughness, unsupported
+
         rot_2d = self._yaw2(base_rot_mat_w)
         h_base = self.hm.query(base_pos_w[..., :2])
         pelvis_height = (base_pos_w[..., 2] - h_base).unsqueeze(-1)
@@ -252,5 +270,9 @@ class TerrainFeatures:
         return {"phi": foot_pos_w[..., 2] - h_top, "n": normal, "x": foot_pos_w, "foot_R": foot_rot_w}
 
     def critic_scan(self, base_pos_w: torch.Tensor, base_rot_mat_w: torch.Tensor) -> torch.Tensor:
+        if self.hm.is_flat:
+            return (base_pos_w[..., 2:3] - NOMINAL_HEIGHT).clamp(-1.0, 1.0).expand(
+                *base_pos_w.shape[:-1], self.critic_dim
+            )
         pts = self._points(base_pos_w[..., :2], self._yaw2(base_rot_mat_w), self.critic_grid)
         return (base_pos_w[..., 2, None] - self.hm.query(pts) - NOMINAL_HEIGHT).clamp(-1.0, 1.0)

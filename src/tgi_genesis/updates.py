@@ -92,30 +92,27 @@ class TrainingUpdates:
         s1: torch.Tensor,
         c1: torch.Tensor,
         mask: torch.Tensor,
-        f1: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         wm_cfg = self.config.world_model
         state = unflatten_state(s[:, 0])
-        preds, logits_list, forces_list = [], [], []
+        preds, logits_list = [], []
         for step_idx in range(wm_cfg["window"]):
-            tf, geo = self.mdp.wm_inputs(state)
-            state, logits, forces, _ = self.wm.step_full(
+            tf = self.mdp.wm_terrain(state)
+            state, logits = self.wm.step(
                 state,
                 tf,
                 self.mdp.joint_target(a[:, step_idx]),
                 self.mdp.joint_target(a_prev[:, step_idx]),
                 normalize_xi(xi[:, step_idx]),
-                geo,
+                self.dt,
             )
             preds.append(state)
             logits_list.append(logits)
-            forces_list.append(forces)
 
         s_hat = tuple(torch.stack([pred[i] for pred in preds], dim=1) for i in range(6))
         logits_all = torch.stack(logits_list, dim=1)
-        forces_all = torch.stack(forces_list, dim=1)
 
-        std = torch.maximum(self.wm.output_normalizer.std(), self.err_floor)
+        std = torch.maximum(self.wm.increment_normalizer.std(), self.err_floor)
         err = ((self.wm.state_error(s_hat, unflatten_state(s1)) / std) ** 2).mean(-1)
         bce = nn.functional.binary_cross_entropy_with_logits(logits_all, c1, reduction="none").mean(-1)
         batch_size = s1.shape[0]
@@ -123,12 +120,7 @@ class TrainingUpdates:
         l_contact = (bce * mask).sum() / batch_size
         acc = ((((logits_all > 0).float() == c1).float().mean(-1)) * mask).sum() / mask.sum().clamp(min=1.0)
 
-        l_force = nn.functional.smooth_l1_loss(
-            forces_all / self.wm.F0, f1 / self.wm.F0, reduction="none"
-        ).sum(-1).mean(-1)
-        l_force = (l_force * mask).sum() / batch_size
-
-        total_loss = l_dyn + wm_cfg["contact_weight"] * l_contact + wm_cfg["force_weight"] * l_force
+        total_loss = l_dyn + wm_cfg["contact_weight"] * l_contact
         return total_loss, l_dyn, err[:, -1], acc
 
     def update_world_model(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -143,7 +135,6 @@ class TrainingUpdates:
             windows["s1"],
             windows["c1"],
             windows["mask"],
-            windows["f1"],
         )
         self.timer.record("wm_forward")
         self.opt_wm.zero_grad(set_to_none=True)
@@ -195,13 +186,13 @@ class TrainingUpdates:
     ):
         action_isaac = self.pi(obs.unsqueeze(1), extra)
         action_mj = self.mdp.jmap.to_mj(action_isaac)
-        next_state, logits, _, _ = self.wm.step_full(
+        next_state, logits = self.wm.step(
             state,
             ctx["tf"],
             self.mdp.joint_target(action_mj),
             self.mdp.joint_target(a_prev),
             xi_n,
-            ctx["geo"],
+            self.dt,
         )
         next_ctx = self.mdp.context(next_state)
         next_cmd_state = tick_cmd_state(cmd_state, self.dt, self.cmd_cfg)
@@ -282,7 +273,7 @@ class TrainingUpdates:
         prev_states = [state0] + states[:-1]
         s_all = tuple(flat([st[i] for st in states]) for i in range(6))
         s_prev_all = tuple(flat([st[i] for st in prev_states]) for i in range(6))
-        ctx_all = {k: flat([kt[k] for kt in ctxs]) for k in ctxs[0] if k != "geo"}
+        ctx_all = {k: flat([kt[k] for kt in ctxs]) for k in ctxs[0]}
         cmd_all = flat(cmds_seen)
         rewards, dones = self.reward_and_termination(
             s_all, s_prev_all, ctx_all, flat(contacts), flat(actions), flat(prev_actions), cmd_all

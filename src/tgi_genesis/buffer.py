@@ -19,7 +19,6 @@ BUFFER_FIELDS = {
     "xi": (XI_DIM, torch.float32),
     "ep_step": ((), torch.int32),
     "done": ((), torch.bool),
-    "f1": ((NUM_FEET, 3), torch.float32),
 }
 
 
@@ -54,7 +53,7 @@ class ReplayBuffer:
         self,
         batch_size: int,
         window_length: int,
-        keys: tuple[str, ...] = ("s", "s1", "a", "a_prev", "xi", "c1", "done", "f1"),
+        keys: tuple[str, ...] = ("s", "s1", "a", "a_prev", "xi", "c1", "done"),
         recent: int | None = None,
         env_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
