@@ -163,11 +163,11 @@ def render_videos(
         )
         try:
             mdp = _build_mdp(sim, config, saved_cfg, dev)
+            sim._cmd_state[:, :3] = cmd_tensor
+            sim._cmd_state[:, 3:7] = 0.0
+            sim._cmd_state[:, 7] = 1e6
             sim.vel_command_b.copy_(cmd_tensor)
-            sim.heading_target.zero_()
-            sim.is_standing_env.zero_()
-            sim.is_turning_env.zero_()
-            sim.cmd_time_left.fill_(1e6)
+            start_xy = sim.robot.get_pos()[0, :2].clone()
 
             mp4_path = out_dir / f"{terrain_name}_lvl{level}.mp4"
             fell = False
@@ -185,7 +185,7 @@ def render_videos(
                         fell = True
                     writer.append_data(sim.render_frame(0))
 
-            dist = float((sim.robot.get_pos()[0, :2] - sim.start_xy[0]).norm())
+            dist = float((sim.robot.get_pos()[0, :2] - start_xy).norm())
             summary[terrain_name] = {
                 "video": str(mp4_path),
                 "level": level,
@@ -200,15 +200,15 @@ def render_videos(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate a trained TGI Genesis checkpoint.")
-    parser.add_argument("--config", default="config.json")
+    parser.add_argument("--config", default="config_amp.json")
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--num-envs", type=int, default=22)
+    parser.add_argument("--num-envs", type=int, default=64)
     parser.add_argument("--num-steps", type=int, default=500)
     parser.add_argument("--device", default=None)
     parser.add_argument("--video-dir", default=None, help="If set, render 50 FPS MP4 videos to this directory.")
     parser.add_argument(
         "--terrains",
-        default="flat,pyramid_stairs,stepping_stones,boxes",
+        default="flat",
         help="Comma-separated terrain names to render when --video-dir is set.",
     )
     parser.add_argument("--level", type=int, default=2, help="Difficulty level (0..9) for video rendering.")
