@@ -50,14 +50,14 @@ class RewardConfig:
     w_lin: float = 1.0
     std_lin: float = 0.5
     w_ang: float = 1.0
-    std_ang: float = 0.5
+    std_ang: float = 0.75
     w_body_ang_vel_xy: float = 0.5
     w_joint_acc: float = -2.5e-7
     w_limits: float = -10.0
     w_action_rate: float = -0.01
     w_slip: float = -0.25
     w_self_collision: float = -0.1
-    w_wrist_pose: float = -0.2
+    w_wrist_pose: float = 0.0
     term_angle: float = 0.7
     term_height: float = 0.3
 
@@ -68,7 +68,7 @@ class CommandConfig:
 
     lin_vel_x: tuple[float, float] = (-2.0, 2.0)
     lin_vel_y: tuple[float, float] = (-0.5, 0.5)
-    ang_vel_z: tuple[float, float] = (-1.0, 1.0)
+    ang_vel_z: tuple[float, float] = (-1.8, 1.8)
     heading_range: tuple[float, float] = (-math.pi / 2.0, math.pi / 2.0)
     resample_time: tuple[float, float] = (3.0, 8.0)
     rel_standing: float = 0.05
@@ -96,10 +96,11 @@ def sample_cmd_state(n: int, device: str | torch.device, cfg: CommandConfig | No
     vy = torch.where(is_straight, torch.zeros_like(vy), vy)
     wz = torch.where(is_straight, torch.zeros_like(wz), wz)
     is_heading = torch.where(is_straight, torch.zeros_like(is_heading), is_heading)
-    # Ensure turning envs rotate fast enough to route cleanly into turn_l / turn_r (> 0.05)
+    # Match human 1-step turn speed distribution (~0.6..1.8 rad/s) so turning is never forced into slow shuffles
     wz_max = max(abs(c.ang_vel_z[0]), abs(c.ang_vel_z[1]), 0.25)
+    turn_lo = min(0.6, 0.5 * wz_max)
     turn_sign = torch.where(torch.rand(n, device=device) < 0.5, -1.0, 1.0)
-    turn_wz = turn_sign * torch.empty(n, device=device).uniform_(0.2, wz_max)
+    turn_wz = turn_sign * torch.empty(n, device=device).uniform_(turn_lo, wz_max)
     wz = torch.where(is_turning > 0.5, turn_wz, wz)
     time_left = torch.empty(n, device=device).uniform_(c.resample_time[0], c.resample_time[1])
     return torch.stack((vx, vy, wz, heading, is_heading, is_standing, is_turning, time_left), dim=-1)

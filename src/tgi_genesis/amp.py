@@ -231,7 +231,7 @@ class AMPTrainer:
                     torch.full_like(self.disc.sigma_imag, scale_floor),
                 )
                 sig_c = torch.matmul(cond.to(dtype=eff_sig.dtype), eff_sig)
-                scale = torch.clamp(sig_c, min=scale_floor)
+                scale = torch.clamp(0.6 * sig_c, min=scale_floor, max=max(scale_floor, 9.0))
                 z = (d - mu_r) / scale
                 return 0.5 * (1.0 + z / torch.sqrt(1.0 + z * z))
         if scale_floor > 0.0:

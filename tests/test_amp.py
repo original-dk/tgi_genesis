@@ -234,10 +234,10 @@ def test_instantamp_9_term_rewards_exact_formulas():
     task, reg = mdp.reward_components(s1, s0, ctx, contact, a, a_prev, cmd, dt)
 
     exp_lin = math.exp(-(0.5**2) / (0.5**2))
-    exp_ang = math.exp(-(0.0 / (0.5**2) + 0.25 / (3.14**2)))
+    exp_ang = math.exp(-(0.0 / (0.75**2) + 0.25 / (3.14**2)))
     exp_root_rot = math.exp(-0.25 / (3.14**2))
     assert abs(float(mdp.track_ang(s1, cmd)[0]) - 1.0) < 1e-6
-    assert abs(float(mdp.track_ang(s1, torch.zeros_like(cmd))[0]) - math.exp(-(0.8**2) / (0.5**2))) < 1e-6
+    assert abs(float(mdp.track_ang(s1, torch.zeros_like(cmd))[0]) - math.exp(-(0.8**2) / (0.75**2))) < 1e-6
     exp_acc = NUM_JOINTS * ((2.0 / dt) ** 2)
     exp_lim = float((torch.relu(mdp.soft_lo - q1) + torch.relu(q1 - mdp.soft_hi)).sum())
     exp_task = (1.0 * exp_lin + 1.0 * exp_ang) * dt
@@ -247,7 +247,6 @@ def test_instantamp_9_term_rewards_exact_formulas():
         - 10.0 * exp_lim
         - 0.01 * NUM_JOINTS
         - 0.25 * 3.0
-        - 0.2 * 1.5
     ) * dt
     assert abs(float(task[0]) - exp_task) < 1e-5
     assert abs(float(reg[0]) - exp_reg) < 1e-5
@@ -271,7 +270,7 @@ def test_shared_command_state_and_tick():
     assert not (standing & turning).any()
     assert torch.allclose(obs_cmd[standing], torch.zeros_like(obs_cmd[standing]))
     assert torch.allclose(obs_cmd[turning, :2], torch.zeros_like(obs_cmd[turning, :2]))
-    assert (obs_cmd[turning, 2].abs() >= 0.2).all()
+    assert (obs_cmd[turning, 2].abs() >= 0.6).all()
 
     # Force expiry and verify tick resamples
     cs_exp = cs.clone()
