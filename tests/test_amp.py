@@ -25,7 +25,7 @@ from tgi_genesis.mdp import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DATASET_PATH = REPO_ROOT / "data" / "amp_g1_wgan_flat8.npz"
+DATASET_PATH = REPO_ROOT / "data" / "amp_g1_wgan_flat8_pure.npz"
 
 
 def _random_state(batch: int = 8, requires_grad: bool = False):
@@ -73,7 +73,8 @@ def test_flat8_dataset_and_rsi_bank():
     assert by_mode.shape == (32, 10, 76) and torch.isfinite(by_mode).all()
 
     rsi = ds.rsi_bank()
-    n = ds.frames.shape[0]
+    n = rsi["z"].shape[0]
+    assert 0 < n <= ds.frames.shape[0]
     assert rsi["z"].shape == (n,) and float(rsi["z"].min()) > 0.4 and float(rsi["z"].max()) < 1.2
     assert rsi["quat"].shape == (n, 4)
     assert torch.allclose(rsi["quat"].norm(dim=-1), torch.ones(n), atol=1e-3)
@@ -155,6 +156,8 @@ def test_8mode_cond_running_norm_and_wgan_step():
     )
     trainer = AMPTrainer(cfg, torch.device("cpu"))
     assert trainer.disc.cond_dim == 8
+    assert trainer.disc.net[0].in_features == 4 * AMP_FRAME_DIM
+    assert trainer.disc.net[-1].out_features == 8
     rob = torch.randn(32, 4, AMP_FRAME_DIM)
     wt = torch.ones(32)
     c_batch = torch.zeros(32, AMP_COND_DIM)
@@ -163,6 +166,8 @@ def test_8mode_cond_running_norm_and_wgan_step():
     m = trainer.update_step(rob, wt, c_batch)
     assert all(torch.isfinite(torch.tensor(v)) for v in m.values())
     assert m["amp_gp"] >= 0.0 and m["amp_usable"] == 1.0
+    for k in ("amp_gap_turn", "amp_gap_walk", "amp_gap_jog"):
+        assert k in m
     assert bool(trainer.disc.mu_mode_init[0]) and bool(trainer.disc.mu_mode_init[3])
     assert not bool(trainer.disc.mu_mode_init[1])
 
@@ -185,9 +190,9 @@ def test_8mode_cond_running_norm_and_wgan_step():
     assert all(p.grad is None or torch.allclose(p.grad, torch.zeros_like(p.grad)) for p in trainer.disc.parameters())
 
     assert trainer.ramp(0) == 0.0
-    assert trainer.ramp(500) == 0.0
-    assert abs(trainer.ramp(2500) - 0.5) < 1e-6
-    assert trainer.ramp(5000) == 1.0
+    assert trainer.ramp(400) == 0.0
+    assert abs(trainer.ramp(1000) - 0.5) < 1e-6
+    assert trainer.ramp(1600) == 1.0
     trainer.load_state_dict(trainer.state_dict())
 
 
@@ -328,7 +333,20 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     m0 = json.loads(lines[0])
     m2 = json.loads(lines[-1])
     assert m0["amp_ramp"] == 0.0 and m2["amp_ramp"] == 1.0
-    for key in ("amp_loss", "amp_gp", "amp_d_demo", "amp_d_robot", "amp_usable", "amp_r_style", "wm_gated", "gn_gated"):
+    for key in (
+        "amp_loss",
+        "amp_gp",
+        "amp_d_demo",
+        "amp_d_robot",
+        "amp_usable",
+        "amp_gap_turn",
+        "amp_gap_walk",
+        "amp_gap_jog",
+        "amp_r_style",
+        "amp_sat",
+        "wm_gated",
+        "gn_gated",
+    ):
         assert key in m2, f"Missing {key}"
     assert abs(m2["sim_r"] - (m2["task_sim_r"] + m2["reg_sim_r"] + m2["style_sim_r"])) < 1e-4
 

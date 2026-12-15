@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/instantamp_flat8",
+  "log_dir": "runs/instantamp_flat8_v2",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -85,7 +85,7 @@
     "ema": 0.995,
     "gamma": 0.99,
     "lam": 0.95,
-    "cmd_fresh": 0.5,
+    "cmd_fresh": 0.25,
     "critic_epochs": 5,
     "critic_minibatches": 4,
     "wm_only_iters": 200
@@ -102,22 +102,23 @@
   },
 
   "amp_prior": {
-    "dataset_path": "data/amp_g1_wgan_flat8.npz",
-    "jog_lo": 0.95,
-    "jog_hi": 1.25,
+    "dataset_path": "data/amp_g1_wgan_flat8_pure.npz",
+    "jog_lo": 1.10,
+    "jog_hi": 1.45,
     "frames": 10,
     "hidden": [1024, 512],
-    "lerp": 0.5,
+    "lerp": 0.6,
     "style_scale": 5.0,
     "track_lo": 0.25,
     "lr": 0.0001,
     "gp_weight": 10.0,
-    "drift": 0.001,
+    "drift": 0.01,
+    "wrong_cond_frac": 0.15,
     "batch_size": 4096,
     "steps": 2,
     "recent": 100,
-    "delay_iters": 500,
-    "ramp_iters": 4000
+    "delay_iters": 400,
+    "ramp_iters": 1200
   },
 
   "reward": {

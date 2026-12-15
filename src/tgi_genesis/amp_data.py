@@ -19,7 +19,7 @@ from scipy.spatial.transform import Rotation, Slerp
 
 from .g1 import CONTROL_DT, G1_JOINT_NAMES, G1_MJCF_PATH, NUM_JOINTS
 from .kinematics import G1Kinematics
-from .rotations import mat_to_quat, mv3, yaw_mat
+from .rotations import mat_to_quat, mv3, quat_to_mat, yaw_mat
 
 AMP_FRAME_DIM = NUM_JOINTS + NUM_JOINTS + 3 + 3 + 12  # 76
 AMP_MODES: tuple[str, ...] = ("idle", "turn_l", "turn_r", "walk_fwd", "jog_fwd", "walk_bwd", "jog_bwd", "side")
@@ -45,6 +45,11 @@ LOCOMOTION_CLIPS: tuple[str, ...] = (
     "220713/jog_forward_loop_001__A021.csv",
     "220713/jog_forward_loop_003__A021.csv",
     "220713/jog_forward_stop_001__A021.csv",
+    "220714/jog_forward_loop_001__A026.csv",
+    "220714/jog_forward_loop_002__A026.csv",
+    "220714/jog_forward_loop_003__A026.csv",
+    "220714/jog_forward_loop_004__A026.csv",
+    "220714/jog_forward_loop_005__A026.csv",
     "220713/jog_backward_start_001__A021.csv",
     "220713/jog_backward_loop_001__A021.csv",
     "220713/jog_backward_loop_002__A021.csv",
@@ -164,7 +169,7 @@ def load_bones_seed_csv(
 
 def build_amp_dataset(
     src_root: str | Path,
-    out_path: str | Path = "data/amp_g1_wgan_flat8.npz",
+    out_path: str | Path = "data/amp_g1_wgan_flat8_pure.npz",
     *,
     idle_clips: tuple[str, ...] = IDLE_CLIPS,
     loco_clips: tuple[str, ...] = LOCOMOTION_CLIPS,
@@ -239,8 +244,46 @@ def build_amp_dataset(
     }
 
 
+def _filter_mode_windows(
+    mode: int,
+    st: np.ndarray,
+    v_yaw: np.ndarray,
+    wz: np.ndarray,
+    window: int,
+) -> np.ndarray:
+    """Zero-splice physical activity filter: keep only contiguous ``window``-frame starts matching ``mode``."""
+    if len(st) == 0:
+        return st
+    idx = st[:, None] + np.arange(window, dtype=np.int64)[None, :]
+    vx_m = v_yaw[idx, 0].mean(axis=1)
+    vy_m = v_yaw[idx, 1].mean(axis=1)
+    vxy_m = np.hypot(v_yaw[idx, 0], v_yaw[idx, 1]).mean(axis=1)
+    wz_m = wz[idx].mean(axis=1)
+    abs_wz_m = np.abs(wz[idx]).mean(axis=1)
+
+    if mode == 0:  # idle
+        keep = (vxy_m < 0.08) & (abs_wz_m < 0.08)
+    elif mode == 1:  # turn_l
+        keep = (wz_m >= 0.30) & (vxy_m < 0.45)
+    elif mode == 2:  # turn_r
+        keep = (wz_m <= -0.30) & (vxy_m < 0.45)
+    elif mode == 3:  # walk_fwd
+        keep = (vx_m >= 0.35) & (vx_m <= 1.35) & (np.abs(wz_m) < 0.50)
+    elif mode == 4:  # jog_fwd
+        keep = (vx_m >= 1.15) & (np.abs(wz_m) < 0.50)
+    elif mode == 5:  # walk_bwd
+        keep = (vx_m <= -0.35) & (vx_m >= -1.35) & (np.abs(wz_m) < 0.50)
+    elif mode == 6:  # jog_bwd
+        keep = (vx_m <= -1.05) & (np.abs(wz_m) < 0.50)
+    elif mode == 7:  # side
+        keep = (np.abs(vy_m) >= 0.30) & (np.abs(wz_m) < 0.50)
+    else:
+        keep = np.ones(len(st), dtype=bool)
+    return st[keep]
+
+
 class AMPMotionDataset:
-    """GPU-resident 8-mode 76-dim InstantAMP + RSI dataset."""
+    """GPU-resident 8-mode 76-dim InstantAMP + RSI dataset with zero-splice window-level purity filtering."""
 
     def __init__(self, npz_path: str | Path, window: int, device: torch.device):
         data = np.load(npz_path, allow_pickle=False)
@@ -256,19 +299,30 @@ class AMPMotionDataset:
             raise ValueError(f"Expected {AMP_COND_DIM} modes in {npz_path}, got {num_modes}")
         self.num_modes = num_modes
 
+        # Compute per-frame pelvis yaw-frame linear velocity and world yaw rate for zero-splice window filtering
+        with torch.no_grad():
+            q_wxyz = torch.from_numpy(data["root_quat"]).float()
+            lin_w = torch.from_numpy(data["root_lin_vel"]).float()
+            v_yaw = mv3(yaw_mat(quat_to_mat(q_wxyz)).transpose(-1, -2), lin_w).numpy()
+        wz = data["root_ang_vel"][:, 2]
+
         starts: list[np.ndarray] = []
         per_mode: list[list[np.ndarray]] = [[] for _ in range(num_modes)]
         cursor = 0
         for ci, length in enumerate(data["clip_lengths"]):
             n = int(length)
             if n >= self.window:
-                st = np.arange(cursor, cursor + n - self.window + 1, dtype=np.int64)
-                starts.append(st)
-                per_mode[int(clip_modes[ci])].append(st)
+                raw_st = np.arange(cursor, cursor + n - self.window + 1, dtype=np.int64)
+                mode = int(clip_modes[ci])
+                st = _filter_mode_windows(mode, raw_st, v_yaw, wz, self.window)
+                if len(st) > 0:
+                    starts.append(st)
+                    per_mode[mode].append(st)
             cursor += n
         if not starts:
-            raise ValueError(f"No clips in {npz_path} are at least {self.window} frames long.")
-        self.starts = torch.from_numpy(np.concatenate(starts)).to(device=device, dtype=torch.long)
+            raise ValueError(f"No valid active windows of length {self.window} in {npz_path}.")
+        all_starts_np = np.concatenate(starts)
+        self.starts = torch.from_numpy(all_starts_np).to(device=device, dtype=torch.long)
         self.offsets = torch.arange(self.window, device=device, dtype=torch.long)
 
         mode_arrays = [np.concatenate(arrs) if arrs else np.empty(0, dtype=np.int64) for arrs in per_mode]
@@ -284,13 +338,16 @@ class AMPMotionDataset:
         self.mode_starts_pad = torch.from_numpy(pad).to(device=device, dtype=torch.long)
         self.mode_lens = torch.from_numpy(lens).to(device=device, dtype=torch.long)
 
+        # Pure RSI bank: sample only from frames belonging to valid active windows
+        active_frames = np.unique((all_starts_np[:, None] + np.arange(self.window, dtype=np.int64)[None, :]).reshape(-1))
+        af_t = torch.from_numpy(active_frames).to(device=device, dtype=torch.long)
         self._rsi = {
-            "z": torch.from_numpy(data["root_z"]).to(device=device, dtype=torch.float32),
-            "quat": torch.from_numpy(data["root_quat"]).to(device=device, dtype=torch.float32),
-            "lin_vel": torch.from_numpy(data["root_lin_vel"]).to(device=device, dtype=torch.float32),
-            "ang_vel": torch.from_numpy(data["root_ang_vel"]).to(device=device, dtype=torch.float32),
-            "q": self.frames[:, :NUM_JOINTS],
-            "qd": self.frames[:, NUM_JOINTS : 2 * NUM_JOINTS],
+            "z": torch.from_numpy(data["root_z"][active_frames]).to(device=device, dtype=torch.float32),
+            "quat": torch.from_numpy(data["root_quat"][active_frames]).to(device=device, dtype=torch.float32),
+            "lin_vel": torch.from_numpy(data["root_lin_vel"][active_frames]).to(device=device, dtype=torch.float32),
+            "ang_vel": torch.from_numpy(data["root_ang_vel"][active_frames]).to(device=device, dtype=torch.float32),
+            "q": self.frames[af_t, :NUM_JOINTS],
+            "qd": self.frames[af_t, NUM_JOINTS : 2 * NUM_JOINTS],
         }
 
     def rsi_bank(self) -> dict[str, torch.Tensor]:
@@ -317,7 +374,7 @@ class AMPMotionDataset:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Pack BONES-SEED G1 CSV motions into 8-mode InstantAMP + RSI .npz.")
     parser.add_argument("--src", default=r"D:\Downloads\g1\g1\csv", help="Root directory of BONES-SEED G1 CSVs.")
-    parser.add_argument("--out", default="data/amp_g1_wgan_flat8.npz", help="Output .npz path.")
+    parser.add_argument("--out", default="data/amp_g1_wgan_flat8_pure.npz", help="Output .npz path.")
     parser.add_argument("--no-mirror", action="store_true", help="Do not include *_M.csv mirrored clips.")
     args = parser.parse_args(argv)
     stats = build_amp_dataset(args.src, args.out, include_mirrored=not args.no_mirror)

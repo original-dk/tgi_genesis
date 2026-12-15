@@ -171,7 +171,8 @@ class TrainingUpdates:
             windows = self.buffer.sample_windows(
                 bs, F, keys=("s", "s1", "cmd", "done", "amp_ok"), recent=int(cfg.recent), env_ids=self.amp_envs
             )
-            wt = (windows["mask"][:, -1] > 0.5).float() * windows["amp_ok"].amin(dim=1)
+            cmd_const = ((windows["cmd"][:, -1:] - windows["cmd"]).abs().amax(dim=(-1, -2)) < 1e-3).float()
+            wt = (windows["mask"][:, -1] > 0.5).float() * windows["amp_ok"].amin(dim=1) * cmd_const
             with torch.no_grad():
                 feats = self.amp_frame_fn(unflatten_state(windows["s"]))
             cond = command_to_amp_cond(windows["cmd"][:, -1], float(cfg.jog_lo), float(cfg.jog_hi))
@@ -281,6 +282,7 @@ class TrainingUpdates:
         xi, a_prev = start["xi"], start["a_prev"]
         cmd_state = start["cmd_state"]
         cmd_fresh = float(pi_cfg["cmd_fresh"])
+        fresh_mask = torch.zeros(batch_size, 1, dtype=torch.bool, device=dev)
         if cmd_fresh > 0.0:
             fresh_mask = torch.rand(batch_size, 1, device=dev) < cmd_fresh
             cmd_state = torch.where(fresh_mask, sample_cmd_state(batch_size, dev, self.cmd_cfg), cmd_state)
@@ -373,11 +375,15 @@ class TrainingUpdates:
                 .view(horizon, batch_size, -1)
                 .transpose(0, 1)
             )
-            style = self.amp_trainer.style_reward(wins, cond, update_imag_mu=True).transpose(0, 1)  # (H, B), BPTT through D
+            t_idx = torch.arange(horizon, device=dev).unsqueeze(0)
+            amp_valid = ((~fresh_mask) | (t_idx >= F)).float()  # (B, H): exclude old-history transient on fresh jumps
+            style = self.amp_trainer.style_reward(
+                wins, cond, valid_mask=amp_valid, update_imag_mu=True
+            ).transpose(0, 1)  # (H, B), BPTT through D
             r_lin = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
             r_ang = self.mdp.track_ang(s_all, cmd_all).view(horizon, batch_size)
             gate = float(acfg.track_lo) + r_lin * r_ang
-            r_amp = lerp * self.dt * amp_ramp * gate * style
+            r_amp = lerp * self.dt * amp_ramp * amp_valid.transpose(0, 1) * gate * style
             rewards = (1.0 - lerp) * rewards + r_amp
             self.last_amp_r_style = (r_amp.detach() / self.dt).mean()
         else:

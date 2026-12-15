@@ -315,9 +315,9 @@ class Trainer:
             # 1. Collect simulator steps
             self.collect(env_steps, self.fpm_active(it))
 
-            # 2. AMP discriminator updates on fresh noise-free windows
+            # 2. AMP discriminator updates on fresh noise-free windows (after WM-only warmup)
             amp_ramp = self.amp_trainer.ramp(it)
-            amp_metrics = self.updates.update_amp()
+            amp_metrics = self.updates.update_amp() if it >= wm_only_iters else {}
 
             # 3. World model updates + InstantAMP wm_gate health check
             wm_losses: list[float] = []
@@ -358,7 +358,7 @@ class Trainer:
 
             # 5. Policy & Critic updates (gated by wm_only_iters and wm_ok)
             if it >= wm_only_iters and wm_ok:
-                pi_loss_acc = v_loss_acc = imag_r_acc = gn_acc = surv_acc = r_style_acc = gn_gated_acc = 0.0
+                pi_loss_acc = v_loss_acc = imag_r_acc = gn_acc = surv_acc = r_style_acc = sat_acc = gn_gated_acc = 0.0
                 for u in range(pi_updates):
                     pl, vl, ir, gn, sv = self.updates.update_policy(
                         self.fpm_active(it), amp_ramp=amp_ramp, first_pi=(it == wm_only_iters and u == 0)
@@ -369,6 +369,7 @@ class Trainer:
                     gn_acc += float(gn)
                     surv_acc += float(sv)
                     r_style_acc += float(self.updates.last_amp_r_style)
+                    sat_acc += float(self.amp_trainer.last_imag_sat)
                     gn_gated_acc += float(self.updates.last_gn_gated)
                 inv_u = 1.0 / float(pi_updates)
                 metrics.update(
@@ -378,6 +379,7 @@ class Trainer:
                     grad_norm=gn_acc * inv_u,
                     survival=surv_acc * inv_u,
                     amp_r_style=r_style_acc * inv_u,
+                    amp_sat=sat_acc * inv_u,
                     gn_gated=gn_gated_acc * inv_u,
                     nonfinite_pi=self.updates.nonfinite_pi,
                 )
