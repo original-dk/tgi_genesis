@@ -460,6 +460,10 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     m0 = json.loads(lines[0])
     m2 = json.loads(lines[-1])
     assert m0["amp_ramp"] == 0.0 and m2["amp_ramp"] == 1.0
+    sym_keys = ("sym_loss", "sym_loss_turn", "sym_loss_walk", "sym_loss_jog", "sym_loss_idle", "pi_sym_ms")
+    assert all(m0[k] == 0 for k in sym_keys)
+    assert all(math.isfinite(m2[k]) and m2[k] >= 0 for k in sym_keys)
+    assert m2["sym_loss"] > 0 and m2["sym_loss_turn"] > 0 and m2["pi_sym_ms"] > 0
     for key in (
         "amp_loss",
         "amp_gp",
@@ -483,6 +487,7 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
 
     # Resume test
     cfg.iterations = 4
+    cfg.policy["sym_coef"] = 0.0
     cfg.reward["w_turn_progress"] = 0.0
     resumed = Trainer(cfg, sim=FakeLocoSim(cfg.num_envs, "cpu"))
     resumed.load(ckpt)
@@ -490,3 +495,5 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     resumed.run()
     assert resumed.iteration == 4
     assert "turn_frame" not in resumed.buffer.data
+    last = json.loads((ckpt.parent / "metrics.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert all(last[k] == 0 for k in sym_keys)

@@ -8,7 +8,7 @@ import torch
 from torch import nn
 
 from .amp import AMPTrainer, command_to_amp_cond
-from .g1 import NUM_JOINTS, XY_DRIFT, Z_DRIFT
+from .g1 import NUM_JOINTS, XY_DRIFT, Z_DRIFT, mirror_joints, mirror_proprio, mirror_scan
 from .mdp import (
     MDP,
     CommandConfig,
@@ -24,6 +24,35 @@ from .timing import TrainingTimer
 
 # Floor of the per-dimension state error scale: pos(3), rot(3), lin_vel(3), ang_vel(3), q(29), qd(29)
 ERR_FLOOR = (3e-3,) * 3 + (5e-3,) * 3 + (2e-2,) * 3 + (5e-2,) * 3 + (3e-3,) * NUM_JOINTS + (5e-2,) * NUM_JOINTS
+
+
+SYM_METRICS = ("sym_loss", "sym_loss_turn", "sym_loss_walk", "sym_loss_jog", "sym_loss_idle")
+
+
+def policy_symmetry_loss(
+    policy: nn.Module, obs: torch.Tensor, extra: torch.Tensor, jog_lo: float, jog_hi: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Train both mirror branches in Isaac order, with no gradients into the imagined trajectory."""
+    obs, extra = obs.detach(), extra.detach()
+    obs_pair = torch.cat((obs, mirror_proprio(obs)))
+    extra_pair = torch.cat((extra, mirror_scan(extra)))
+    original, mirrored = policy(obs_pair.unsqueeze(1), extra_pair).float().chunk(2)
+    error = (mirrored - mirror_joints(original)).square().mean(-1)
+
+    # Keep sums and effective sample counts, including fractional walk/jog and diagonal commands.
+    cond = command_to_amp_cond(obs[:, 9:12], jog_lo, jog_hi)
+    weights = torch.stack(
+        (
+            torch.ones_like(error),
+            cond[:, 1] + cond[:, 2],
+            cond[:, 3] + cond[:, 5],
+            cond[:, 4] + cond[:, 6],
+            cond[:, 0],
+        ),
+        dim=0,
+    )
+    stats = torch.stack(((weights * error.detach()).sum(-1), weights.sum(-1)))
+    return error.mean(), stats
 
 
 def set_requires_grad(*modules: nn.Module | None, enabled: bool) -> None:
@@ -71,6 +100,12 @@ class TrainingUpdates:
         self.timer = TrainingTimer(config.profile_speed, self.device)
         self.err_floor = torch.tensor(ERR_FLOOR, device=self.device)
         self.imag_unroll = math.gcd(int(config.policy["horizon"]), 4)
+        self.sym_coef = float(config.policy.get("sym_coef", 0.0))
+        self.sym_stats = torch.zeros(2, len(SYM_METRICS), device=self.device)
+        self.sym_loss_fn = policy_symmetry_loss
+        if self.sym_coef:
+            # Sampling should not perturb the noise or command RNG used by the baseline.
+            self.sym_rng = torch.Generator(device=self.device).manual_seed(config.seed + 1)
 
         self.gn_ema = 0.0
         self.nonfinite_pi = 0
@@ -86,6 +121,8 @@ class TrainingUpdates:
             if config.compile_world_model:
                 self.compute_wm_loss = torch.compile(self.compute_wm_loss, options=opts)
             if config.compile_policy:
+                if self.sym_coef:
+                    self.sym_loss_fn = torch.compile(self.sym_loss_fn, options=opts)
                 self.imagine_chunk = torch.compile(self.imagine_chunk, options=opts)
                 self.reward_and_termination = torch.compile(self.reward_and_termination, options=opts)
                 self.critic_features = torch.compile(self.critic_features, options=opts)
@@ -93,6 +130,13 @@ class TrainingUpdates:
                 self.foot_vel_fn = torch.compile(self.mdp.kin.foot_velocities, options=opts)
                 self.critic_fn = torch.compile(self.critic, options=opts)
                 self._critic_mb_loss = torch.compile(self._critic_mb_loss, options=opts)
+
+    def report_symmetry(self) -> dict[str, float]:
+        """Return unscaled, sample-weighted losses over all updates since the previous log."""
+        sums, counts = self.sym_stats
+        means = (sums / counts.clamp_min(1e-12)).tolist()
+        self.sym_stats.zero_()
+        return dict(zip(SYM_METRICS, means, strict=True))
 
     def compute_wm_loss(
         self,
@@ -197,12 +241,18 @@ class TrainingUpdates:
         xy_d: torch.Tensor,
         z_d: torch.Tensor,
         use_fpm: bool,
+        sym_indices: torch.Tensor | None = None,
     ):
         """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
         s_list, tf_list, fp_list, hb_list = [], [], [], []
         c_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], []
         turn_list = []
-        for _ in range(self.imag_unroll):
+        sym_obs, sym_extra = [], []
+        for step in range(self.imag_unroll):
+            if sym_indices is not None:
+                idx = sym_indices[step]
+                sym_obs.append(obs.detach().index_select(0, idx))
+                sym_extra.append(extra.detach().index_select(0, idx))
             ap_list.append(a_prev)
             cs_list.append(cmd)
             action_isaac = self.pi(obs.unsqueeze(1), extra)
@@ -258,6 +308,7 @@ class TrainingUpdates:
             torch.stack(cs_list, dim=0),
             torch.stack(cn_list, dim=0),
             torch.stack(turn_list) if turn_list else None,
+            (torch.cat(sym_obs), torch.cat(sym_extra)) if sym_obs else None,
         )
 
     def reward_and_termination(self, state, prev_state, ctx, contact, action, last_action, cmd):
@@ -317,7 +368,14 @@ class TrainingUpdates:
         self.timer.record("pi_setup")
 
         n_chunks = horizon // self.imag_unroll
-        for _ in range(n_chunks):
+        sym_obs, sym_extra = [], []
+        sym_indices = None
+        if self.sym_coef:
+            per_step = min(batch_size, max(1, 4096 // horizon))
+            sym_indices = torch.randint(
+                batch_size, (n_chunks, self.imag_unroll, per_step), device=dev, generator=self.sym_rng
+            )
+        for chunk in range(n_chunks):
             (
                 state,
                 tf,
@@ -336,9 +394,14 @@ class TrainingUpdates:
                 cs_st,
                 cn_st,
                 turn_st,
+                sym_st,
             ) = self.imagine_chunk(
-                state, tf, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm
+                state, tf, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm,
+                None if sym_indices is None else sym_indices[chunk],
             )
+            if sym_st is not None:
+                sym_obs.append(sym_st[0])
+                sym_extra.append(sym_st[1])
             for i in range(6):
                 s_chunks[i].append(s_st[i])
             tf_chunks.append(tf_st)
@@ -418,6 +481,13 @@ class TrainingUpdates:
         loss = -G.mean()
 
         self.timer.record("pi_return")
+        if self.sym_coef:
+            sym_loss, stats = self.sym_loss_fn(
+                self.pi, torch.cat(sym_obs), torch.cat(sym_extra), float(acfg.jog_lo), float(acfg.jog_hi)
+            )
+            loss = loss + self.sym_coef * sym_loss
+            self.sym_stats.add_(stats)
+            self.timer.record("pi_sym")
         self.opt_pi.zero_grad(set_to_none=True)
         loss.backward()
         grad_norm = nn.utils.clip_grad_norm_(self.pi.parameters(), float(pi_cfg["grad_clip"]))

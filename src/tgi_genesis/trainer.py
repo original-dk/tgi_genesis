@@ -446,6 +446,9 @@ class Trainer:
                 last_log_wall = now
                 last_log_iter = self.iteration
                 metrics.update(self.updates.timer.report())
+                metrics.update(self.updates.report_symmetry())
+                if config.profile_speed:
+                    metrics.setdefault("pi_sym_ms", 0.0)
                 formatted = ", ".join(
                     f'"{k}": {v:.{4 if ("loss" in k or "rate" in k) else 3}f}' if isinstance(v, float) else f'"{k}": {v}'
                     for k, v in metrics.items()

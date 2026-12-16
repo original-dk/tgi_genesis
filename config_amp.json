@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/amp-turn-progress",
+  "log_dir": "runs/amp-policy-symmetry",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -87,6 +87,7 @@
     "gamma": 0.99,
     "lam": 0.95,
     "cmd_fresh": 0.25,
+    "sym_coef": 2.0,
     "critic_epochs": 5,
     "critic_minibatches": 4,
     "wm_only_iters": 200

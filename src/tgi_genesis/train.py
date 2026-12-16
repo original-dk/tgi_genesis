@@ -16,8 +16,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--iterations", type=int, help="Override the absolute ending iteration.")
     parser.add_argument("--log-dir", type=Path, help="Override the output directory.")
     parser.add_argument("--turn-progress-weight", type=float, help="Override turn reward weight (0 for baseline).")
+    parser.add_argument("--sym-coef", type=float, help="Override policy mirror loss coefficient (0 disables it).")
     args = parser.parse_args(argv)
-    config = load_config(args.config, resume=args.resume)
+    config = load_config(args.config, resume=args.resume, sym_coef=args.sym_coef)
     if args.iterations is not None:
         config.iterations = args.iterations
     if args.log_dir is not None:

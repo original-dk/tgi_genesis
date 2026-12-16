@@ -8,9 +8,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
-def load_config(path: str | Path = "config_amp.json", resume: str | None = None, *, restore_training_config: bool = True):
+def load_config(
+    path: str | Path = "config_amp.json",
+    resume: str | None = None,
+    *,
+    restore_training_config: bool = True,
+    sym_coef: float | None = None,
+):
     path = Path(path).resolve()
     values = json.loads(path.read_text(encoding="utf-8"))
+    if sym_coef is None:
+        sym_coef = values["policy"].get("sym_coef")
 
     if resume is not None:
         values["resume"] = str(Path(resume).resolve())
@@ -48,6 +56,12 @@ def load_config(path: str | Path = "config_amp.json", resume: str | None = None,
         runtime_config = {name: values[name] for name in runtime_fields}
         values = {**values, **saved_config, **runtime_config}
 
+    # Keep the checkpoint's architecture and optimizer settings, but allow a new symmetry experiment.
+    if sym_coef is None:
+        sym_coef = values["policy"].get("sym_coef", 0.0)
+    if not math.isfinite(sym_coef) or sym_coef < 0:
+        raise ValueError("policy.sym_coef must be finite and nonnegative")
+    values["policy"]["sym_coef"] = sym_coef
     config = SimpleNamespace(**values)
     assert config.amp in ("none", "bf16"), "amp must be 'none' or 'bf16'"
     assert config.env_steps >= 1

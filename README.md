@@ -1,12 +1,35 @@
 # TGI Genesis
 
-## 条件 AMP 原地转向对照实验
+## 条件 AMP 策略镜像实验
 
-本分支的 `config_amp.json` 默认开启转向奖励，权重为 0.15。用同一个 5k checkpoint 分别续训到 10k，结果写入不同目录。请将路径换成本机的 checkpoint 路径。续训会重新采集经验，两个实验都需要从同一起点恢复。
+默认的 `config_amp.json` 启用全局镜像损失（`policy.sym_coef = 2.0`），保留原地转向奖励（`w_turn_progress = 0.15`）。默认输出目录为 `runs/amp-policy-symmetry`。续训时，镜像系数按命令行、当前 JSON、checkpoint 的顺序取值，三者都未设置时为 0。下面两组实验从同一个 15k 权重续训，按实际位置替换路径。
 
 ```bash
-python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --turn-progress-weight 0 --log-dir runs/turn-control
-python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --turn-progress-weight 0.15 --log-dir runs/turn-progress
+python -m tgi_genesis.train --resume runs/amp-turn-progress/checkpoints/iteration_015000.pt --iterations 20000 --sym-coef 2 --log-dir runs/amp-policy-symmetry
+python -m tgi_genesis.train --resume runs/amp-turn-progress/checkpoints/iteration_015000.pt --iterations 20000 --sym-coef 0 --log-dir runs/amp-policy-control
+```
+
+默认每次策略更新从 48 步想象轨迹中每步抽取 85 个观测，共 4080 对。观测与轨迹计算图断开，原始和镜像输入合并执行一次策略前向，两侧均对策略参数反传。训练目标为 `-mean(G) + sym_coef * sym_loss`，部署和评估保持原有推理方式。
+
+日志按整个记录窗口累计误差和有效权重，再做除法。以下均为乘系数前的动作均方误差，分组沿用条件 AMP 的软权重。无样本的组记 0。系数为 0 时跳过镜像计算，五项均记 0。
+
+| 字段 | 统计范围 |
+|---|---|
+| `sym_loss` | 全部样本，包含侧移 |
+| `sym_loss_turn` | 左右原地转向合并 |
+| `sym_loss_walk` | 前后步行合并 |
+| `sym_loss_jog` | 前后慢跑合并 |
+| `sym_loss_idle` | 静止 |
+
+开启 `profile_speed` 后，`pi_sym_ms` 记录每轮镜像配对、策略前向和计算损失的平均耗时。采样计入 `pi_rollout_ms`，反向计入 `pi_backward_ms`。对比总开销时应看预热后的 `iteration_ms`。镜像误差下降不保证实际步态和速度跟踪改善，仍需对照固定命令评估。
+
+## 条件 AMP 原地转向对照实验
+
+复现早期转向对照时关闭镜像损失，用同一个 5k checkpoint 分别续训到 10k，结果写入不同目录。请将路径换成本机的 checkpoint 路径。续训会重新采集经验，两个实验都需要从同一起点恢复。
+
+```bash
+python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --sym-coef 0 --turn-progress-weight 0 --log-dir runs/turn-control
+python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --sym-coef 0 --turn-progress-weight 0.15 --log-dir runs/turn-progress
 python -m tgi_genesis.eval_turn --checkpoint runs/turn-control/last.pt > turn-control.csv
 python -m tgi_genesis.eval_turn --checkpoint runs/turn-progress/last.pt > turn-progress.csv
 ```
