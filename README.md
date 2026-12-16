@@ -1,5 +1,24 @@
 # TGI Genesis
 
+## 条件 AMP 原地转向对照实验
+
+本分支的 `config_amp.json` 默认开启转向奖励，权重为 0.15。用同一个 5k checkpoint 分别续训到 10k，结果写入不同目录。请将路径换成本机的 checkpoint 路径。续训会重新采集经验，两个实验都需要从同一起点恢复。
+
+```bash
+python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --turn-progress-weight 0 --log-dir runs/turn-control
+python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --turn-progress-weight 0.15 --log-dir runs/turn-progress
+python -m tgi_genesis.eval_turn --checkpoint runs/turn-control/last.pt > turn-control.csv
+python -m tgi_genesis.eval_turn --checkpoint runs/turn-progress/last.pt > turn-progress.csv
+```
+
+原地转向沿用平移指令模长小于 0.05 m/s 且角速度指令绝对值大于 0.05 rad/s 的判定。连续 `turn_progress_window` 帧（默认 30 帧，约 0.6 秒）内，要求转速指令不变。计算双脚相对朝向正弦和余弦的方差之和，按目标转速和 `turn_progress_scale`（默认 0.2）调整饱和速度。窗口平均转速决定跟踪得分，停止或反向得零分。该项在 AMP 混合后按权重和控制周期加入回报。AMP 判别器仍使用原来的 10 帧。
+
+日志中的 `turn_progress` 是有效窗口的未加权均分，`turn_valid_count` 为窗口数，`turn_sim_r` 是对全部样本平均的每秒奖励贡献。权重为零时训练跳过该项，这三个日志值都为零。独立评估会对任意 checkpoint 计算未加权分数，非转向行留空。
+
+评估使用 EMA 策略，在平地上并行执行 20 组固定命令，预热 4 秒、统计 8 秒。先检查 `fell` 和实际转速，特别关注 ±0.3 rad/s 能否起转。再比较离地次数、离地中位时长、承重脚速度和骨盆净位移。离地按单脚竖直力低于 1 N 计，含边界片段，承重按高于 50 N 计。足高取脚部标记点。同步核对零速关节速度、前后行走、慢跑、侧移与行进转向的跟踪误差。
+
+## 项目背景
+
 基于论文 [Terrain-Grounded Imagination: A Recipe for Training Perceptive Legged Locomotion through a World Model](https://arxiv.org/abs/2611.41771) 与官方源码 [leggedrobotics/terrain-grounded-imagination](https://github.com/leggedrobotics/terrain-grounded-imagination) 在 **Genesis** 物理引擎上复现的 2.5D Unitree G1 感知运动控制训练框架，代码结构与工程风格参考 `readable-mimic`。
 
 ## 核心方法复现

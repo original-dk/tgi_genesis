@@ -24,11 +24,14 @@ BUFFER_FIELDS = {
 
 
 class ReplayBuffer:
-    def __init__(self, capacity: int, num_envs: int, device: str | torch.device):
+    def __init__(self, capacity: int, num_envs: int, device: str | torch.device, *, turn_window: int = 0):
         self.capacity = capacity
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.fields = dict(BUFFER_FIELDS)
+        self.turn_window = turn_window
+        if turn_window:
+            self.fields["turn_frame"] = (4, torch.float32)
         self.data: dict[str, torch.Tensor] = {}
         for name, (shape, dtype) in self.fields.items():
             full_shape = (capacity, num_envs) + ((shape,) if isinstance(shape, int) else shape)
@@ -96,4 +99,11 @@ class ReplayBuffer:
         hist_envs = env_idx.unsqueeze(-1).expand_as(hist_rows)
         start = {k: self.data[k][row, env_idx] for k in keys}
         history = {k: self.data[k][hist_rows, hist_envs] for k in ("s", "a_prev", "xi", "cmd", "c1")}
+        if self.turn_window:
+            # turn_frame describes s1, so exclude the sampled action's outcome. Never repeat
+            # a frame to pad this window: the zero target invalidates incomplete history.
+            lag = torch.arange(self.turn_window - 1, 0, -1, device=self.device)[:, None]
+            valid = lag <= torch.minimum(ages, ep_step)
+            past = self.data["turn_frame"][self._row((ages - lag).clamp_min(0)), env_idx]
+            history["turn_frame"] = torch.where(valid.unsqueeze(-1), past, 0.0)
         return start, history

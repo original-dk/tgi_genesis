@@ -63,10 +63,48 @@ class RewardConfig:
     # Older checkpoints use the same tracking widths for every command.
     turn_std_lin: float | None = None
     turn_std_ang: float | None = None
+    w_turn_progress: float = 0.0
+    turn_progress_window: int = 30
+    turn_progress_scale: float = 0.2
+
+    def __post_init__(self):
+        if not math.isfinite(self.w_turn_progress) or self.w_turn_progress < 0:
+            raise ValueError("w_turn_progress must be finite and nonnegative")
+        if not isinstance(self.turn_progress_window, int) or self.turn_progress_window < 2:
+            raise ValueError("turn_progress_window must be an integer >= 2")
+        if not math.isfinite(self.turn_progress_scale) or self.turn_progress_scale <= 0:
+            raise ValueError("turn_progress_scale must be finite and positive")
 
 
 def _is_in_place_turn(command: torch.Tensor) -> torch.Tensor:
     return (command[..., :2].norm(dim=-1) < 0.05) & (command[..., 2].abs() > 0.05)
+
+
+def turn_frame(body_rot: torch.Tensor, wz: torch.Tensor, command: torch.Tensor) -> torch.Tensor:
+    """Post-step [cos(L-R), sin(L-R), world yaw rate, requested turn rate or zero]."""
+    # Project each foot's forward axis onto the ground. Avoid angle wrap and atan2(0, 0).
+    axes = torch.nn.functional.normalize(body_rot[..., 1:3, :2, 0].float(), dim=-1, eps=1e-6)
+    left, right = axes.unbind(-2)
+    cos = (left * right).sum(-1)
+    sin = left[..., 1] * right[..., 0] - left[..., 0] * right[..., 1]
+    target = torch.where(_is_in_place_turn(command), command[..., 2], 0.0)
+    return torch.stack((cos, sin, wz, target.detach()), dim=-1)
+
+
+def turn_progress_reward(frames: torch.Tensor, cfg: RewardConfig) -> tuple[torch.Tensor, torch.Tensor]:
+    """Unweighted score and valid mask for every full window in (time, batch, 4) frames."""
+    windows = frames.unfold(0, cfg.turn_progress_window, 1)
+    cos, sin, wz, targets = windows.unbind(2)
+    target = targets[..., -1]
+    # A zero target also marks padding, resets and commands outside in-place turns.
+    valid = (target != 0) & (targets == target.unsqueeze(-1)).all(-1)
+    variance = cos.var(-1, correction=0) + sin.var(-1, correction=0)
+    scale = cfg.turn_progress_scale * target.abs().clamp(0.5, 1.5)
+    swing = -torch.expm1(-variance / scale.square())
+    mean_wz = wz.mean(-1)
+    progress = (mean_wz * target.sign() / (0.8 * target.abs().clamp_min(0.1))).clamp(0, 1)
+    tracking = torch.exp(-((mean_wz - target) / (0.5 * target.abs() + 0.1)).square())
+    return torch.where(valid, progress * tracking * swing, 0.0), valid
 
 
 def _tracking_variance(command: torch.Tensor, std: float, turn_std: float | None) -> torch.Tensor | float:

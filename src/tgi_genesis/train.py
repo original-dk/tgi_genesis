@@ -15,12 +15,15 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resume", default=None, help="Checkpoint path to resume from (overrides config.resume).")
     parser.add_argument("--iterations", type=int, help="Override the absolute ending iteration.")
     parser.add_argument("--log-dir", type=Path, help="Override the output directory.")
+    parser.add_argument("--turn-progress-weight", type=float, help="Override turn reward weight (0 for baseline).")
     args = parser.parse_args(argv)
     config = load_config(args.config, resume=args.resume)
     if args.iterations is not None:
         config.iterations = args.iterations
     if args.log_dir is not None:
         config.log_dir = str(args.log_dir.resolve())
+    if args.turn_progress_weight is not None:
+        config.reward["w_turn_progress"] = args.turn_progress_weight
     trainer = Trainer(config)
     if config.resume:
         trainer.load(config.resume)

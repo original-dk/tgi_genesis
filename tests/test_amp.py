@@ -436,8 +436,15 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     cfg.amp_prior["steps"] = 2
     cfg.amp_prior["delay_iters"] = 1
     cfg.amp_prior["ramp_iters"] = 1
+    cfg.reward["turn_progress_window"] = 6
 
     sim = FakeLocoSim(cfg.num_envs, "cpu")
+    sim._cmd_state.zero_()
+    sim._cmd_state[:, 2] = 0.9
+    sim._cmd_state[:, 6] = 1.0
+    sim._cmd_state[:, 7] = 5.0
+    sim._cmd = eval_command(sim._cmd_state, sim._r)
+    sim._w[:, 2] = 0.9
     trainer = Trainer(cfg, sim=sim)
     # det_share=0.5 splits 8 envs into 4 clean amp_envs and 4 noisy envs
     assert trainer.amp_envs is not None and trainer.amp_envs.tolist() == [0, 2, 4, 6]
@@ -468,12 +475,18 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
         "gn_gated",
     ):
         assert key in m2, f"Missing {key}"
-    assert abs(m2["sim_r"] - (m2["task_sim_r"] + m2["reg_sim_r"] + m2["style_sim_r"])) < 1e-4
+    assert m2["turn_valid_count"] == cfg.num_envs
+    assert m2["turn_progress"] > 0
+    assert math.isclose(m2["turn_sim_r"], cfg.reward["w_turn_progress"] * m2["turn_progress"])
+    parts = ("task_sim_r", "reg_sim_r", "style_sim_r", "turn_sim_r")
+    assert abs(m2["sim_r"] - sum(m2[k] for k in parts)) < 1e-4
 
     # Resume test
     cfg.iterations = 4
+    cfg.reward["w_turn_progress"] = 0.0
     resumed = Trainer(cfg, sim=FakeLocoSim(cfg.num_envs, "cpu"))
     resumed.load(ckpt)
     assert resumed.iteration == 3
     resumed.run()
     assert resumed.iteration == 4
+    assert "turn_frame" not in resumed.buffer.data

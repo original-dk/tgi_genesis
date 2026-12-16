@@ -24,7 +24,15 @@ from .foot_pred import FootholdPredictor, FPMTrainer
 from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
-from .mdp import MDP, CommandConfig, RewardConfig, normalize_xi, unflatten_state
+from .mdp import (
+    MDP,
+    CommandConfig,
+    RewardConfig,
+    normalize_xi,
+    turn_frame,
+    turn_progress_reward,
+    unflatten_state,
+)
 from .optimizers import make_optimizer
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
@@ -119,7 +127,9 @@ class Trainer:
             self.noisy_env_mask = torch.ones(config.num_envs, dtype=torch.bool, device=self.device)
             self.amp_envs = None
 
-        self.buffer = ReplayBuffer(config.buffer_steps, config.num_envs, self.device)
+        turn_window = reward_cfg.turn_progress_window if reward_cfg.w_turn_progress else 0
+        self.buffer = ReplayBuffer(config.buffer_steps, config.num_envs, self.device, turn_window=turn_window)
+        self.turn_history = torch.zeros(turn_window, config.num_envs, 4, device=self.device)
         self.updates = TrainingUpdates(
             config=config,
             mdp=self.mdp,
@@ -153,6 +163,8 @@ class Trainer:
         self.sim_task_sum = torch.zeros((), device=self.device)
         self.sim_reg_sum = torch.zeros((), device=self.device)
         self.sim_style_sum = torch.zeros((), device=self.device)
+        self.turn_score_sum = torch.zeros((), device=self.device)
+        self.turn_valid_count = torch.zeros((), device=self.device)
         self.sim_reward_count = 0
         self.ep_return_window: list[float] = []
         self.ep_len_window: list[float] = []
@@ -217,7 +229,6 @@ class Trainer:
             self.updates.timer.record("collect_physics")
 
             self.policy.update_norms(obs, extra)
-            self.buffer.add(transition)
             s0 = unflatten_state(transition["s"])
             s1 = unflatten_state(transition["s1"])
 
@@ -245,6 +256,17 @@ class Trainer:
                 style_r = torch.zeros_like(task_r)
 
             sim_r = task_r + reg_r + style_r
+            if self.mdp.cfg.w_turn_progress:
+                frame = turn_frame(ctx1["rot"], s1[3][..., 2], transition["cmd"])
+                transition["turn_frame"] = frame
+                self.turn_history = self.turn_history.roll(-1, dims=0)
+                self.turn_history.masked_fill_(ep_first[None, :, None], 0.0)
+                self.turn_history[-1] = frame
+                score, valid = turn_progress_reward(self.turn_history, self.mdp.cfg)
+                self.turn_score_sum.add_(score.sum())
+                self.turn_valid_count.add_(valid.sum())
+                sim_r = sim_r + self.sim.dt * self.mdp.cfg.w_turn_progress * score[0]
+            self.buffer.add(transition)
             self.sim_reward_sum.add_(sim_r.sum())
             self.sim_task_sum.add_(task_r.sum())
             self.sim_reg_sum.add_(reg_r.sum())
@@ -289,6 +311,8 @@ class Trainer:
         self.sim_task_sum.zero_()
         self.sim_reg_sum.zero_()
         self.sim_style_sum.zero_()
+        self.turn_score_sum.zero_()
+        self.turn_valid_count.zero_()
         self.sim_reward_count = 0
         self.ep_return_window.clear()
         self.ep_len_window.clear()
@@ -394,6 +418,11 @@ class Trainer:
                 metrics["task_sim_r"] = float(self.sim_task_sum) / denom
                 metrics["reg_sim_r"] = float(self.sim_reg_sum) / denom
                 metrics["style_sim_r"] = float(self.sim_style_sum) / denom
+                metrics["turn_progress"] = float(self.turn_score_sum / self.turn_valid_count.clamp_min(1))
+                metrics["turn_valid_count"] = int(self.turn_valid_count)
+                metrics["turn_sim_r"] = (
+                    self.mdp.cfg.w_turn_progress * float(self.turn_score_sum) / max(self.sim_reward_count, 1)
+                )
                 metrics["episode_return"] = (
                     sum(self.ep_return_window) / len(self.ep_return_window) if self.ep_return_window else 0.0
                 )
@@ -405,6 +434,8 @@ class Trainer:
                 self.sim_task_sum.zero_()
                 self.sim_reg_sum.zero_()
                 self.sim_style_sum.zero_()
+                self.turn_score_sum.zero_()
+                self.turn_valid_count.zero_()
                 self.sim_reward_count = 0
                 self.ep_return_window.clear()
                 self.ep_len_window.clear()

@@ -16,6 +16,8 @@ from .mdp import (
     normalize_xi,
     sample_cmd_state,
     tick_cmd_state_pre,
+    turn_frame,
+    turn_progress_reward,
     unflatten_state,
 )
 from .timing import TrainingTimer
@@ -199,6 +201,7 @@ class TrainingUpdates:
         """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
         s_list, tf_list, fp_list, hb_list = [], [], [], []
         c_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], []
+        turn_list = []
         for _ in range(self.imag_unroll):
             ap_list.append(a_prev)
             cs_list.append(cmd)
@@ -213,6 +216,9 @@ class TrainingUpdates:
                 self.dt,
             )
             ctx = self.mdp.context_pose(state)
+            if self.mdp.cfg.w_turn_progress:
+                # Pair the resulting foot poses with the command that produced this action.
+                turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd))
             tf = ctx["tf"]
             cmd_state = tick_cmd_state_pre(cmd_state, fresh_cmd_state, self.dt)
             cmd = eval_command(cmd_state, state[1], self.cmd_cfg)
@@ -251,6 +257,7 @@ class TrainingUpdates:
             torch.stack(ap_list, dim=0),
             torch.stack(cs_list, dim=0),
             torch.stack(cn_list, dim=0),
+            torch.stack(turn_list) if turn_list else None,
         )
 
     def reward_and_termination(self, state, prev_state, ctx, contact, action, last_action, cmd):
@@ -306,6 +313,7 @@ class TrainingUpdates:
         s_chunks = [[] for _ in range(6)]
         tf_chunks, fp_chunks, hb_chunks = [], [], []
         c_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], []
+        turn_chunks = []
         self.timer.record("pi_setup")
 
         n_chunks = horizon // self.imag_unroll
@@ -327,6 +335,7 @@ class TrainingUpdates:
                 ap_st,
                 cs_st,
                 cn_st,
+                turn_st,
             ) = self.imagine_chunk(
                 state, tf, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm
             )
@@ -340,6 +349,8 @@ class TrainingUpdates:
             ap_chunks.append(ap_st)
             cs_chunks.append(cs_st)
             cn_chunks.append(cn_st)
+            if turn_st is not None:
+                turn_chunks.append(turn_st)
         self.timer.record("pi_rollout")
 
         s_h = tuple(torch.cat(s_chunks[i], dim=0) for i in range(6))  # each (H, B, ...)
@@ -388,6 +399,11 @@ class TrainingUpdates:
             # InstantAMP applies (1 - amp_lerp) from iteration 0 so task scale never jumps at amp_delay
             rewards = (1.0 - lerp) * rewards
             self.last_amp_r_style = torch.zeros((), device=dev)
+
+        if turn_chunks:
+            prefix = hist["turn_frame"].masked_fill(fresh_mask.unsqueeze(0), 0.0)
+            turn_score, _ = turn_progress_reward(torch.cat([prefix, *turn_chunks]), self.mdp.cfg)
+            rewards = rewards + self.dt * self.mdp.cfg.w_turn_progress * turn_score
 
         # Pure InstantAMP H-step discounted return + differentiable terminal Critic bootstrap
         alive = torch.cumprod(1.0 - dones, dim=0)
