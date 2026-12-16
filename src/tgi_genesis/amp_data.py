@@ -41,6 +41,10 @@ LOCOMOTION_CLIPS: tuple[str, ...] = (
     "221010/idle_turn_360_001__A046.csv",
     "221010/idle_turn_360_002__A046.csv",
     "221010/idle_turn_360_003__A046.csv",
+    "220728/step_rotate_idle_135_001__A043.csv",
+    "221010/idle_turn_270_001__A047.csv",
+    "220728/step_rotate_idle_090_006__A042.csv",
+    "230102/idle_turn_270_003__A095.csv",
     "220713/jog_forward_start_001__A021.csv",
     "220713/jog_forward_loop_001__A021.csv",
     "220713/jog_forward_loop_003__A021.csv",
@@ -57,12 +61,16 @@ LOCOMOTION_CLIPS: tuple[str, ...] = (
 )
 
 
-def infer_amp_mode(clip_name: str, mean_wz: float | None = None) -> int:
+def infer_amp_mode(clip_name: str, mean_wz: float | None = None, *, is_idle: bool = False) -> int:
     """Map a BONES-SEED clip path (and optional mean yaw rate) to its mode index in ``AMP_MODES``."""
+    if is_idle:
+        return 0  # Explicit idle clips and their mirrors can also have step_rotate_idle names.
     low = clip_name.lower()
-    if "idle_turn" in low:
+    if "idle_turn" in low or "step_rotate_idle" in low:
         if mean_wz is not None:
             return 1 if mean_wz >= 0.0 else 2  # turn_l (+wz) vs turn_r (-wz)
+        if "step_rotate_idle" in low:
+            return 2 if "_m." in low else 1
         return 1 if "_m." in low else 2
     if "idle" in low:
         return 0  # idle
@@ -192,8 +200,8 @@ def build_amp_dataset(
     clip_lengths: list[int] = []
     clip_modes: list[int] = []
 
-    jobs: list[tuple[str, bool]] = [(rel, False) for rel in idle_clips] + [(rel, True) for rel in loco_clips]
-    for rel, do_trim in jobs:
+    jobs = [(rel, True) for rel in idle_clips] + [(rel, False) for rel in loco_clips]
+    for rel, is_idle in jobs:
         paths = [root / rel]
         if include_mirrored:
             mp = paths[0].with_name(paths[0].stem + "_M.csv")
@@ -202,7 +210,7 @@ def build_amp_dataset(
         for p in paths:
             if not p.exists():
                 raise FileNotFoundError(f"Missing BONES-SEED CSV: {p}")
-            seq, rsi = load_bones_seed_csv(p, kin, src_fps=src_fps, target_fps=target_fps, trim=do_trim)
+            seq, rsi = load_bones_seed_csv(p, kin, src_fps=src_fps, target_fps=target_fps, trim=not is_idle)
             if len(seq) < 12:
                 continue
             name_rel = str(p.relative_to(root)).replace("\\", "/")
@@ -211,7 +219,8 @@ def build_amp_dataset(
                 lst.append(rsi[rk])
             clip_names.append(name_rel)
             clip_lengths.append(len(seq))
-            clip_modes.append(infer_amp_mode(name_rel, mean_wz=float(rsi["root_ang_vel"][:, 2].mean())))
+            mean_wz = float(rsi["root_ang_vel"][:, 2].mean())
+            clip_modes.append(infer_amp_mode(name_rel, mean_wz=mean_wz, is_idle=is_idle))
 
     frames = np.concatenate(frame_list, axis=0)
     root_z = np.concatenate(rsi_lists["root_z"], axis=0)

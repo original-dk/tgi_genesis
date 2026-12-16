@@ -7,10 +7,19 @@ import math
 from pathlib import Path
 
 import mujoco
+import numpy as np
 import torch
 
 from tgi_genesis.amp import AMPConfig, AMPTrainer, RunningObsNorm, command_to_amp_cond
-from tgi_genesis.amp_data import AMP_COND_DIM, AMP_FRAME_DIM, AMP_MODES, AMPMotionDataset
+from tgi_genesis.amp_data import (
+    AMP_COND_DIM,
+    AMP_FRAME_DIM,
+    AMP_MODES,
+    IDLE_CLIPS,
+    LOCOMOTION_CLIPS,
+    AMPMotionDataset,
+    infer_amp_mode,
+)
 from tgi_genesis.config import load_config
 from tgi_genesis.g1 import ACTION_SCALE, G1_JOINT_NAMES, G1_MJCF_PATH, NUM_JOINTS, default_joint_pos_list
 from tgi_genesis.heightmap import HeightMap, TerrainFeatures
@@ -81,6 +90,37 @@ def test_flat8_dataset_and_rsi_bank():
     assert rsi["lin_vel"].shape == (n, 3) and torch.isfinite(rsi["lin_vel"]).all()
     assert rsi["ang_vel"].shape == (n, 3) and torch.isfinite(rsi["ang_vel"]).all()
     assert rsi["q"].shape == (n, NUM_JOINTS) and rsi["qd"].shape == (n, NUM_JOINTS)
+
+
+def test_slow_turn_clips_and_mirrors_are_in_the_correct_buckets():
+    with np.load(DATASET_PATH, allow_pickle=False) as data:
+        names = data["clip_names"]
+        modes = data["clip_modes"]
+        wz = data["root_ang_vel"][:, 2]
+        frame_modes = np.repeat(modes, data["clip_lengths"])
+    packed = dict(zip(names, modes, strict=True))
+    for path in IDLE_CLIPS:
+        for name in (path, path.replace(".csv", "_M.csv")):
+            assert packed[name] == infer_amp_mode(name, mean_wz=0.01, is_idle=True) == 0
+
+    for path in LOCOMOTION_CLIPS:
+        if "step_rotate_idle" not in path and "idle_turn" not in path:
+            continue
+        mirror = path.replace(".csv", "_M.csv")
+        assert {packed[path], packed[mirror]} == {1, 2}
+        for name in (path, mirror):
+            assert infer_amp_mode(name, mean_wz=0.4) == 1
+            assert infer_amp_mode(name, mean_wz=-0.4) == 2
+
+    ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"))
+    for mode, sign in ((1, 1), (2, -1)):
+        starts = ds.mode_starts_pad[mode, : ds.mode_lens[mode]].numpy()
+        idx = starts[:, None] + np.arange(ds.window)
+        assert (frame_modes[idx] == mode).all()
+        speed = sign * wz[idx].mean(axis=1)
+        assert (speed >= 0.30).all()
+        assert (speed < 0.6).mean() > 0.20
+        assert (speed > 1.5).any()
 
 
 def test_amp_frame_differentiable_and_translation_invariant():
@@ -332,8 +372,10 @@ def test_instantamp_9_term_rewards_exact_formulas():
 
 
 def test_shared_command_state_and_tick():
-    cfg = CommandConfig(lin_vel_x=(-2.0, 2.0), rel_standing=0.1, rel_turning=0.1, rel_straight=0.25, rel_heading=0.25)
-    cs = sample_cmd_state(2048, "cpu", cfg)
+    cfg = CommandConfig(**load_config(REPO_ROOT / "config_amp.json", restore_training_config=False).command)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        cs = sample_cmd_state(2048, "cpu", cfg)
     assert cs.shape == (2048, 8)
     assert float(cs[:, 0].min()) >= -2.0 and float(cs[:, 0].max()) <= 2.0
     rot = torch.eye(3).unsqueeze(0).expand(2048, -1, -1)
@@ -345,7 +387,11 @@ def test_shared_command_state_and_tick():
     assert not (standing & turning).any()
     assert torch.allclose(obs_cmd[standing], torch.zeros_like(obs_cmd[standing]))
     assert torch.allclose(obs_cmd[turning, :2], torch.zeros_like(obs_cmd[turning, :2]))
-    assert (obs_cmd[turning, 2].abs() >= 0.6).all()
+    turn_wz = obs_cmd[turning, 2]
+    assert (turn_wz.abs() >= 0.2).all() and (turn_wz.abs() <= 1.8).all()
+    assert ((turn_wz > 0) & (turn_wz < 0.6)).any()
+    assert ((turn_wz < 0) & (turn_wz > -0.6)).any()
+    assert (turn_wz.abs() > 1.5).any()
 
     # Force expiry and verify tick resamples
     cs_exp = cs.clone()

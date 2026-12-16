@@ -89,6 +89,7 @@ class CommandConfig:
     rel_straight: float = 0.25
     rel_heading: float = 0.25
     heading_k: float = 1.0
+    turn_min_wz: float = 0.2
 
 
 def sample_cmd_state(n: int, device: str | torch.device, cfg: CommandConfig | None = None) -> torch.Tensor:
@@ -109,9 +110,9 @@ def sample_cmd_state(n: int, device: str | torch.device, cfg: CommandConfig | No
     vy = torch.where(is_straight, torch.zeros_like(vy), vy)
     wz = torch.where(is_straight, torch.zeros_like(wz), wz)
     is_heading = torch.where(is_straight, torch.zeros_like(is_heading), is_heading)
-    # Match human 1-step turn speed distribution (~0.6..1.8 rad/s) so turning is never forced into slow shuffles
+    # Sample signed in-place turns independently of heading control and translational commands.
     wz_max = max(abs(c.ang_vel_z[0]), abs(c.ang_vel_z[1]), 0.25)
-    turn_lo = min(0.6, 0.5 * wz_max)
+    turn_lo = min(c.turn_min_wz, wz_max)
     turn_sign = torch.where(torch.rand(n, device=device) < 0.5, -1.0, 1.0)
     turn_wz = turn_sign * torch.empty(n, device=device).uniform_(turn_lo, wz_max)
     wz = torch.where(is_turning > 0.5, turn_wz, wz)

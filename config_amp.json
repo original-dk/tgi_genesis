@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/amp-turn-relaxed-tracking",
+  "log_dir": "runs/amp-slow-turn-demos",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -55,6 +55,7 @@
     "resample_time": [3.0, 8.0],
     "rel_standing": 0.05,
     "rel_turning": 0.10,
+    "turn_min_wz": 0.2,
     "rel_straight": 0.25,
     "rel_heading": 0.25,
     "heading_k": 1.0
