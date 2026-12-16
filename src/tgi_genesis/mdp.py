@@ -45,7 +45,7 @@ INV_DIM = 6 + 3 + 3 + NUM_JOINTS + NUM_JOINTS  # tilt(6) + v_b(3) + w_b(3) + q(2
 
 @dataclass
 class RewardConfig:
-    """Exact InstantAMP flat-locomotion reward weights (excluding termination=-200 and rise)."""
+    """Flat-locomotion rewards with optional tracking widths for in-place turns."""
 
     w_lin: float = 1.0
     std_lin: float = 0.5
@@ -60,6 +60,19 @@ class RewardConfig:
     w_wrist_pose: float = 0.0
     term_angle: float = 0.7
     term_height: float = 0.3
+    # Older checkpoints use the same tracking widths for every command.
+    turn_std_lin: float | None = None
+    turn_std_ang: float | None = None
+
+
+def _is_in_place_turn(command: torch.Tensor) -> torch.Tensor:
+    return (command[..., :2].norm(dim=-1) < 0.05) & (command[..., 2].abs() > 0.05)
+
+
+def _tracking_variance(command: torch.Tensor, std: float, turn_std: float | None) -> torch.Tensor | float:
+    if turn_std is None:
+        return std**2
+    return torch.where(_is_in_place_turn(command), turn_std**2, std**2)
 
 
 @dataclass
@@ -536,18 +549,22 @@ class MDP:
         _, base_rot_mat_w, base_lin_vel_w, _, _, _ = state
         v_yaw = mv3(yaw_mat(base_rot_mat_w).transpose(-1, -2), base_lin_vel_w)
         target = torch.cat((command[..., :2], torch.zeros_like(command[..., :1])), dim=-1)
-        return torch.exp(-((v_yaw - target) ** 2).sum(-1) / (self.cfg.std_lin**2))
+        variance = _tracking_variance(command, self.cfg.std_lin, self.cfg.turn_std_lin)
+        return torch.exp(-((v_yaw - target) ** 2).sum(-1) / variance)
+
+    def _yaw_tracking_error(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
+        variance = _tracking_variance(command, self.cfg.std_ang, self.cfg.turn_std_ang)
+        return (state[3][..., 2] - command[..., 2]) ** 2 / variance
 
     def track_ang(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
         """World-frame yaw-rate tracking kernel in (0, 1]."""
-        base_ang_vel_w = state[3]
-        return torch.exp(-((base_ang_vel_w[..., 2] - command[..., 2]) ** 2) / (self.cfg.std_ang**2))
+        return torch.exp(-self._yaw_tracking_error(state, command))
 
     def amp_style_gate(
         self, state: tuple[torch.Tensor, ...], command: torch.Tensor, track_lo: float
     ) -> torch.Tensor:
         """Allow weight shifts during in-place turns while the task reward still tracks velocity."""
-        turning = (command[..., :2].norm(dim=-1) < 0.05) & (command[..., 2].abs() > 0.05)
+        turning = _is_in_place_turn(command)
         gate = track_lo + self.track_lin(state, command) * self.track_ang(state, command)
         return torch.where(turning, torch.ones_like(gate), gate)
 
@@ -568,13 +585,9 @@ class MDP:
         w_b = mv3(base_rot_mat_w.transpose(-1, -2), base_ang_vel_w)
 
         r_lin = self.track_lin(state, command)
-        r_ang = torch.exp(
-            -(
-                ((base_ang_vel_w[..., 2] - command[..., 2]) ** 2) / (cf.std_ang**2)
-                + (w_b[..., :2] ** 2).sum(-1) / (3.14**2)
-            )
-        )
-        r_root_rot = torch.exp(-(w_b[..., :2] ** 2).sum(-1) / (3.14**2))
+        tilt_rate_error = (w_b[..., :2] ** 2).sum(-1) / (3.14**2)
+        r_ang = torch.exp(-(self._yaw_tracking_error(state, command) + tilt_rate_error))
+        r_root_rot = torch.exp(-tilt_rate_error)
 
         acc = (joint_vel - prev_state[5]) / dt
         r_joint_acc = (acc**2).sum(-1)

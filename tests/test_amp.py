@@ -228,6 +228,49 @@ def test_amp_style_gate_only_decouples_in_place_turns_from_tracking():
         assert (grad[3:].norm(dim=-1) > 0).all()
 
 
+def test_relaxed_tracking_only_applies_to_in_place_turns():
+    cfg = load_config(REPO_ROOT / "config_amp.json", restore_training_config=False)
+    mdp = _make_flat_mdp(rcfg=RewardConfig(**cfg.reward))
+    cmd = torch.tensor(
+        [
+            [0.0, 0.0, 0.8],
+            [0.0, 0.0, -0.8],
+            [0.02, 0.02, 0.6],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.05],
+            [0.05, 0.0, 0.8],
+            [0.2, 0.0, 0.0],
+            [0.0, 0.3, -0.8],
+        ]
+    )
+    n = len(cmd)
+    pos, rot, _, _, q, qd = _random_state(n)
+    vel = torch.tensor([[0.3, 0.0, 0.1]]).repeat(n, 1).requires_grad_()
+    ang = torch.tensor([[0.3, -0.4, 0.2]]).repeat(n, 1).requires_grad_()
+    state = (pos, rot, vel, ang, q, qd)
+    a = torch.zeros_like(q)
+    ctx = {"fv": torch.zeros(n, 2, 3)}
+    task, _ = mdp.reward_components(state, state, ctx, torch.zeros(n, 2), a, a, cmd, 0.02)
+
+    lin_err = (vel[:, :2] - cmd[:, :2]).square().sum(-1) + vel[:, 2].square()
+    yaw_err = (ang[:, 2] - cmd[:, 2]).square()
+    lin = torch.exp(-lin_err / torch.tensor([0.8] * 3 + [0.5] * 5).square())
+    yaw = torch.exp(-yaw_err / torch.tensor([1.2] * 3 + [0.75] * 5).square())
+    torch.testing.assert_close(mdp.track_lin(state, cmd), lin)
+    torch.testing.assert_close(mdp.track_ang(state, cmd), yaw)
+    torch.testing.assert_close(task / 0.02, lin + yaw * math.exp(-0.25 / 3.14**2))
+    gate = mdp.amp_style_gate(state, cmd, cfg.amp_prior["track_lo"])
+    torch.testing.assert_close(gate[:3], torch.ones(3))
+    torch.testing.assert_close(gate[3:], 0.25 + lin[3:] * yaw[3:])
+    task.sum().backward()
+    for grad in (vel.grad, ang.grad):
+        assert torch.isfinite(grad).all() and (grad[:3].norm(dim=-1) > 0).all()
+
+    legacy = _make_flat_mdp(rcfg=RewardConfig())
+    torch.testing.assert_close(legacy.track_lin(state, cmd), torch.exp(-lin_err / 0.5**2))
+    torch.testing.assert_close(legacy.track_ang(state, cmd), torch.exp(-yaw_err / 0.75**2))
+
+
 def test_instantamp_9_term_rewards_exact_formulas():
     mdp = _make_flat_mdp()
     dt = 0.02
