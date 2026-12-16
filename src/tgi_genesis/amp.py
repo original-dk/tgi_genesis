@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from .amp_data import AMP_COND_DIM, AMP_FRAME_DIM, AMPMotionDataset
+from .amp_data import AMP_COND_DIM, AMP_FRAME_DIM, AMPMotionDataset, resolve_frame_offsets
 
 EMA = 0.99
 IMAG_EMA = 0.95
@@ -58,6 +58,7 @@ class AMPConfig:
     jog_lo: float = 0.95
     jog_hi: float = 1.25
     frames: int = 10
+    frame_offsets: tuple[int, ...] | list[int] | None = None
     hidden: tuple[int, ...] = (1024, 512)
     lerp: float = 0.6
     style_scale: float = 5.0
@@ -174,8 +175,12 @@ class AMPTrainer:
     def __init__(self, cfg: AMPConfig, device: torch.device):
         self.cfg = cfg
         self.device = device
-        self.dataset = AMPMotionDataset(cfg.dataset_path, cfg.frames, device)
-        self.disc = WGANCritic(cfg.frames, AMP_FRAME_DIM, tuple(cfg.hidden), cond_dim=AMP_COND_DIM).to(device)
+        offsets_t, span, rel_t = resolve_frame_offsets(cfg.frames, cfg.frame_offsets)
+        self.span = span
+        self.frame_offsets = torch.tensor(offsets_t, device=device, dtype=torch.long)
+        self.rel_offsets = torch.tensor(rel_t, device=device, dtype=torch.long)
+        self.dataset = AMPMotionDataset(cfg.dataset_path, len(offsets_t), device, frame_offsets=offsets_t)
+        self.disc = WGANCritic(len(offsets_t), AMP_FRAME_DIM, tuple(cfg.hidden), cond_dim=AMP_COND_DIM).to(device)
         self.opt = torch.optim.Adam(self.disc.parameters(), lr=cfg.lr, betas=(0.5, 0.9))
         self.last_imag_sat = torch.zeros((), device=device)
 

@@ -11,6 +11,7 @@ import math
 import mujoco
 import torch
 
+from .amp import command_to_amp_cond
 from .g1 import (
     ACTION_SCALE,
     CONTACT_BODIES,
@@ -54,6 +55,9 @@ class GenesisLocoSim:
         *,
         command_cfg: CommandConfig | None = None,
         rsi_bank: dict[str, torch.Tensor] | None = None,
+        rsi_match_prob: float = 0.5,
+        amp_jog_lo: float = 1.10,
+        amp_jog_hi: float = 1.45,
         seed: int = 0,
         episode_seconds: float = 20.0,
         evaluation: bool = False,
@@ -79,6 +83,9 @@ class GenesisLocoSim:
         self.max_episode_steps = round(episode_seconds / self.dt)
         self.command_cfg = command_cfg or CommandConfig()
         self.rsi_bank = rsi_bank
+        self.rsi_match_prob = float(rsi_match_prob)
+        self.amp_jog_lo = float(amp_jog_lo)
+        self.amp_jog_hi = float(amp_jog_hi)
 
         # Flat-only heightmap (keeps deployable heightmap perception unchanged)
         self.terrain_grid = terrain_grid or generate_terrain_grid(
@@ -334,15 +341,31 @@ class GenesisLocoSim:
         self.vel_command_b = eval_command(self._cmd_state, rot, self.command_cfg)
 
     def reset_envs(self, env_ids: torch.Tensor) -> None:
-        """Pure AMP_mjlab motion-frame RSI reset (no noise, no shove); clean upright pose in evaluation."""
+        """Pure motion-frame RSI reset with 50% command-mode alignment (clean upright pose in evaluation)."""
         n = len(env_ids)
         if n == 0:
             return
         dev = self.device
 
+        cmd_state = sample_cmd_state(n, dev, self.command_cfg)
+        self._cmd_state[env_ids] = cmd_state
+
         if not self.evaluation and self.rsi_bank is not None:
             bank = self.rsi_bank
-            idx = torch.randint(0, bank["z"].shape[0], (n,), device=dev)
+            rand_idx = torch.randint(0, bank["z"].shape[0], (n,), device=dev)
+            if self.rsi_match_prob > 0.0 and "mode_rsi_idx" in bank and "mode_rsi_lens" in bank:
+                eye = torch.eye(3, device=dev).unsqueeze(0).expand(n, -1, -1)
+                cmd_ref = eval_command(cmd_state, eye, self.command_cfg)
+                cond_ref = command_to_amp_cond(cmd_ref, self.amp_jog_lo, self.amp_jog_hi)
+                mode_ids = torch.multinomial(cond_ref.clamp(min=0.0) + 1e-8, 1).squeeze(-1)
+                lens = bank["mode_rsi_lens"][mode_ids]
+                local_pick = (torch.rand(n, device=dev) * lens.float()).long()
+                local_pick = torch.minimum(local_pick, lens - 1)
+                matched_idx = bank["mode_rsi_idx"][mode_ids, local_pick]
+                match_mask = torch.rand(n, device=dev) < self.rsi_match_prob
+                idx = torch.where(match_mask, matched_idx, rand_idx)
+            else:
+                idx = rand_idx
             base_pos = torch.zeros(n, 3, device=dev)
             base_pos[:, 2] = bank["z"][idx]
             base_quat = bank["quat"][idx]
@@ -377,7 +400,6 @@ class GenesisLocoSim:
         self.push_timer[env_ids] = 0.0
         self.post_push_timer[env_ids] = 0.0
         self.next_push[env_ids] = self._sample_push_time(n)
-        self._cmd_state[env_ids] = sample_cmd_state(n, dev, self.command_cfg)
         self._update_observed_commands()
 
     def _apply_pushes(self) -> None:

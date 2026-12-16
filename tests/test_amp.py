@@ -10,7 +10,13 @@ import mujoco
 import torch
 
 from tgi_genesis.amp import AMPConfig, AMPTrainer, RunningObsNorm, command_to_amp_cond
-from tgi_genesis.amp_data import AMP_COND_DIM, AMP_FRAME_DIM, AMP_MODES, AMPMotionDataset
+from tgi_genesis.amp_data import (
+    AMP_COND_DIM,
+    AMP_FRAME_DIM,
+    AMP_MODES,
+    DEFAULT_FRAME_OFFSETS,
+    AMPMotionDataset,
+)
 from tgi_genesis.config import load_config
 from tgi_genesis.g1 import ACTION_SCALE, G1_JOINT_NAMES, G1_MJCF_PATH, NUM_JOINTS, default_joint_pos_list
 from tgi_genesis.heightmap import HeightMap, TerrainFeatures
@@ -59,9 +65,10 @@ def _make_flat_mdp(dev: torch.device | str = "cpu", rcfg: RewardConfig | None = 
 
 def test_flat8_dataset_and_rsi_bank():
     assert DATASET_PATH.exists(), f"Missing packed 8-mode RSI dataset: {DATASET_PATH}"
-    ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"))
+    ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"), frame_offsets=DEFAULT_FRAME_OFFSETS)
     assert ds.frame_dim == AMP_FRAME_DIM == 76
     assert ds.num_modes == AMP_COND_DIM == len(AMP_MODES) == 8
+    assert ds.window == 10 and ds.span == 31
 
     wins = ds.sample(64)
     assert wins.shape == (64, 10, 76) and torch.isfinite(wins).all()
@@ -81,6 +88,8 @@ def test_flat8_dataset_and_rsi_bank():
     assert rsi["lin_vel"].shape == (n, 3) and torch.isfinite(rsi["lin_vel"]).all()
     assert rsi["ang_vel"].shape == (n, 3) and torch.isfinite(rsi["ang_vel"]).all()
     assert rsi["q"].shape == (n, NUM_JOINTS) and rsi["qd"].shape == (n, NUM_JOINTS)
+    assert rsi["mode_rsi_lens"].shape == (AMP_COND_DIM,) and (rsi["mode_rsi_lens"] > 100).all()
+    assert rsi["mode_rsi_idx"].shape[0] == AMP_COND_DIM and int(rsi["mode_rsi_idx"].max()) < n
 
 
 def test_amp_frame_differentiable_and_translation_invariant():
@@ -310,6 +319,7 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     cfg.fpm["batch_size"] = 16
     cfg.fpm["steps"] = 1
     cfg.amp_prior["frames"] = 4
+    cfg.amp_prior["frame_offsets"] = [-6, -4, -2, 0]
     cfg.amp_prior["hidden"] = [64, 32]
     cfg.amp_prior["batch_size"] = 16
     cfg.amp_prior["steps"] = 2

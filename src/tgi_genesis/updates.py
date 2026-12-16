@@ -160,21 +160,22 @@ class TrainingUpdates:
         )
 
     def update_amp(self) -> dict[str, float]:
-        """Run ``cfg.steps`` independent WGAN-GP critic updates on fresh noise-free robot windows."""
+        """Run ``cfg.steps`` independent WGAN-GP critic updates on fresh noise-free multi-scale robot windows."""
         cfg = self.amp_trainer.cfg
-        F = int(cfg.frames)
-        if self.buffer.size < F + 1:
+        S = self.amp_trainer.span
+        rel = self.amp_trainer.rel_offsets
+        if self.buffer.size < S + 1:
             return {}
         bs = int(cfg.batch_size)
         out: dict[str, float] = {}
         for _ in range(int(cfg.steps)):
             windows = self.buffer.sample_windows(
-                bs, F, keys=("s", "s1", "cmd", "done", "amp_ok"), recent=int(cfg.recent), env_ids=self.amp_envs
+                bs, S, keys=("s", "s1", "cmd", "done", "amp_ok"), recent=int(cfg.recent), env_ids=self.amp_envs
             )
             cmd_const = ((windows["cmd"][:, -1:] - windows["cmd"]).abs().amax(dim=(-1, -2)) < 1e-3).float()
             wt = (windows["mask"][:, -1] > 0.5).float() * windows["amp_ok"].amin(dim=1) * cmd_const
             with torch.no_grad():
-                feats = self.amp_frame_fn(unflatten_state(windows["s"]))
+                feats = self.amp_frame_fn(unflatten_state(windows["s"][:, rel]))
             cond = command_to_amp_cond(windows["cmd"][:, -1], float(cfg.jog_lo), float(cfg.jog_hi))
             out = self.amp_trainer.update_step(feats, wt, cond)
         self.timer.record("amp")
@@ -276,8 +277,8 @@ class TrainingUpdates:
         lam_td = float(pi_cfg["lam"])
         dev = self.device
 
-        F = int(acfg.frames)
-        start, hist = self.buffer.sample_starts(batch_size, history_length=F)
+        S = self.amp_trainer.span
+        start, hist = self.buffer.sample_starts(batch_size, history_length=S)
         state = unflatten_state(start["s"])
         xi, a_prev = start["xi"], start["a_prev"]
         cmd_state = start["cmd_state"]
@@ -299,7 +300,7 @@ class TrainingUpdates:
             c0 = hist["c1"][:, -2]
             fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else self.mdp.bootstrap_footholds(batch_size)
             extra = self.mdp.perceive(state, ctx0, fh, xy_d, z_d, command=cmd)
-            win0 = self.amp_frame_fn(unflatten_state(hist["s"][:, -F:]))
+            win0 = self.amp_frame_fn(unflatten_state(hist["s"]))
 
         set_requires_grad(self.wm, self.critic, self.fpm, enabled=False)
         state0, cmd0 = state, cmd
@@ -367,8 +368,8 @@ class TrainingUpdates:
         lerp = float(acfg.lerp)
         if amp_ramp > 0.0:
             imag_frames = self.amp_frame_fn(s_all).view(horizon, batch_size, -1).transpose(0, 1)  # (B, H, 76)
-            seq = torch.cat((win0, imag_frames), dim=1)  # (B, F + H, 76)
-            idx = torch.arange(1, horizon + 1, device=dev)[:, None] + torch.arange(F, device=dev)[None, :]
+            seq = torch.cat((win0, imag_frames), dim=1)  # (B, S + H, 76)
+            idx = (S + torch.arange(horizon, device=dev))[:, None] + self.amp_trainer.frame_offsets[None, :]
             wins = seq[:, idx]  # (B, H, F, 76)
             cond = (
                 command_to_amp_cond(cmd_all, float(acfg.jog_lo), float(acfg.jog_hi))
@@ -376,7 +377,7 @@ class TrainingUpdates:
                 .transpose(0, 1)
             )
             t_idx = torch.arange(horizon, device=dev).unsqueeze(0)
-            amp_valid = ((~fresh_mask) | (t_idx >= F)).float()  # (B, H): exclude old-history transient on fresh jumps
+            amp_valid = ((~fresh_mask) | (t_idx >= (S - 1))).float()  # (B, H): exclude old-history transient on fresh jumps
             style = self.amp_trainer.style_reward(
                 wins, cond, valid_mask=amp_valid, update_imag_mu=True
             ).transpose(0, 1)  # (H, B), BPTT through D

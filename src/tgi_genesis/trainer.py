@@ -142,7 +142,7 @@ class Trainer:
         self.xy_drift = torch.zeros(config.num_envs, 2, device=self.device)
         self.z_drift = torch.zeros(config.num_envs, device=self.device)
         self.amp_frame_hist = torch.zeros(
-            config.num_envs, int(self.amp_trainer.cfg.frames), AMP_FRAME_DIM, device=self.device
+            config.num_envs, self.amp_trainer.span, AMP_FRAME_DIM, device=self.device
         )
 
         self.iteration = 0
@@ -171,6 +171,8 @@ class Trainer:
             config.genesis,
             command_cfg=self.cmd_cfg,
             rsi_bank=rsi_bank,
+            amp_jog_lo=float(self.amp_trainer.cfg.jog_lo),
+            amp_jog_hi=float(self.amp_trainer.cfg.jog_hi),
             seed=config.seed,
             episode_seconds=float(config.episode_seconds),
         )
@@ -238,7 +240,7 @@ class Trainer:
             if ramp > 0.0:
                 cmd_t = transition["cmd"]
                 cond = command_to_amp_cond(cmd_t, float(acfg.jog_lo), float(acfg.jog_hi))
-                style = self.amp_trainer.style_reward(self.amp_frame_hist, cond)
+                style = self.amp_trainer.style_reward(self.amp_frame_hist[:, self.amp_trainer.rel_offsets], cond)
                 gate = float(acfg.track_lo) + self.mdp.track_lin(s1, cmd_t) * self.mdp.track_ang(s1, cmd_t)
                 style_r = lerp * self.sim.dt * ramp * gate * style
             else:
@@ -283,7 +285,7 @@ class Trainer:
         output_dir.mkdir(parents=True, exist_ok=True)
         (output_dir / "config.json").write_text(json.dumps(vars(config), indent=2), encoding="utf-8")
 
-        warmup = max(int(config.warmup_steps), int(config.world_model["window"]) + 1, int(self.amp_trainer.cfg.frames) + 1)
+        warmup = max(int(config.warmup_steps), int(config.world_model["window"]) + 1, self.amp_trainer.span + 1)
         self.collect(warmup, self.fpm_active(self.iteration))
         self.sim_reward_sum.zero_()
         self.sim_task_sum.zero_()

@@ -52,7 +52,9 @@ def load_config(path: str | Path = "config_amp.json", resume: str | None = None,
     assert config.amp in ("none", "bf16"), "amp must be 'none' or 'bf16'"
     assert config.env_steps >= 1
     assert 0.0 <= config.det_share < 1.0
-    assert config.warmup_steps >= max(config.world_model["window"] + 1, config.amp_prior["frames"] + 1)
+    offsets = config.amp_prior.get("frame_offsets")
+    amp_span = int(offsets[-1] - offsets[0] + 1) if offsets else int(config.amp_prior["frames"])
+    assert config.warmup_steps >= max(config.world_model["window"] + 1, amp_span + 1)
     assert config.buffer_steps >= config.warmup_steps
     assert 0.0 < config.policy["ema"] < 1.0
     assert config.policy["horizon"] * config.policy["batch_size"] >= config.policy["critic_minibatches"]
