@@ -239,7 +239,7 @@ class Trainer:
                 cmd_t = transition["cmd"]
                 cond = command_to_amp_cond(cmd_t, float(acfg.jog_lo), float(acfg.jog_hi))
                 style = self.amp_trainer.style_reward(self.amp_frame_hist, cond)
-                gate = float(acfg.track_lo) + self.mdp.track_lin(s1, cmd_t) * self.mdp.track_ang(s1, cmd_t)
+                gate = self.mdp.amp_style_gate(s1, cmd_t, float(acfg.track_lo))
                 style_r = lerp * self.sim.dt * ramp * gate * style
             else:
                 style_r = torch.zeros_like(task_r)

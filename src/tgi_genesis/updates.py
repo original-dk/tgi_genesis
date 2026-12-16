@@ -380,9 +380,7 @@ class TrainingUpdates:
             style = self.amp_trainer.style_reward(
                 wins, cond, valid_mask=amp_valid, update_imag_mu=True
             ).transpose(0, 1)  # (H, B), BPTT through D
-            r_lin = self.mdp.track_lin(s_all, cmd_all).view(horizon, batch_size)
-            r_ang = self.mdp.track_ang(s_all, cmd_all).view(horizon, batch_size)
-            gate = float(acfg.track_lo) + r_lin * r_ang
+            gate = self.mdp.amp_style_gate(s_all, cmd_all, float(acfg.track_lo)).view(horizon, batch_size)
             r_amp = lerp * self.dt * amp_ramp * amp_valid.transpose(0, 1) * gate * style
             rewards = (1.0 - lerp) * rewards + r_amp
             self.last_amp_r_style = (r_amp.detach() / self.dt).mean()

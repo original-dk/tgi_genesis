@@ -196,6 +196,38 @@ def test_8mode_cond_running_norm_and_wgan_step():
     trainer.load_state_dict(trainer.state_dict())
 
 
+def test_amp_style_gate_only_decouples_in_place_turns_from_tracking():
+    mdp = _make_flat_mdp()
+    cmd = torch.tensor(
+        [
+            [0.0, 0.0, 0.8],
+            [0.0, 0.0, -0.8],
+            [0.02, -0.02, 0.6],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.05],
+            [0.05, 0.0, 0.8],
+            [0.04, 0.04, -0.8],
+            [0.2, 0.0, 0.0],
+            [0.0, 0.3, 0.8],
+        ]
+    )
+    pos, rot, _, _, q, qd = _random_state(len(cmd))
+    vel = torch.full_like(cmd, 0.1, requires_grad=True)
+    ang = torch.full_like(cmd, 0.2, requires_grad=True)
+    state = (pos, rot, vel, ang, q, qd)
+    gate = mdp.amp_style_gate(state, cmd, track_lo=0.3)
+    tracking = 0.3 + mdp.track_lin(state, cmd) * mdp.track_ang(state, cmd)
+    torch.testing.assert_close(gate[:3], torch.ones(3))
+    torch.testing.assert_close(gate[3:], tracking[3:])
+
+    style = torch.full_like(gate, 0.5, requires_grad=True)
+    (gate * style).sum().backward()
+    torch.testing.assert_close(style.grad[:3], torch.ones(3))
+    for grad in (vel.grad, ang.grad):
+        torch.testing.assert_close(grad[:3], torch.zeros(3, 3))
+        assert (grad[3:].norm(dim=-1) > 0).all()
+
+
 def test_instantamp_9_term_rewards_exact_formulas():
     mdp = _make_flat_mdp()
     dt = 0.02

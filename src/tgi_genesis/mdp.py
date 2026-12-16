@@ -543,6 +543,14 @@ class MDP:
         base_ang_vel_w = state[3]
         return torch.exp(-((base_ang_vel_w[..., 2] - command[..., 2]) ** 2) / (self.cfg.std_ang**2))
 
+    def amp_style_gate(
+        self, state: tuple[torch.Tensor, ...], command: torch.Tensor, track_lo: float
+    ) -> torch.Tensor:
+        """Allow weight shifts during in-place turns while the task reward still tracks velocity."""
+        turning = (command[..., :2].norm(dim=-1) < 0.05) & (command[..., 2].abs() > 0.05)
+        gate = track_lo + self.track_lin(state, command) * self.track_ang(state, command)
+        return torch.where(turning, torch.ones_like(gate), gate)
+
     def reward_components(
         self,
         state: tuple[torch.Tensor, ...],
