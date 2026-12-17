@@ -4,7 +4,7 @@
   "num_threads": 4,
   "log_dir": "runs/v0.5.4.17-amp-plank-polish",
   "resume": null,
-  "iterations": 50000,
+  "iterations": 55000,
   "max_hours": null,
   "ckpt_every": 500,
   "log_every": 50,
