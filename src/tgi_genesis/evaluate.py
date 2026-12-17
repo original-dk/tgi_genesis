@@ -13,7 +13,7 @@ from .foot_pred import FootholdPredictor
 from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
-from .mdp import MDP, RewardConfig, bootstrap_footholds
+from .mdp import CommandConfig, MDP, RewardConfig, bootstrap_footholds
 from .policy import Policy
 from .render_genesis import GenesisVideoWriter
 from .sim_genesis import GenesisLocoSim
@@ -51,6 +51,7 @@ def _build_mdp(sim: GenesisLocoSim, config, saved_cfg: dict, device: torch.devic
     reward_cfg = RewardConfig(**saved_cfg["reward"])
     mdp = MDP(kin, terrain, sim.default_q, sim.joint_names, lo, hi, sim.action_scale, reward_cfg)
     sim.term_angle = reward_cfg.term_angle
+    sim.term_height = reward_cfg.term_height
     return mdp
 
 
@@ -74,6 +75,7 @@ def evaluate_checkpoint(
         config.terrain,
         config.simulation,
         config.genesis,
+        command_cfg=CommandConfig(**config.command),
         seed=config.seed,
         episode_seconds=float(config.episode_seconds),
         evaluation=True,
@@ -84,6 +86,10 @@ def evaluate_checkpoint(
 
         falls = torch.zeros(num_envs, dtype=torch.bool, device=dev)
         lin_err_sum = torch.zeros(num_envs, device=dev)
+        active = torch.ones_like(falls)
+        steps = torch.zeros_like(lin_err_sum)
+        start = sim.robot.get_pos()[:, :2].clone()
+        distance = torch.zeros_like(steps)
         for _ in range(num_steps):
             state = sim.state()
             cmd = sim.command()
@@ -93,17 +99,24 @@ def evaluate_checkpoint(
             extra = mdp.perceive(state, ctx, fh, noise=False, command=cmd)
             action_mj = mdp.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
             tr = sim.step(action_mj)
-            falls |= tr["term"]
+            falls |= active & tr["term"]
             v_yaw = (state[1][:, :2, :2].transpose(-1, -2) @ state[2][:, :2, None]).squeeze(-1)
-            lin_err_sum += (v_yaw - cmd[:, :2]).norm(dim=-1)
+            lin_err_sum += torch.where(active, (v_yaw - cmd[:, :2]).norm(dim=-1), 0.0)
+            steps += active
+            distance = torch.where(active, (tr["s1"][:, :2] - start).norm(dim=-1), distance)
+            active &= ~tr["done"]
+            if not active.any():
+                break
 
-        results: dict[str, dict[str, float]] = {
-            "flat": {
-                "episodes": num_envs,
-                "fall_rate": float(falls.float().mean()),
-                "mean_vel_err": float((lin_err_sum / max(num_steps, 1)).mean()),
-            }
-        }
+        results = {}
+        for name, mask in (("flat", ~sim.plank), ("thin_hurdles", sim.plank)):
+            if mask.any():
+                results[name] = {
+                    "episodes": int(mask.sum()),
+                    "fall_rate": float(falls[mask].float().mean()),
+                    "mean_vel_err": float((lin_err_sum[mask] / steps[mask].clamp_min(1)).mean()),
+                    "mean_distance": float(distance[mask].mean()),
+                }
         return results
     finally:
         sim.destroy()
