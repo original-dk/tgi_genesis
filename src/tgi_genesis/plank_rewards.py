@@ -43,8 +43,12 @@ class PlankRewards:
         self.grid = self.terrain._rect((-0.10, 0.10, 11), (-0.04, 0.04, 5), mdp.default_q.device)
         self.dist = mdp.corr_d
         self.margin = self.cross["approach"]["margin"]
-        if self.cross["swing"]["distance"] <= 0 or self.cross["posture"]["upright_std"] <= 0:
+        swing_dist = float(self.cross["swing"]["distance"])
+        swing_full = float(self.cross["swing"].get("full_distance", 0.06))
+        if swing_dist <= 0 or self.cross["posture"]["upright_std"] <= 0:
             raise ValueError("Swing distance and posture upright_std must be positive")
+        if not 0 <= swing_full < swing_dist:
+            raise ValueError("Swing full_distance must satisfy 0 <= full_distance < distance")
         if self.margin <= 0 or self.gates["recovery_seconds"] <= 0:
             raise ValueError("Stance margin and gate recovery duration must be positive")
         if not 0 <= self.gates["cross_amp"] <= self.gates["approach_amp"] <= 1:
@@ -52,7 +56,19 @@ class PlankRewards:
         if not 0 <= self.gates["recovery_amp"] <= 1:
             raise ValueError("Invalid recovery AMP gate")
         self.riser = RiserClearance(self.terrain.hm, 0.10, 0.04, self.margin)
-        self.weights = {}
+        self.weights = {
+            "stance_riser": 0.0,
+            "swing_clearance": 0.0,
+            "foot_collision": 0.0,
+            "obstacle_clearance": 0.0,
+            "torso_upright": 0.0,
+            "torso_roll": 0.0,
+            "torso_roll_rate": 0.0,
+            "foothold": 0.0,
+            "edge": 0.0,
+            "foot_flatness": 0.0,
+            "touchdown_velocity": 0.0,
+        }
         for group, sections in (
             (self.cross, ("approach", "swing", "posture")),
             (self.land, ("placement", "support", "touchdown")),
@@ -104,6 +120,8 @@ class PlankRewards:
             amp = 1 - torch.maximum(reduction, land * (1 - self.gates["recovery_amp"])).amax(-1)
 
         swing = self.cross["swing"]
+        d_pre = float(swing["distance"])
+        d_full = float(swing.get("full_distance", 0.06))
         stance = contact.detach()
         speed = ctx["fv"][..., :2].detach().norm(dim=-1)
         # Keep a clearance gradient when a swinging foot stalls against the face.
@@ -111,10 +129,19 @@ class PlankRewards:
         fallback = command[:, :2].detach().norm(dim=-1, keepdim=True).clamp(max=0.6)
         speed = torch.where(stalled, torch.maximum(speed, fallback), speed)
         moving = command[:, :2].norm(dim=-1, keepdim=True) > 0.05
-        approach = (1 - distance.clamp_min(0) / swing["distance"]).clamp_min(0)
+        approach = (1 - distance.clamp_min(0) / d_pre).clamp_min(0)
         gap = torch.relu(ahead.amax(-1) + swing["margin"] - sole.amin(-1))
         collision = moving * approach * speed.clamp(max=2.0) * gap
         clearance = overlap * (1 - stance) * torch.relu(under + swing["margin"] - sole.amin(-1)).square()
+        # Sloped swing-foot clearance envelope: ramps smoothly from 0 at d_pre to h+margin at d_full/overlap.
+        with torch.no_grad():
+            in_window = (self.dist <= d_pre + 1e-6) & (ahead > 0.025)
+            h_front = torch.where(in_window, ahead, torch.zeros_like(ahead)).amax(-1)
+            ramp = ((d_pre - distance) / max(d_pre - d_full, 1e-4)).clamp(0.0, 1.0)
+            h_req_front = (h_front > 0.025).float() * ramp * (h_front + swing["margin"])
+            h_req_over = overlap.float() * (under + swing["margin"])
+            h_req = torch.maximum(h_req_front, h_req_over)
+        swing_clearance = moving * (1 - stance) * torch.relu(h_req - sole.amin(-1))
 
         posture = self.cross["posture"]
         gravity = ctx["rot"][:, 0, 2, :2]
@@ -124,6 +151,7 @@ class PlankRewards:
         # Center at upright so standing next to a board cannot earn extra return.
         cross_terms = {
             "stance_riser": self.stance_riser_penalty(state, ctx, contact, command).sum(-1),
+            "swing_clearance": swing_clearance.sum(-1),
             "foot_collision": collision.sum(-1),
             "obstacle_clearance": clearance.sum(-1),
             "torso_upright": torch.exp(-gravity.square().sum(-1) / posture["upright_std"] ** 2) - 1,

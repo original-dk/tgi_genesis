@@ -275,6 +275,8 @@ class Trainer:
                 self.previous_contact = transition["c1"].masked_fill(done, 0)
                 metrics["terrain_sim_r"] = terrain_r / self.sim.dt
                 metrics["plank_share"] = transition["plank"].float()
+                stalled = transition.get("stalled", torch.zeros_like(transition["done"]))
+                metrics["plank_stalls"] = (transition["plank"] & stalled).float()
                 for name, mask in (("plank", transition["plank"]), ("flat", ~transition["plank"])):
                     metrics[name + "_falls"] = (mask & transition["term"]).float()
                     metrics[name + "_episodes"] = (mask & transition["done"]).float()
@@ -286,10 +288,18 @@ class Trainer:
                 style = self.amp_trainer.style_reward(self.amp_frame_hist, cond)
                 gate = self.mdp.amp_style_gate(s1, cmd_t, float(acfg.track_lo))
                 if self.mixed:
-                    gate = gate * terrain_gate
-                style_r = lerp * self.sim.dt * ramp * gate * style
+                    transfer_track = self.mdp.track_lin_xy(s1, cmd_t) * self.mdp.track_ang(s1, cmd_t)
+                    transfer_r = lerp * self.sim.dt * ramp * (1.0 - terrain_gate) * transfer_track
+                    style_r = lerp * self.sim.dt * ramp * terrain_gate * gate * style + transfer_r
+                    self.terrain_metrics["reward/amp_transfer"] = (
+                        self.terrain_metrics.get("reward/amp_transfer", 0) + (transfer_r / self.sim.dt).sum()
+                    )
+                else:
+                    style_r = lerp * self.sim.dt * ramp * gate * style
             else:
                 style_r = torch.zeros_like(task_r)
+                if self.mixed:
+                    self.terrain_metrics["reward/amp_transfer"] = self.terrain_metrics.get("reward/amp_transfer", 0)
 
             sim_r = task_r + reg_r + style_r
             if self.mixed:
@@ -466,6 +476,10 @@ class Trainer:
                         falls = self.terrain_metrics.pop(name + "_falls")
                         metrics[name + "_episodes"] = int(count)
                         metrics[name + "_fall_rate"] = float(falls / count.clamp_min(1))
+                        if name == "plank" and "plank_stalls" in self.terrain_metrics:
+                            stalls = self.terrain_metrics.pop("plank_stalls")
+                            metrics["plank_stalls"] = int(stalls)
+                            metrics["plank_stall_rate"] = float(stalls / count.clamp_min(1))
                     metrics.update({k: float(v) / self.sim_reward_count for k, v in self.terrain_metrics.items()})
                     self.terrain_metrics.clear()
                 metrics["sim_r"] = float(self.sim_reward_sum) / denom

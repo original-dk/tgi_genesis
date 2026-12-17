@@ -112,7 +112,9 @@ def test_touchdown_penalizes_fast_descent_only_at_contact_onset():
 @pytest.mark.parametrize("disable", [False, True])
 def test_local_gates_and_gradients(disable):
     mdp = make_mdp(disable)
-    state, ctx, c, command = trajectory(mdp, [0.0, 1.25, 1.575, 1.95, 2.0])
+    # Board front face is at x=1.58 (center x=1.60, h=0.06); foot half-length is 0.10.
+    # x=1.36 -> d=0.12 (inside 0.22 m ramp); x=1.575 -> overlap; x=1.95/2.0 -> post-board landing.
+    state, ctx, c, command = trajectory(mdp, [0.0, 1.36, 1.575, 1.95, 2.0])
     c[3:, 0] = 1.0
     prev = torch.cat((c[:1], c[:-1]))
     reward, gate, _, metrics = mdp.plank_rewards.compute(
@@ -127,13 +129,50 @@ def test_local_gates_and_gradients(disable):
     if disable:
         assert not reward.any()
         return
-    assert metrics["reward/foot_collision"][1] < 0
-    assert metrics["reward/obstacle_clearance"][2] < 0
-    assert metrics["reward/touchdown_velocity"][3] < 0
-    assert metrics["reward/touchdown_velocity"][4] == 0
+    # Sloped swing_clearance fires both before the board (d=0.12) and over the board (overlap),
+    # and is zero on flat ground and on stance feet.
+    assert metrics["reward/swing_clearance"][0] == 0
+    assert metrics["reward/swing_clearance"][1] < 0
+    assert metrics["reward/swing_clearance"][2] < metrics["reward/swing_clearance"][1]
+    assert metrics["reward/swing_clearance"][3] == 0
+    # Disabled tax terms contribute zero under default clean config.
+    assert metrics["reward/stance_riser"].abs().max() == 0
+    assert metrics["reward/foot_collision"].abs().max() == 0
+    assert metrics["reward/touchdown_velocity"].abs().max() == 0
     reward.sum().backward()
+    assert ctx["fp"].grad[1, 0, 2] > 0
     assert ctx["fp"].grad[2, 0, 2] > 0
     assert torch.isfinite(ctx["fp"].grad).all()
+
+
+def test_swing_clearance_zero_when_above_envelope_or_stance():
+    mdp = make_mdp(False)
+    state, ctx, c, command = trajectory(mdp, [1.36, 1.575, 1.575])
+    # High swing foot clears h + margin (0.06 + 0.04 = 0.10 m) -> zero penalty.
+    with torch.no_grad():
+        ctx["fp"][0, 0, 2] = 0.12
+        ctx["fp"][1, 0, 2] = 0.12
+        ctx["fp"][2, 0, 2] = 0.02
+    # Stance foot (contact=1) does not receive swing_clearance penalty.
+    c[2, 0] = 1.0
+    reward, _, _, metrics = mdp.plank_rewards.compute(
+        mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
+    )
+    assert metrics["reward/swing_clearance"].abs().max() == 0
+    assert metrics["reward/foothold"][2] < 0
+    assert reward[2] < 0
+
+
+def test_track_lin_xy_ignores_vertical_velocity():
+    mdp = make_mdp(False)
+    state, _, _, command = trajectory(mdp, [0.0, 0.0])
+    vel = torch.tensor([[0.6, 0.0, 0.0], [0.6, 0.0, 0.5]])
+    state = (state[0], state[1], vel, state[3], state[4], state[5])
+    r_xyz = mdp.track_lin(state, command)
+    r_xy = mdp.track_lin_xy(state, command)
+    assert r_xyz[0].item() == pytest.approx(1.0)
+    assert r_xyz[1].item() < r_xyz[0].item()
+    torch.testing.assert_close(r_xy, torch.ones(2))
 
 
 def test_grouped_base_matches_milestone_coefficients():

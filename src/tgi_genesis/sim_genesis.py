@@ -108,6 +108,12 @@ class GenesisLocoSim:
         )
         self.tile_half = torch.tensor(grid.tile_size, device=self.device) * 0.5
         self.plank_vx = float(terrain_cfg.get("plank_vx", 1.0))
+        self.stall_seconds = float(terrain_cfg.get("stall_seconds", 0.0))
+        self.stall_dist = float(terrain_cfg.get("stall_dist", 0.15))
+        self.stall_min_cmd = float(terrain_cfg.get("stall_min_cmd", 0.25))
+        self.stall_anchor_xy = torch.zeros(self.N, 2, device=self.device)
+        self.stall_timer = torch.zeros(self.N, device=self.device)
+        self.stall_last_cmd = torch.zeros(self.N, 2, device=self.device)
         self.render_resolution = render_resolution
         vis = render_resolution is not None
         vis_opts = None
@@ -464,6 +470,9 @@ class GenesisLocoSim:
         self.next_push[env_ids] = self._sample_push_time(n)
         self._cmd_state[env_ids] = sample_cmd_state(n, dev, self.command_cfg)
         self._update_observed_commands()
+        self.stall_anchor_xy[env_ids] = base_pos[:, :2]
+        self.stall_timer[env_ids] = 0.0
+        self.stall_last_cmd[env_ids] = self.vel_command_b[env_ids, :2]
 
     def _apply_pushes(self) -> None:
         if self.evaluation:
@@ -546,10 +555,23 @@ class GenesisLocoSim:
 
         self.ep_len += 1
         timeout = self.ep_len >= self.max_episode_steps
+        stalled = torch.zeros(self.N, dtype=torch.bool, device=self.device)
         if self.has_terrain:
             # A tile exit ends the replay sequence without counting it as a fall.
             delta = state_next[0][:, :2] - self.env_origins[:, :2]
             timeout |= (delta.abs() >= self.tile_half).any(-1)
+            if not self.evaluation and self.stall_seconds > 0.0:
+                cmd_xy = cmd[:, :2]
+                moving_plank = self.plank & (cmd_xy.norm(dim=-1) >= self.stall_min_cmd)
+                cmd_changed = (cmd_xy - self.stall_last_cmd).norm(dim=-1) > 0.15
+                pos_xy = state_next[0][:, :2]
+                moved = (pos_xy - self.stall_anchor_xy).norm(dim=-1) >= self.stall_dist
+                refresh = (~moving_plank) | cmd_changed | moved
+                self.stall_anchor_xy = torch.where(refresh.unsqueeze(-1), pos_xy, self.stall_anchor_xy)
+                self.stall_timer = torch.where(refresh, torch.zeros_like(self.stall_timer), self.stall_timer + self.dt)
+                self.stall_last_cmd = cmd_xy
+                stalled = moving_plank & (self.stall_timer >= self.stall_seconds)
+                timeout |= stalled
         done = term | timeout
 
         amp_ok = (self.post_push_timer <= 0.0).float()
@@ -570,6 +592,7 @@ class GenesisLocoSim:
             "xi": xi,
             "term": term.clone(),
             "done": done.clone(),
+            "stalled": stalled.clone(),
             "amp_ok": amp_ok,
             "ep_step": ep_step,
             "plank": plank,

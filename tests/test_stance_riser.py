@@ -79,6 +79,7 @@ def test_stance_cost_cross_only_and_no_contact_gradient():
     )
     off = MDP(*args)
     cfg = load_config(Path(__file__).resolve().parents[1] / "config_amp_plank.json")
+    cfg.reward["cross"]["approach"]["enabled"] = True
     on = MDP(*args, RewardConfig(**cfg.reward))
     cfg.reward["cross"]["approach"]["margin"] = 0.0
     with pytest.raises(ValueError, match="margin"):

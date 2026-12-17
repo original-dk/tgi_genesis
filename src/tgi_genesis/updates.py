@@ -485,8 +485,15 @@ class TrainingUpdates:
             ).transpose(0, 1)  # (H, B), BPTT through D
             gate = self.mdp.amp_style_gate(s_all, cmd_all, float(acfg.track_lo)).view(horizon, batch_size)
             if self.mdp.plank_rewards is not None:
-                gate = gate * terrain_gate.view(horizon, batch_size)
-            r_amp = lerp * self.dt * amp_ramp * amp_valid.transpose(0, 1) * gate * style
+                t_gate = terrain_gate.view(horizon, batch_size)
+                transfer_track = (
+                    self.mdp.track_lin_xy(s_all, cmd_all) * self.mdp.track_ang(s_all, cmd_all)
+                ).view(horizon, batch_size)
+                amp_part = amp_valid.transpose(0, 1) * t_gate * gate * style
+                transfer_part = (1.0 - t_gate) * transfer_track
+                r_amp = lerp * self.dt * amp_ramp * (amp_part + transfer_part)
+            else:
+                r_amp = lerp * self.dt * amp_ramp * amp_valid.transpose(0, 1) * gate * style
             rewards = rewards + r_amp
             self.last_amp_r_style = (r_amp.detach() / self.dt).mean()
         else:

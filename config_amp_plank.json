@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.15-amp-plank-h48",
+  "log_dir": "runs/v0.5.4.16-amp-plank-clean",
   "resume": null,
   "iterations": 50000,
   "max_hours": null,
@@ -49,7 +49,10 @@
     "phys_res": 0.02,
     "hurdle_max_h": 0.08,
     "plank_vx": 1.0,
-    "adapt_iters": 300
+    "adapt_iters": 300,
+    "stall_seconds": 3.5,
+    "stall_dist": 0.15,
+    "stall_min_cmd": 0.25
   },
   "command": {
     "lin_vel_x": [
@@ -194,7 +197,7 @@
       "enabled": true,
       "scale": 1.0,
       "approach": {
-        "enabled": true,
+        "enabled": false,
         "margin": 0.08,
         "weights": {
           "stance_riser": -0.5
@@ -202,15 +205,17 @@
       },
       "swing": {
         "enabled": true,
-        "distance": 0.3,
+        "distance": 0.22,
+        "full_distance": 0.06,
         "margin": 0.04,
         "weights": {
-          "foot_collision": -4.0,
-          "obstacle_clearance": -15.0
+          "swing_clearance": -6.0,
+          "foot_collision": 0.0,
+          "obstacle_clearance": 0.0
         }
       },
       "posture": {
-        "enabled": true,
+        "enabled": false,
         "upright_std": 0.45,
         "roll_tolerance_deg": 5.0,
         "weights": {
@@ -227,17 +232,17 @@
         "enabled": true,
         "weights": {
           "foothold": -0.6,
-          "edge": -0.12
+          "edge": 0.0
         }
       },
       "support": {
-        "enabled": true,
+        "enabled": false,
         "weights": {
           "foot_flatness": -40.0
         }
       },
       "touchdown": {
-        "enabled": true,
+        "enabled": false,
         "safe_vz": 0.4,
         "weights": {
           "touchdown_velocity": -0.25

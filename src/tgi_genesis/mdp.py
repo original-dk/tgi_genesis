@@ -599,6 +599,13 @@ class MDP:
         variance = _tracking_variance(command, self.cfg.std_lin, self.cfg.turn_std_lin)
         return torch.exp(-((v_yaw - target) ** 2).sum(-1) / variance)
 
+    def track_lin_xy(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
+        """Horizontal-only linear-velocity tracking in pelvis yaw frame (ignores vz during step-over)."""
+        _, base_rot_mat_w, base_lin_vel_w, _, _, _ = state
+        v_yaw = mv3(yaw_mat(base_rot_mat_w).transpose(-1, -2), base_lin_vel_w)
+        variance = _tracking_variance(command, self.cfg.std_lin, self.cfg.turn_std_lin)
+        return torch.exp(-((v_yaw[..., :2] - command[..., :2]) ** 2).sum(-1) / variance)
+
     def _yaw_tracking_error(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
         variance = _tracking_variance(command, self.cfg.std_ang, self.cfg.turn_std_ang)
         return (state[3][..., 2] - command[..., 2]) ** 2 / variance

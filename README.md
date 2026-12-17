@@ -1,5 +1,23 @@
 # TGI Genesis
 
+## v0.5.4.16 薄板跨板意图验证（预算守恒 AMP 转移 + 双护栏 + 停滞重置）
+
+平地基线仍使用 `config_amp.json`。本轮薄板实验沿用 `config_amp_plank.json`，从原始 40k 平地里程碑重新续训，默认输出到 `runs/v0.5.4.16-amp-plank-clean`，目标先验证能否产生清晰的跨板意图，消除 v0.5.4.15 在 46k 出现的“板前停步”。
+
+```bash
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-policy-symmetry/last.pt
+```
+
+相对 v0.5.4.15 的 4 项精简改动：
+
+- **AMP 门控预算守恒转移**：近板降低 AMP 权重时，把让出的 `(1 - gate/amp)` 份额直接转移给水平速度 × 偏航追踪（忽略抬腿时的 `vz`），公式为 `0.6 * [amp_valid * gate/amp * gate_track * style + (1 - gate/amp) * track_lin_xy * track_ang]`。平地（`gate/amp = 1`）与 40k 基线逐项一致；近板消除空间势垒并强化前进动力。新增日志 `reward/amp_transfer`。
+- **薄板惩罚精简为 2 项零过路税护栏**：
+  1. `swing_clearance`（`w = -6.0`）：合并原 `foot_collision` 与 `obstacle_clearance`，仅作用于平移指令下的摆动脚 `(1 - stance)`，需求高度从板前 `0.22 m` 线性起坡至 `0.06 m` 及板上方达到 `h + 0.04 m`，抬够高则罚分为 0；
+  2. `foothold`（`w = -0.6`）：保留 11×5 密网格支撑质量惩罚，踩在平地上为 0。
+  3. 其余 7 项（`stance_riser`、3 项 `posture`、`edge`、`foot_flatness`、`touchdown_velocity`）默认置 `enabled: false` / 权重 0，保留开关方便后续消融。
+- **薄板停滞截断重置**：训练时薄板 tile 上若有平移指令（`>= 0.25 m/s`）但连续 `3.5 s` 净位移 `< 0.15 m`，触发 `timeout` 重置（不计跌倒），避免停步回合占满 20 s 挤爆回放缓冲区。新增日志 `plank_stalls` 与 `plank_stall_rate`。
+- **保持不变**：`policy.horizon = 48`、`plank_vx = 1.0`、`adapt_iters = 300`、轻量 MLP 世界模型与平地 40k 架构全部不变。
+
 ## v0.5.4.15 平地与薄板混合训练
 
 平地基线仍使用 `config_amp.json`。混合实验使用独立的 `config_amp_plank.json`，从原始 40k 平地里程碑重新开始续训，默认到 50k，输出到 `runs/v0.5.4.15-amp-plank-h48`。与 v0.5.4.14 相比，唯一调整的训练参数是 `policy.horizon`，从 16 步恢复至 48 步（0.96 秒）。`world_model.window` 保持 8 步，不引入教师策略。
