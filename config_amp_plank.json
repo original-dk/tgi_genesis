@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.14-pure-amp-thin-plank",
+  "log_dir": "runs/v0.5.4.15-amp-plank-h48",
   "resume": null,
   "iterations": 50000,
   "max_hours": null,
@@ -105,7 +105,7 @@
       512,
       256
     ],
-    "horizon": 16,
+    "horizon": 48,
     "batch_size": 2048,
     "updates": 2,
     "lr": 0.0003,

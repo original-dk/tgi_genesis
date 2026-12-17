@@ -1,8 +1,8 @@
 # TGI Genesis
 
-## v0.5.4.14 平地与薄板混合训练
+## v0.5.4.15 平地与薄板混合训练
 
-平地基线仍使用 `config_amp.json`。混合实验使用独立的 `config_amp_plank.json`，从 40k 平地里程碑开始续训，默认到 50k，输出到 `runs/v0.5.4.14-pure-amp-thin-plank`。
+平地基线仍使用 `config_amp.json`。混合实验使用独立的 `config_amp_plank.json`，从原始 40k 平地里程碑重新开始续训，默认到 50k，输出到 `runs/v0.5.4.15-amp-plank-h48`。与 v0.5.4.14 相比，唯一调整的训练参数是 `policy.horizon`，从 16 步恢复至 48 步（0.96 秒）。`world_model.window` 保持 8 步，不引入教师策略。
 
 ```bash
 python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-policy-symmetry/last.pt
@@ -10,7 +10,15 @@ python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-pol
 
 - 每次重置等概率抽平地或薄板，四行等概率抽样。8 m 方形地块的中心保留平坦出生区。板宽 4 cm，按行中点计算板高，默认 4.5、5.5、6.5、7.5 cm。感知分辨率 4 cm，物理高度场细化到 2 cm。离开出生地块会截断回合，跌倒单独计数。不同地形的回合长度可能不同，实际帧占比见 `plank_share`。
 - 保留动作帧初始化、推扰、8 模式 AMP、镜像损失和轻量世界模型。平地沿用原指令，薄板的前后速度限制为 ±1 m/s。采集和想象均应用该限制。
-- 首次从平地迁移时，世界模型和 Critic 的平地常零地形通道设 4 cm 标准差下限。前 300 轮更新世界模型和落脚点预测器，暂停策略、Critic 和判别器更新。适应截止轮次随 checkpoint 保存。想象长度设为 16 步，续训可通过 `policy.horizon` 调整。
+- 首次从平地迁移时，世界模型和 Critic 的平地常零地形通道设 4 cm 标准差下限。前 300 轮（40001–40300）更新世界模型和落脚点预测器，暂停策略、Critic 和判别器更新。适应截止轮次随 checkpoint 保存。
+
+### 训练监控
+
+`metrics.jsonl` 默认每 50 轮记录一次。第 40350 轮是适应结束后的第一条常规日志。
+
+- `grad_norm`、`gn_gated` 分别是打印当轮策略更新的平均裁剪前梯度范数和被拦截比例。该轮没有策略更新时这两项缺省。`nonfinite_pi` 是随 checkpoint 保存的非有限梯度累计次数。
+- `pi_updates_window`、`gn_gated_count`、`grad_norm_max` 分别记录整个日志周期内的策略更新尝试次数、有限梯度超限拦截次数和最大有限梯度范数。没有有限值时省略峰值。
+- `flat_walk_samples` 统计无探索动作噪声、通过 AMP 平地筛选、前进指令为 0.5–1.0 m/s 且侧向和转向指令为零的帧数。有样本时记录躯干侧倾均方根 `flat_walk_roll_rms_deg`、脚部参考点高度 `flat_walk_foot_p95_mm` 和足底净空 `flat_walk_clearance_p95_mm`。后两项每帧取双脚中较高的值，再计算第 95 百分位。用适应期作平地趋势基线，并用下方固定指令评估复核。
 
 ### 奖励与消融
 
@@ -35,9 +43,11 @@ python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-pol
 ### 验证
 
 ```bash
-python -m tgi_genesis.evaluate --config config_amp_plank.json --checkpoint runs/v0.5.4.14-pure-amp-thin-plank/last.pt
-python -m tgi_genesis.play --config config_amp_plank.json --checkpoint runs/v0.5.4.14-pure-amp-thin-plank/last.pt --plank-height 0.06
-python -m tgi_genesis.eval_hurdles --config config_amp_plank.json --checkpoint runs/amp-policy-symmetry/last.pt --checkpoint runs/v0.5.4.14-pure-amp-thin-plank/last.pt --height 0.06 --speed 0.6
+python -m tgi_genesis.eval_turn --config config_amp.json --checkpoint runs/amp-policy-symmetry/last.pt
+python -m tgi_genesis.eval_turn --config config_amp.json --checkpoint runs/v0.5.4.15-amp-plank-h48/last.pt
+python -m tgi_genesis.evaluate --config config_amp_plank.json --checkpoint runs/v0.5.4.15-amp-plank-h48/last.pt
+python -m tgi_genesis.play --config config_amp_plank.json --checkpoint runs/v0.5.4.15-amp-plank-h48/last.pt --plank-height 0.06
+python -m tgi_genesis.eval_hurdles --config config_amp_plank.json --checkpoint runs/amp-policy-symmetry/last.pt --checkpoint runs/v0.5.4.15-amp-plank-h48/last.pt --height 0.06 --speed 0.6
 ```
 
 单板测试使用直角刚体板，分别报告到达、通过且未跌倒、通过且未跌倒也未撞击前缘的次数，另有躯干最大侧倾角、足底净空和反向冲量。12 cm 宽板仅用于对照。下面的多地形、冲量模型及旧版消融说明对应历史分支。

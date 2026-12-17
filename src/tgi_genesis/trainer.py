@@ -35,6 +35,7 @@ from .mdp import (
     unflatten_state,
 )
 from .optimizers import make_optimizer
+from .plank_monitor import PlankMonitor
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
 from .updates import TrainingUpdates
@@ -138,6 +139,7 @@ class Trainer:
         self.recovery = torch.zeros(config.num_envs, 2, device=self.device)
         self.previous_contact = torch.zeros_like(self.recovery)
         self.terrain_metrics = {}
+        self.plank_monitor = PlankMonitor()
         self.adapt_until = 0
         self.turn_history = torch.zeros(turn_window, config.num_envs, 4, device=self.device)
         self.updates = TrainingUpdates(
@@ -267,6 +269,7 @@ class Trainer:
                     transition["cmd"], self.recovery, self.sim.dt,
                 )
                 transition["amp_ok"] *= metrics["gate/cross"] == 0
+                self.plank_monitor.observe_gait(transition["cmd"], transition["amp_ok"], self.noisy_env_mask, ctx1)
                 done = transition["done"][:, None]
                 self.recovery = recovery.masked_fill(done, 0)
                 self.previous_contact = transition["c1"].masked_fill(done, 0)
@@ -343,6 +346,7 @@ class Trainer:
         warmup = max(int(config.warmup_steps), int(config.world_model["window"]) + 1, int(self.amp_trainer.cfg.frames) + 1)
         self.collect(warmup, self.fpm_active(self.iteration))
         self.terrain_metrics.clear()
+        self.plank_monitor = PlankMonitor()
         self.sim_reward_sum.zero_()
         self.sim_task_sum.zero_()
         self.sim_reg_sum.zero_()
@@ -426,7 +430,10 @@ class Trainer:
                     pi_loss_acc += float(pl)
                     v_loss_acc += float(vl)
                     imag_r_acc += float(ir)
-                    gn_acc += float(gn)
+                    grad_norm = float(gn)
+                    gn_acc += grad_norm
+                    if self.mixed:
+                        self.plank_monitor.observe_update(grad_norm, self.updates.last_gn_gated)
                     surv_acc += float(sv)
                     r_style_acc += float(self.updates.last_amp_r_style)
                     sat_acc += float(self.amp_trainer.last_imag_sat)
@@ -451,6 +458,9 @@ class Trainer:
                 now = time.monotonic()
                 denom = max(self.sim_reward_count, 1) * self.sim.dt
                 if self.mixed:
+                    metrics.update(self.plank_monitor.report())
+                    metrics["nonfinite_pi"] = self.updates.nonfinite_pi
+                    self.plank_monitor = PlankMonitor()
                     for name in ("plank", "flat"):
                         count = self.terrain_metrics.pop(name + "_episodes")
                         falls = self.terrain_metrics.pop(name + "_falls")

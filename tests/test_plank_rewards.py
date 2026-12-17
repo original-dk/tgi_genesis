@@ -11,10 +11,41 @@ from tgi_genesis.g1 import ACTION_SCALE, G1_JOINT_NAMES, G1_MJCF_PATH, NUM_JOINT
 from tgi_genesis.heightmap import TerrainFeatures
 from tgi_genesis.kinematics import G1Kinematics
 from tgi_genesis.mdp import MDP, RewardConfig
+from tgi_genesis.plank_monitor import PlankMonitor
 from tgi_genesis.plank_rewards import recovery_trace, touchdown_velocity
 from tgi_genesis.play import Board
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_plank_monitor_filters_walks_and_captures_intermediate_spikes():
+    monitor = PlankMonitor()
+    cmd = torch.tensor([[0.6, 0, 0]] * 6)
+    cmd[3, 1] = 0.1
+    cmd[4, 2] = 0.1
+    cmd[5, 0] = 1.5
+    ctx = {
+        "torso_R": torch.eye(3).repeat(6, 1, 1),
+        "fp": torch.ones(6, 2, 3),
+        "sole_min_z": torch.ones(6, 2),
+    }
+    ctx["fp"][0, :, 2] = torch.tensor([0.0, 0.08])
+    ctx["sole_min_z"][0] = torch.tensor([0.0, 0.06])
+    ctx["torso_R"][0, 2, 1:] = 0.5**0.5
+    noisy = torch.tensor([False, True, False, False, False, False])
+    monitor.observe_gait(cmd, torch.zeros(6), noisy, ctx)
+    assert monitor.report() == {"flat_walk_samples": 0, "pi_updates_window": 0, "gn_gated_count": 0}
+    monitor.observe_gait(cmd, torch.tensor([1, 1, 0, 1, 1, 1]), noisy, ctx)
+    monitor.observe_update(100, 1)
+    monitor.observe_update(float("inf"), 0)
+    monitor.observe_update(1, 0)
+    metrics = monitor.report()
+    assert metrics["pi_updates_window"] == 3 and metrics["gn_gated_count"] == 1
+    assert metrics["grad_norm_max"] == 100
+    assert metrics["flat_walk_samples"] == 1
+    assert metrics["flat_walk_roll_rms_deg"] == pytest.approx(45)
+    assert metrics["flat_walk_foot_p95_mm"] == pytest.approx(80)
+    assert metrics["flat_walk_clearance_p95_mm"] == pytest.approx(60)
 
 
 def make_mdp(disable=False):
