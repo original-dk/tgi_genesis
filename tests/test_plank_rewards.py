@@ -135,10 +135,13 @@ def test_local_gates_and_gradients(disable):
     assert metrics["reward/swing_clearance"][1] < 0
     assert metrics["reward/swing_clearance"][2] < metrics["reward/swing_clearance"][1]
     assert metrics["reward/swing_clearance"][3] == 0
-    # Disabled tax terms contribute zero under default clean config.
-    assert metrics["reward/stance_riser"].abs().max() == 0
+    # Touchdown velocity fires only at contact onset (step 3) and not sustained contact (step 4).
+    assert metrics["reward/touchdown_velocity"][3] < 0
+    assert metrics["reward/touchdown_velocity"][4] == 0
+    # Disabled legacy terms contribute zero under default clean config.
     assert metrics["reward/foot_collision"].abs().max() == 0
-    assert metrics["reward/touchdown_velocity"].abs().max() == 0
+    assert metrics["reward/obstacle_clearance"].abs().max() == 0
+    assert metrics["reward/foot_flatness"].abs().max() == 0
     reward.sum().backward()
     assert ctx["fp"].grad[1, 0, 2] > 0
     assert ctx["fp"].grad[2, 0, 2] > 0
@@ -173,6 +176,33 @@ def test_track_lin_xy_ignores_vertical_velocity():
     assert r_xyz[0].item() == pytest.approx(1.0)
     assert r_xyz[1].item() < r_xyz[0].item()
     torch.testing.assert_close(r_xy, torch.ones(2))
+
+
+def test_adapter_speed_envelope_and_amp_transfer():
+    mdp = make_mdp(False)
+    pr = mdp.plank_rewards
+    d_pre, d_full = pr.swing_envelope_distances(torch.tensor([[0.6], [1.5]]))
+    assert d_pre[1] > d_pre[0] > 0.22
+    assert d_full[1] > d_full[0] > 0.06
+    assert (d_full < d_pre).all()
+
+    state, _, _, command = trajectory(mdp, [0.0, 0.0, 0.0])
+    vel = torch.tensor([[0.6, 0.0, 0.0], [0.6, 0.0, 0.0], [0.6, 0.0, 0.4]])
+    state = (state[0], state[1], vel, state[3], state[4], state[5])
+    style = torch.full((3,), 0.5)
+    track_gate = torch.ones(3)
+    terrain_gate = torch.tensor([1.0, 0.3, 0.3])
+    r_amp, r_transfer = pr.blend_amp(mdp, state, command, style, track_gate, terrain_gate, 0.6, 1.0, 0.02)
+    # Flat ground (terrain_gate=1) has zero transfer and matches pure AMP exactly.
+    assert r_transfer[0].item() == 0.0
+    assert r_amp[0].item() == pytest.approx(0.6 * 0.02 * 0.5)
+    # Near plank (terrain_gate=0.3), clean horizontal step-over gets full transfer; vertical hop is penalized.
+    assert r_transfer[1].item() == pytest.approx(0.6 * 0.02 * 0.7)
+    assert r_transfer[2].item() < r_transfer[1].item()
+
+    cmd_state = torch.tensor([[1.8, 0.0, 0.0], [1.8, 0.0, 0.0]])
+    pr.clamp_command_state(cmd_state, torch.tensor([True, False]), 1.6)
+    torch.testing.assert_close(cmd_state[:, 0], torch.tensor([1.6, 1.8]))
 
 
 def test_grouped_base_matches_milestone_coefficients():

@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.16-amp-plank-clean",
+  "log_dir": "runs/v0.5.4.17-amp-plank-polish",
   "resume": null,
   "iterations": 50000,
   "max_hours": null,
@@ -48,7 +48,7 @@
     "thin_plank_only": true,
     "phys_res": 0.02,
     "hurdle_max_h": 0.08,
-    "plank_vx": 1.0,
+    "plank_vx": 1.6,
     "adapt_iters": 300,
     "stall_seconds": 3.5,
     "stall_dist": 0.15,
@@ -197,16 +197,18 @@
       "enabled": true,
       "scale": 1.0,
       "approach": {
-        "enabled": false,
-        "margin": 0.08,
+        "enabled": true,
+        "margin": 0.06,
         "weights": {
-          "stance_riser": -0.5
+          "stance_riser": -0.08
         }
       },
       "swing": {
         "enabled": true,
-        "distance": 0.22,
-        "full_distance": 0.06,
+        "distance": 0.16,
+        "distance_vel_gain": 0.14,
+        "full_distance": 0.05,
+        "full_distance_vel_gain": 0.05,
         "margin": 0.04,
         "weights": {
           "swing_clearance": -6.0,
@@ -231,7 +233,7 @@
       "placement": {
         "enabled": true,
         "weights": {
-          "foothold": -0.6,
+          "foothold": -1.0,
           "edge": 0.0
         }
       },
@@ -242,18 +244,24 @@
         }
       },
       "touchdown": {
-        "enabled": false,
-        "safe_vz": 0.4,
+        "enabled": true,
+        "safe_vz": 0.75,
         "weights": {
-          "touchdown_velocity": -0.25
+          "touchdown_velocity": -0.35
         }
       }
     },
     "gates": {
+      "obstacle_height": 0.025,
+      "approach_start": 0.6,
+      "approach_end": 0.2,
+      "cross_start": 0.2,
+      "cross_end": 0.04,
       "approach_amp": 0.7,
       "cross_amp": 0.3,
-      "recovery_amp": 0.5,
-      "recovery_seconds": 0.3
+      "recovery_amp": 0.8,
+      "recovery_seconds": 0.3,
+      "transfer_mode": "track_lin"
     }
   }
 }

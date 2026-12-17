@@ -1,5 +1,24 @@
 # TGI Genesis
 
+## v0.5.4.17 薄板地形适配封装与动作精调（高速跨板 + 防撞板根 + 防跨后下跳）
+
+平地基线仍使用 `config_amp.json`。本轮将相对 `codex/milestone-amp-policy-symmetry-40k` 的薄板奖励、门控阈值、速度自适应包络线、AMP 预算守恒转移、平地净窗筛选及平地迁移归一化适配统一封装进 [plank_rewards.py](src/tgi_genesis/plank_rewards.py)（`PlankRewards`），主循环与更新模块（`updates.py` / `trainer.py` / `sim_genesis.py`）仅调用适配器接口，便于后续按“平地 40k 里程碑 + 地形适配”模式扩展其他地形。
+
+支持直接从 40k 平地里程碑重新续训，或基于 `v0.5.4.16` 权重继续精调，默认输出到 `runs/v0.5.4.17-amp-plank-polish`：
+
+```bash
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-policy-symmetry/last.pt
+# 或基于 v0.5.4.16 续训精调：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.16-amp-plank-clean/last.pt
+```
+
+相对 v0.5.4.16 的精调项：
+
+- **高速跨板覆盖**：`terrain.plank_vx` 由 `1.0` 提升至 `1.6 m/s`，覆盖慢跑速度区间。
+- **速度自适应摆动脚净空包络线**：`swing_clearance` 起坡距离由固定值改为随指令速度自适应 `d_pre(v) = 0.16 + 0.14 * v_cmd`、`d_full(v) = 0.05 + 0.05 * v_cmd`（`w = -6.0`），低速维持平地步态不泄露，高速提前起脚防擦板上沿。
+- **轻量化防撞板根与防踩板顶**：恢复轻量 `stance_riser`（`margin = 0.06 m, w = -0.08`）消除贴板根相位踢板，并将 `foothold` 权重由 `-0.6` 调至 `-1.0`。
+- **消除跨板后下跳重砸**：恢复 `touchdown_velocity`（`safe_vz = 0.75 m/s, w = -0.35`，正常快走落地零税、针对 `-1.7 m/s` 级暴力砸地扣分），将 `gates.recovery_amp` 由 `0.5` 提高至 `0.8`，并将近板 AMP 转移项切换为 `transfer_mode = "track_lin"`（抑制骨盆上下蹿跳，正常抬腿无损）。
+
 ## v0.5.4.16 薄板跨板意图验证（预算守恒 AMP 转移 + 双护栏 + 停滞重置）
 
 平地基线仍使用 `config_amp.json`。本轮薄板实验沿用 `config_amp_plank.json`，从原始 40k 平地里程碑重新续训，默认输出到 `runs/v0.5.4.16-amp-plank-clean`，目标先验证能否产生清晰的跨板意图，消除 v0.5.4.15 在 46k 出现的“板前停步”。

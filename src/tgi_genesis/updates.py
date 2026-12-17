@@ -351,8 +351,7 @@ class TrainingUpdates:
         fresh_cmd_state = sample_cmd_state(batch_size, dev, self.cmd_cfg)
         if self.mdp.plank_rewards is not None:
             for sampled in (cmd_state, fresh_cmd_state):
-                vx = sampled[:, 0]
-                sampled[:, 0] = torch.where(start["plank"], vx.clamp(-self.plank_vx, self.plank_vx), vx)
+                self.mdp.plank_rewards.clamp_command_state(sampled, start["plank"], self.plank_vx)
         cmd = eval_command(cmd_state, state[1], self.cmd_cfg)
         xi_n = normalize_xi(xi)
         xy_d = (2.0 * torch.rand(batch_size, 2, device=dev) - 1.0) * XY_DRIFT
@@ -474,24 +473,26 @@ class TrainingUpdates:
             amp_valid = ((~fresh_mask) | (t_idx >= F)).float()  # (B, H): exclude old-history transient on fresh jumps
             stats_valid = amp_valid
             if self.mdp.plank_rewards is not None:
-                # The first imagined window includes F-1 replay frames. Never use a
-                # board episode or a contaminated prefix to update flat style stats.
-                clean = (~start["plank"]).float().unsqueeze(1).expand(-1, horizon)
-                clean = clean * (terrain_gate.view(horizon, batch_size).T == 1)
-                clean = torch.cat((hist["amp_ok"][:, -F:], clean), dim=1)
-                stats_valid = amp_valid * clean[:, 1:].unfold(1, F, 1).amin(-1)
+                stats_valid = self.mdp.plank_rewards.clean_imag_mask(
+                    amp_valid, start["plank"], terrain_gate.view(horizon, batch_size), hist["amp_ok"], F
+                )
             style = self.amp_trainer.style_reward(
                 wins, cond, valid_mask=stats_valid, update_imag_mu=True
             ).transpose(0, 1)  # (H, B), BPTT through D
             gate = self.mdp.amp_style_gate(s_all, cmd_all, float(acfg.track_lo)).view(horizon, batch_size)
             if self.mdp.plank_rewards is not None:
-                t_gate = terrain_gate.view(horizon, batch_size)
-                transfer_track = (
-                    self.mdp.track_lin_xy(s_all, cmd_all) * self.mdp.track_ang(s_all, cmd_all)
-                ).view(horizon, batch_size)
-                amp_part = amp_valid.transpose(0, 1) * t_gate * gate * style
-                transfer_part = (1.0 - t_gate) * transfer_track
-                r_amp = lerp * self.dt * amp_ramp * (amp_part + transfer_part)
+                r_amp, _ = self.mdp.plank_rewards.blend_amp(
+                    self.mdp,
+                    s_all,
+                    cmd_all,
+                    style,
+                    gate,
+                    terrain_gate.view(horizon, batch_size),
+                    lerp,
+                    amp_ramp,
+                    self.dt,
+                    amp_valid=amp_valid.transpose(0, 1),
+                )
             else:
                 r_amp = lerp * self.dt * amp_ramp * amp_valid.transpose(0, 1) * gate * style
             rewards = rewards + r_amp

@@ -261,14 +261,14 @@ class Trainer:
             if self.mixed:
                 transition["recovery"] = self.recovery
                 transition["c0"] = self.previous_contact
-                # Only entire flat-tile windows may update the discriminator and its stats.
-                transition["amp_ok"] = transition["amp_ok"] * (~transition["plank"] & ~transition["done"])
                 pre_vz = self.mdp.kin.foot_velocities(*s0)[..., 2]
                 terrain_r, terrain_gate, recovery, metrics = self.mdp.plank_rewards.compute(
                     self.mdp, s1, ctx1, transition["c1"], self.previous_contact, pre_vz,
                     transition["cmd"], self.recovery, self.sim.dt,
                 )
-                transition["amp_ok"] *= metrics["gate/cross"] == 0
+                transition["amp_ok"] = self.mdp.plank_rewards.clean_sim_amp_ok(
+                    transition["amp_ok"], transition["plank"], transition["done"], metrics["gate/cross"]
+                )
                 self.plank_monitor.observe_gait(transition["cmd"], transition["amp_ok"], self.noisy_env_mask, ctx1)
                 done = transition["done"][:, None]
                 self.recovery = recovery.masked_fill(done, 0)
@@ -288,9 +288,9 @@ class Trainer:
                 style = self.amp_trainer.style_reward(self.amp_frame_hist, cond)
                 gate = self.mdp.amp_style_gate(s1, cmd_t, float(acfg.track_lo))
                 if self.mixed:
-                    transfer_track = self.mdp.track_lin_xy(s1, cmd_t) * self.mdp.track_ang(s1, cmd_t)
-                    transfer_r = lerp * self.sim.dt * ramp * (1.0 - terrain_gate) * transfer_track
-                    style_r = lerp * self.sim.dt * ramp * terrain_gate * gate * style + transfer_r
+                    style_r, transfer_r = self.mdp.plank_rewards.blend_amp(
+                        self.mdp, s1, cmd_t, style, gate, terrain_gate, lerp, ramp, self.sim.dt
+                    )
                     self.terrain_metrics["reward/amp_transfer"] = (
                         self.terrain_metrics.get("reward/amp_transfer", 0) + (transfer_r / self.sim.dt).sum()
                     )
@@ -602,11 +602,5 @@ class Trainer:
             if not state["config"]["terrain"].get("thin_plank_only"):
                 self.adapt_until = self.iteration + int(self.config.terrain["adapt_iters"])
                 self.wm_ema = 0.0
-                # Only re-scale channels that were identically zero on flat ground.
-                # Preserve all proprioception, pelvis/sole heights and optimizer state.
-                nb = self.mdp.terrain.base_grid.shape[0]
-                end = INV_DIM + self.mdp.terrain.wm_dim
-                for norm in (self.world_model.input_normalizer, self.critic.norm):
-                    norm.var[INV_DIM + 1 : INV_DIM + 1 + nb].clamp_min_(0.04**2)
-                    norm.var[INV_DIM + 1 + nb + 2 : end].clamp_min_(0.04**2)
+                self.mdp.plank_rewards.adapt_normalizers(self.mdp, self.world_model, self.critic)
         print(f"Resumed iteration {self.iteration} from {path}", flush=True)

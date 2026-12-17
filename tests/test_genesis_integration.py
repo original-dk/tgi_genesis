@@ -56,7 +56,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path):
         assert trainer.updates.nonfinite_pi == 0
         data = trainer.buffer.data
         assert not data["amp_ok"][data["plank"]].any()
-        assert (data["cmd"][..., 0][data["plank"]].abs() <= 1).all()
+        assert (data["cmd"][..., 0][data["plank"]].abs() <= cfg.terrain["plank_vx"] + 1e-6).all()
         assert (tmp_path / "genesis_run" / "last.pt").exists()
     finally:
         gs.destroy()

@@ -29,6 +29,7 @@ from .g1 import (
     joint_stiffness,
 )
 from .mdp import CommandConfig, eval_command, sample_cmd_state, tick_cmd_state, unflatten_state
+from .plank_rewards import PlankRewards
 from .rotations import mat_to_quat, quat_to_mat
 from .terrain_gen import TerrainGrid, generate_terrain_grid
 
@@ -407,8 +408,7 @@ class GenesisLocoSim:
 
     def _update_observed_commands(self) -> None:
         if self.has_terrain:
-            vx = self._cmd_state[:, 0]
-            vx.copy_(torch.where(self.plank, vx.clamp(-self.plank_vx, self.plank_vx), vx))
+            PlankRewards.clamp_command_state(self._cmd_state, self.plank, self.plank_vx)
         rot = quat_to_mat(self.robot.get_quat())
         self.vel_command_b = eval_command(self._cmd_state, rot, self.command_cfg)
 
