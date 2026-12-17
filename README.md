@@ -14,7 +14,7 @@ python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.
 
 相对 v0.5.4.16 的精调项：
 
-- **高速跨板覆盖**：`terrain.plank_vx` 由 `1.0` 提升至 `1.6 m/s`，覆盖慢跑速度区间。
+- **高速跨板覆盖**：`terrain.plank_vx` 由 `1.0` 提升至 `2.0 m/s`（`[-2.0, 2.0]`），与平地 AMP 速度指令完全对齐。
 - **速度自适应摆动脚净空包络线**：`swing_clearance` 起坡距离由固定值改为随指令速度自适应 `d_pre(v) = 0.16 + 0.14 * v_cmd`、`d_full(v) = 0.05 + 0.05 * v_cmd`（`w = -6.0`），低速维持平地步态不泄露，高速提前起脚防擦板上沿。
 - **轻量化防撞板根与防踩板顶**：恢复轻量 `stance_riser`（`margin = 0.06 m, w = -0.08`）消除贴板根相位踢板，并将 `foothold` 权重由 `-0.6` 调至 `-1.0`。
 - **消除跨板后下跳重砸**：恢复 `touchdown_velocity`（`safe_vz = 0.75 m/s, w = -0.35`，正常快走落地零税、针对 `-1.7 m/s` 级暴力砸地扣分），将 `gates.recovery_amp` 由 `0.5` 提高至 `0.8`，并将近板 AMP 转移项切换为 `transfer_mode = "track_lin"`（抑制骨盆上下蹿跳，正常抬腿无损）。

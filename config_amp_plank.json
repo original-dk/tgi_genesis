@@ -48,7 +48,7 @@
     "thin_plank_only": true,
     "phys_res": 0.02,
     "hurdle_max_h": 0.08,
-    "plank_vx": 1.6,
+    "plank_vx": 2.0,
     "adapt_iters": 300,
     "stall_seconds": 3.5,
     "stall_dist": 0.15,
