@@ -43,6 +43,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path):
         assert isinstance(trainer.sim, GenesisLocoSim)
         assert trainer.sim.has_terrain and trainer.sim.terrain_grid.phys_res == 0.02
         assert trainer.mixed and not trainer.mdp.terrain.hm.is_flat
+        assert trainer.mdp.columns is not None and trainer.world_model.column_dim == 130
         assert (trainer.sim.state()[0][:, :2] - trainer.sim.env_origins[:, :2]).abs().max() <= 0.31
         # Step a few times and verify finite state and contact force tensor shapes
         tr = trainer.sim.step(torch.zeros(cfg.num_envs, 29))

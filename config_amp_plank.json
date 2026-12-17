@@ -2,9 +2,9 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.17-amp-plank-polish",
+  "log_dir": "runs/v0.5.4.18-amp-plank-wm-columns",
   "resume": null,
-  "iterations": 55000,
+  "iterations": 60000,
   "max_hours": null,
   "ckpt_every": 500,
   "log_every": 50,
@@ -83,6 +83,7 @@
     "heading_k": 1.0
   },
   "world_model": {
+    "use_foot_column_contact": true,
     "hidden": [
       512,
       512,
@@ -233,7 +234,7 @@
       "placement": {
         "enabled": true,
         "weights": {
-          "foothold": -1.0,
+          "foothold": -2.5,
           "edge": 0.0
         }
       },

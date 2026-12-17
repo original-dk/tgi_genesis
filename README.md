@@ -1,5 +1,24 @@
 # TGI Genesis
 
+## v0.5.4.18 轻量世界模型接入 FootColumnField 竖直立面特征
+
+平地基线仍使用 `config_amp.json`。本轮将 [foot_columns.py](src/tgi_genesis/foot_columns.py) 的 3D 足底柱体、独立竖直立面（`wall_phi` / `wall_n`）及 2.5 cm 加密支撑间隙（共 130 维归一化特征）作为可插拔地形适配层接入轻量 `WorldModel(512×3)`，补齐纯 MLP 世界模型在 4 cm 薄板前缘的竖直碰撞盲区，并保持对 40k 平地里程碑和 53k `v0.5.4.17` 权重的零初始化平滑兼容（加载旧权重时自动右填零扩展第一层并触发 300 轮 WM 适应期）。
+
+默认输出到 `runs/v0.5.4.18-amp-plank-wm-columns`（`iterations = 60000`）：
+
+```bash
+# 基于 v0.5.4.17 继续精调（自动扩展 WM 并先跑 300 轮 WM 适应）：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.17-amp-plank-polish/last.pt
+
+# 或从原始 40k 平地里程碑重新续训：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-policy-symmetry/last.pt
+```
+
+相对 v0.5.4.17 的改动仅两项（控制变量验证 `FootColumnField` 净收益）：
+
+- **WM 侧**：`world_model.use_foot_column_contact = true`，轻量 `WorldModel` 接入 130 维可微 `FootColumnField.wm_features`（不改变原有 `input_normalizer` 和 `Critic` 维度，平地完全零扰动）。
+- **奖励侧**：仅将 `land.placement.weights.foothold` 由 `-1.0` 提高至 **`-2.5`**（专治高速踩 4 cm 板顶；踩平地仍严格为 0），其余奖励与 `plank_vx = 2.0` 全部保持 v0.5.4.17 不变。
+
 ## v0.5.4.17 薄板地形适配封装与动作精调（高速跨板 + 防撞板根 + 防跨后下跳）
 
 平地基线仍使用 `config_amp.json`。本轮将相对 `codex/milestone-amp-policy-symmetry-40k` 的薄板奖励、门控阈值、速度自适应包络线、AMP 预算守恒转移、平地净窗筛选及平地迁移归一化适配统一封装进 [plank_rewards.py](src/tgi_genesis/plank_rewards.py)（`PlankRewards`），主循环与更新模块（`updates.py` / `trainer.py` / `sim_genesis.py`）仅调用适配器接口，便于后续按“平地 40k 里程碑 + 地形适配”模式扩展其他地形。

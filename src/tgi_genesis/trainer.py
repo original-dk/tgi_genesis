@@ -76,6 +76,9 @@ class Trainer:
         terrain_features = TerrainFeatures(hm, self.device)
         lo, hi = self.sim.soft_limits
         reward_cfg = RewardConfig(**config.reward)
+        wm_cfg = config.world_model
+        pi_cfg = config.policy
+        fpm_cfg = config.fpm
         self.mdp = MDP(
             kin,
             terrain_features,
@@ -85,17 +88,15 @@ class Trainer:
             hi,
             self.sim.action_scale,
             reward_cfg,
+            use_foot_column_contact=bool(wm_cfg.get("use_foot_column_contact", False)),
         )
         self.sim.term_angle = reward_cfg.term_angle
         self.sim.term_height = reward_cfg.term_height
 
-        wm_cfg = config.world_model
-        pi_cfg = config.policy
-        fpm_cfg = config.fpm
-
         self.world_model = WorldModel(
             self.mdp.terrain.wm_dim,
             tuple(wm_cfg["hidden"]),
+            column_dim=self.mdp.column_dim,
         ).to(self.device)
         self.policy = Policy(
             obs_dim=PROPRIO_DIM,
@@ -582,13 +583,14 @@ class Trainer:
             raise ValueError(
                 f"Checkpoint is at iteration {state['iteration']}; increase config.iterations to resume."
             )
-        self.world_model.load_state_dict(state["world_model"])
+        wm_expanded = self.world_model.load_compatible_state_dict(state["world_model"])
         self.policy.load_state_dict(state["policy"])
         self.policy_ema.load_state_dict(state["policy_ema"])
         self.critic.load_state_dict(state["critic"])
         self.fpm.load_state_dict(state["fpm"])
         self.amp_trainer.load_state_dict(state["amp_prior"])
-        self.opt_wm.load_state_dict(state["opt_wm"])
+        if not wm_expanded:
+            self.opt_wm.load_state_dict(state["opt_wm"])
         self.opt_pi.load_state_dict(state["opt_pi"])
         self.opt_v.load_state_dict(state["opt_v"])
         self.iteration = int(state["iteration"])
@@ -603,4 +605,7 @@ class Trainer:
                 self.adapt_until = self.iteration + int(self.config.terrain["adapt_iters"])
                 self.wm_ema = 0.0
                 self.mdp.plank_rewards.adapt_normalizers(self.mdp, self.world_model, self.critic)
+            elif wm_expanded:
+                self.adapt_until = max(self.adapt_until, self.iteration + int(self.config.terrain["adapt_iters"]))
+                self.wm_ema = 0.0
         print(f"Resumed iteration {self.iteration} from {path}", flush=True)

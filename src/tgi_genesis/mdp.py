@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import torch
 
+from .foot_columns import FootColumnField
 from .g1 import (
     ACTION_CLIP,
     ANG_VEL_NOISE,
@@ -399,6 +400,8 @@ class MDP:
         soft_hi: torch.Tensor,
         action_scale: torch.Tensor,
         reward_config: RewardConfig | None = None,
+        *,
+        use_foot_column_contact: bool = False,
     ):
         self.kin = kinematics
         self.terrain = terrain
@@ -425,6 +428,12 @@ class MDP:
         self._bootstrap_fh = torch.tensor(BOOTSTRAP_FOOTHOLDS, dtype=torch.float32, device=device).unsqueeze(0)
 
         self.plank_rewards = PlankRewards(self, joint_names) if self.cfg.cross and not terrain.hm.is_flat else None
+        self.columns = (
+            FootColumnField(terrain.hm, terrain.foot_grid)
+            if use_foot_column_contact and not terrain.hm.is_flat
+            else None
+        )
+        self.column_dim = self.columns.wm_feature_dim if self.columns is not None else 0
 
     def bootstrap_footholds(self, batch_size: int) -> torch.Tensor:
         return self._bootstrap_fh.expand(batch_size, 2, 2)
@@ -438,7 +447,7 @@ class MDP:
 
         g = self.terrain.foot_grid
         sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * g[:, 0] + foot_rot_w[..., 2, 1:2] * g[:, 1]
-        return {
+        out = {
             "fp": foot_pos_w,
             "rot": body_rot_w,
             "tf": tf,
@@ -448,6 +457,9 @@ class MDP:
             "torso_R": body_rot_w[..., 0, :, :],
             "sole_min_z": sole_z.gather(-1, sole_z.detach().argmin(-1, keepdim=True)).squeeze(-1),
         }
+        if self.columns is not None:
+            out["col"] = self.columns.wm_features(foot_pos_w, foot_rot_w, yaw_mat(base_rot_mat_w))
+        return out
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor]:
         base_pos_w, base_rot_mat_w = state[0], state[1]
@@ -469,10 +481,20 @@ class MDP:
             "sole_min_z": sole_z.gather(-1, sole_z.detach().argmin(-1, keepdim=True)).squeeze(-1),
         }
 
-    def wm_terrain(self, state: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    def wm_inputs(self, state: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor | None]:
         base_pos_w, base_rot_mat_w, _, _, joint_pos, _ = state
         foot_pos_w, body_rot_w, _ = self.kin.forward_poses(base_pos_w, base_rot_mat_w, joint_pos)
-        return self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, body_rot_w[..., 1:3, :, :])[0]
+        foot_rot_w = body_rot_w[..., 1:3, :, :]
+        tf = self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, foot_rot_w)[0]
+        col = (
+            self.columns.wm_features(foot_pos_w, foot_rot_w, yaw_mat(base_rot_mat_w))
+            if self.columns is not None
+            else None
+        )
+        return tf, col
+
+    def wm_terrain(self, state: tuple[torch.Tensor, ...]) -> torch.Tensor:
+        return self.wm_inputs(state)[0]
 
     def proprio(
         self,

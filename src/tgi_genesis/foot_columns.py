@@ -28,6 +28,8 @@ class FootColumnField:
         self.support_grid = TerrainFeatures._rect((x0, x1, 2 * nx - 1), (y0, y1, 2 * ny - 1), grid.device)
         # Per sole: (distance, normal) for each point and the independent wall.
         self.feature_dim = 2 * (len(grid) + 1) * 4
+        # Lightweight WM input adapter: column distances + heading-frame normals + dense support phi.
+        self.wm_feature_dim = self.feature_dim + 2
         radius = math.ceil(self.RANGE / hm.res)
         offsets = torch.arange(-radius, radius + 1, device=grid.device)
         self.di, self.dj = (v.flatten() for v in torch.meshgrid(offsets, offsets, indexing="ij"))
@@ -126,3 +128,11 @@ class FootColumnField:
             "column_d": torch.cat((distance, wall_gap.unsqueeze(-1)), -1) / self.RANGE,
             "column_n": torch.cat((normal, wall_normal.unsqueeze(-2)), -2),
         }
+
+    def wm_features(self, center: torch.Tensor, rotation: torch.Tensor, heading_rot: torch.Tensor) -> torch.Tensor:
+        """Heading-frame normalized 3D column, vertical-face, and dense-support features in [-1, 1]."""
+        geo = self.geometry(center, rotation)
+        d = geo["column_d"].flatten(-2)
+        normals = (geo["column_n"].flatten(-3, -2) @ heading_rot).flatten(-2)
+        phi = (geo["phi"] / self.RANGE).clamp(-1.0, 1.0)
+        return torch.cat((d, normals, phi), dim=-1)

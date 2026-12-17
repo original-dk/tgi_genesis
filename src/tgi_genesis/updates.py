@@ -153,7 +153,7 @@ class TrainingUpdates:
         state = unflatten_state(s[:, 0])
         preds, logits_list = [], []
         for step_idx in range(wm_cfg["window"]):
-            tf = self.mdp.wm_terrain(state)
+            tf, col = self.mdp.wm_inputs(state)
             state, logits = self.wm.step(
                 state,
                 tf,
@@ -161,6 +161,7 @@ class TrainingUpdates:
                 self.mdp.joint_target(a_prev[:, step_idx]),
                 normalize_xi(xi[:, step_idx]),
                 self.dt,
+                column_features=col,
             )
             preds.append(state)
             logits_list.append(logits)
@@ -231,6 +232,7 @@ class TrainingUpdates:
         self,
         state: tuple[torch.Tensor, ...],
         tf: torch.Tensor,
+        col: torch.Tensor | None,
         obs: torch.Tensor,
         extra: torch.Tensor,
         a_prev: torch.Tensor,
@@ -265,6 +267,7 @@ class TrainingUpdates:
                 self.mdp.joint_target(a_prev),
                 xi_n,
                 self.dt,
+                column_features=col,
             )
             ctx = self.mdp.context_pose(state)
             if self.mdp.plank_rewards is not None:
@@ -273,6 +276,7 @@ class TrainingUpdates:
                 # Pair the resulting foot poses with the command that produced this action.
                 turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd))
             tf = ctx["tf"]
+            col = ctx.get("col")
             cmd_state = tick_cmd_state_pre(cmd_state, fresh_cmd_state, self.dt)
             cmd = eval_command(cmd_state, state[1], self.cmd_cfg)
             obs = self.mdp.proprio(state, action_mj, cmd, xi)
@@ -296,6 +300,7 @@ class TrainingUpdates:
         return (
             state,
             tf,
+            col,
             obs,
             extra,
             a_prev,
@@ -358,6 +363,7 @@ class TrainingUpdates:
         z_d = (2.0 * torch.rand(batch_size, device=dev) - 1.0) * Z_DRIFT
         ctx0 = self.mdp.context_pose(state)
         tf = ctx0["tf"]
+        col = ctx0.get("col")
 
         with torch.no_grad():
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
@@ -386,6 +392,7 @@ class TrainingUpdates:
             (
                 state,
                 tf,
+                col,
                 obs,
                 extra,
                 a_prev,
@@ -404,7 +411,7 @@ class TrainingUpdates:
                 rot_st,
                 sym_st,
             ) = self.imagine_chunk(
-                state, tf, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm,
+                state, tf, col, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm,
                 None if sym_indices is None else sym_indices[chunk],
             )
             if sym_st is not None:

@@ -24,7 +24,8 @@ def test_flat_checkpoint_preserves_architecture_and_accepts_planks(tmp_path):
     resumed = load_config(path.with_name("config_amp_plank.json"), resume=str(saved))
     assert resumed.terrain["thin_plank_only"] and resumed.policy["horizon"] == 48
     assert resumed.terrain["adapt_iters"] == 300 and resumed.world_model["window"] == 8
-    assert Path(resumed.log_dir).name == "v0.5.4.17-amp-plank-polish"
+    assert Path(resumed.log_dir).name == "v0.5.4.18-amp-plank-wm-columns"
+    assert resumed.world_model["use_foot_column_contact"] is True
     assert resumed.reward["base_scale"] == 0.4 and resumed.amp_prior["lerp"] == 0.6
     assert resumed.world_model["hidden"] == [64, 64]
     assert resumed.resume == str(saved)
@@ -82,8 +83,39 @@ def test_column_pitch_top_and_flat_ground():
 
 
 def test_planks_keep_flat_world_model_dimensions():
-    _, dim = make_field()
+    field, dim = make_field()
     flat = TerrainFeatures(HeightMap(torch.zeros(51, 51), (-1, -1), 0.04), "cpu")
-    model = WorldModel(dim, [16])
-    model.load_state_dict(WorldModel(flat.wm_dim, [16]).state_dict())
-    assert model.network[-1].out_features == 12 + 2 * NUM_JOINTS + 2
+    base_wm = WorldModel(flat.wm_dim, [16])
+    col_wm = WorldModel(dim, [16], column_dim=field.wm_feature_dim)
+    assert col_wm.load_compatible_state_dict(base_wm.state_dict()) is True
+    assert col_wm.load_compatible_state_dict(col_wm.state_dict()) is False
+    assert col_wm.network[-1].out_features == 12 + 2 * NUM_JOINTS + 2
+
+    # Zero-padded column inputs must match the 40k flat model's predictions identically on step 0.
+    state = (
+        torch.zeros(2, 3),
+        torch.eye(3).expand(2, 3, 3),
+        torch.zeros(2, 3),
+        torch.zeros(2, 3),
+        torch.zeros(2, NUM_JOINTS),
+        torch.zeros(2, NUM_JOINTS),
+    )
+    tf = torch.zeros(2, dim)
+    target = torch.zeros(2, NUM_JOINTS)
+    xi = torch.zeros(2, 9)
+    col_feat = torch.randn(2, field.wm_feature_dim)
+    s_base, l_base = base_wm.step(state, tf, target, target, xi)
+    s_col, l_col = col_wm.step(state, tf, target, target, xi, column_features=col_feat)
+    for a, b in zip(s_base, s_col, strict=True):
+        torch.testing.assert_close(a, b)
+    torch.testing.assert_close(l_base, l_col)
+
+    # Column features are in [-1, 1] and differentiable w.r.t. foot pose.
+    center = torch.tensor([[[-0.13, 0.0, 0.02], [-0.5, 0.0, 0.02]]], requires_grad=True)
+    rot = torch.eye(3).expand(1, 2, 3, 3)
+    heading = torch.eye(3).expand(1, 3, 3)
+    feats = field.wm_features(center, rot, heading)
+    assert feats.shape == (1, field.wm_feature_dim)
+    assert feats.abs().max() <= 1.0 + 1e-6
+    feats.sum().backward()
+    assert center.grad is not None and center.grad[0, 0].abs().sum() > 0

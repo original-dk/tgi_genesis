@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from .common import RunningNorm, mlp, run_mlp
 from .g1 import CONTROL_DT, NUM_FEET, NUM_JOINTS, XI_NORM_DIM
@@ -17,17 +18,36 @@ DRIFT_W = 0.625  # (n + 1) / (2 n) for n = 4 semi-implicit physics substeps (Ins
 class WorldModel(nn.Module):
     """Semi-implicit structured MLP: s_{t+1} = integrate(s_t, f(x)) + foot contact logits (72 dims total)."""
 
-    def __init__(self, terrain_dim: int, hidden_dims: tuple[int, ...] | list[int] = (512, 512, 512)):
+    def __init__(
+        self,
+        terrain_dim: int,
+        hidden_dims: tuple[int, ...] | list[int] = (512, 512, 512),
+        *,
+        column_dim: int = 0,
+    ):
         super().__init__()
-        self.input_dim = INV_DIM + terrain_dim + 2 * NUM_JOINTS + XI_NORM_DIM
+        self.base_input_dim = INV_DIM + terrain_dim + 2 * NUM_JOINTS + XI_NORM_DIM
+        self.column_dim = int(column_dim)
+        self.input_dim = self.base_input_dim + self.column_dim
         self.network = mlp(
             self.input_dim, list(hidden_dims), DYN_OUT_DIM + NUM_FEET, activation=nn.SiLU, layer_norm=True
         )
         nn.init.zeros_(self.network[-1].weight)
         nn.init.zeros_(self.network[-1].bias)
-        self.input_normalizer = RunningNorm(self.input_dim)
+        self.input_normalizer = RunningNorm(self.base_input_dim)
         self.output_normalizer = RunningNorm(DYN_OUT_DIM, epsilon=1e-4)
         self.increment_normalizer = RunningNorm(DYN_OUT_DIM, epsilon=1e-4)
+
+    def load_compatible_state_dict(self, saved: dict[str, torch.Tensor]) -> bool:
+        """Load exact weights or zero-expand first layer when adding FootColumnField inputs."""
+        first = "network.0.weight"
+        if self.column_dim and saved[first].shape[1] == self.base_input_dim:
+            expanded = dict(saved)
+            expanded[first] = F.pad(saved[first], (0, self.column_dim))
+            self.load_state_dict(expanded)
+            return True
+        self.load_state_dict(saved)
+        return False
 
     def inputs(
         self,
@@ -120,13 +140,15 @@ class WorldModel(nn.Module):
         prev_joint_target: torch.Tensor,
         normalized_xi: torch.Tensor,
         dt: float = CONTROL_DT,
+        column_features: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
-        raw = run_mlp(
-            self.network,
-            self.input_normalizer(
-                self.inputs(state, terrain_features, joint_target, prev_joint_target, normalized_xi)
-            ),
+        x = self.input_normalizer(
+            self.inputs(state, terrain_features, joint_target, prev_joint_target, normalized_xi)
         )
+        if self.column_dim:
+            assert column_features is not None
+            x = torch.cat((x, column_features.to(x.dtype)), dim=-1)
+        raw = run_mlp(self.network, x)
         deltas = raw[..., :DYN_OUT_DIM] * self.output_normalizer.std() + self.output_normalizer.mean
         return self.integrate(state, deltas, dt), raw[..., DYN_OUT_DIM:]
 

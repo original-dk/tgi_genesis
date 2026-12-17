@@ -73,6 +73,11 @@ def load_config(
         runtime_config = {name: values[name] for name in runtime_fields}
         if values["terrain"].get("thin_plank_only"):
             runtime_config["policy"] = {**saved_config["policy"], "horizon": values["policy"]["horizon"]}
+            if "use_foot_column_contact" in values["world_model"]:
+                runtime_config["world_model"] = {
+                    **saved_config["world_model"],
+                    "use_foot_column_contact": bool(values["world_model"]["use_foot_column_contact"]),
+                }
         values = {**values, **saved_config, **runtime_config}
 
     # Keep the checkpoint's architecture and optimizer settings, but allow a new symmetry experiment.
