@@ -409,6 +409,8 @@ def generate_single_terrain(
     border_width: float = 2.0,
     hm_res: float = 0.04,
     seed: int = 0,
+    hurdle_max_h: float = 0.12,
+    phys_res: float | None = None,
 ) -> TerrainGrid:
     """Generate a lightweight single-tile TerrainGrid for fast visualization or focused evaluation."""
     rng = np.random.default_rng(seed)
@@ -422,7 +424,7 @@ def generate_single_terrain(
     lava_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
     stair_mask = np.zeros((total_nx, total_ny), dtype=np.float32)
 
-    tile, center_z, lava = _build_tile(terrain_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng)
+    tile, center_z, lava = _build_tile(terrain_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng, hurdle_max_h=hurdle_max_h)
     heights[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = tile
     if lava is not None:
         lava_mask[border_n : border_n + tile_nx + 1, border_n : border_n + tile_ny + 1] = lava
@@ -432,6 +434,9 @@ def generate_single_terrain(
     origin_x = -sx / 2.0 - border_n * hm_res
     origin_y = -sy / 2.0 - border_n * hm_res
     terrain_origins = np.array([[[0.0, 0.0, center_z]]], dtype=np.float32)
+    refine = phys_res is not None and phys_res < hm_res
+    if refine and abs(phys_res - hm_res / 2) > 1e-6:
+        raise ValueError("Only 2x terrain refinement is supported")
     return TerrainGrid(
         heights=heights,
         lava_mask=lava_mask,
@@ -443,6 +448,8 @@ def generate_single_terrain(
         terrain_names=(terrain_name,),
         proportions=np.array([1.0], dtype=np.float32),
         stair_mask=stair_mask,
+        phys_heights=_upsample_flat_top_2x(heights) if refine else None,
+        phys_res=phys_res if refine else None,
     )
 
 

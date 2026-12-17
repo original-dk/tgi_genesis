@@ -1,6 +1,5 @@
 """Stance clearance geometry, contact gating, and integration into the task reward."""
 
-import json
 import math
 from pathlib import Path
 
@@ -8,6 +7,7 @@ import mujoco
 import pytest
 import torch
 
+from tgi_genesis.config import load_config
 from tgi_genesis.g1 import ACTION_SCALE, G1_JOINT_NAMES, G1_MJCF_PATH, NUM_JOINTS, default_joint_pos_list
 from tgi_genesis.heightmap import HeightMap, RiserClearance, TerrainFeatures
 from tgi_genesis.kinematics import G1Kinematics
@@ -66,7 +66,7 @@ def test_flat_ramp_and_low_bumps_are_not_risers():
     torch.testing.assert_close(field(xy, torch.eye(2).expand(3, 2, 2)), torch.full((3,), 0.08))
 
 
-def test_stance_cost_task_only_and_no_contact_gradient():
+def test_stance_cost_cross_only_and_no_contact_gradient():
     kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), G1_JOINT_NAMES, "cpu")
     default = torch.tensor(default_joint_pos_list(G1_JOINT_NAMES))
     args = (
@@ -78,9 +78,11 @@ def test_stance_cost_task_only_and_no_contact_gradient():
         torch.full((NUM_JOINTS,), ACTION_SCALE),
     )
     off = MDP(*args)
-    on = MDP(*args, RewardConfig(w_stance_riser=-1.5))
+    cfg = load_config(Path(__file__).resolve().parents[1] / "config_amp_plank.json")
+    on = MDP(*args, RewardConfig(**cfg.reward))
+    cfg.reward["cross"]["approach"]["margin"] = 0.0
     with pytest.raises(ValueError, match="margin"):
-        MDP(*args, RewardConfig(w_stance_riser=-1.5, stance_riser_margin=0.0))
+        MDP(*args, RewardConfig(**cfg.reward))
     state = (
         torch.tensor([[0.0, 0.0, 0.78]]),
         torch.eye(3)[None],
@@ -90,7 +92,7 @@ def test_stance_cost_task_only_and_no_contact_gradient():
         torch.zeros(1, NUM_JOINTS),
     )
     ref = off.context(state)
-    assert off.riser is None and "riser_gap" not in ref
+    assert off.plank_rewards is None and "riser_gap" not in ref
     yaw = off.terrain._yaw2(ref["rot"][:, 1:3])
     pts = off.terrain._points(ref["fp"][..., :2], yaw, off.terrain.foot_grid)
     state[0][0, 0] = 1.58 - 0.04 - pts[0, 0, :, 0].max()
@@ -98,23 +100,21 @@ def test_stance_cost_task_only_and_no_contact_gradient():
     contact = torch.tensor([[0.5, 0.0]], requires_grad=True)
     ctx = dict(on.context(state), ff=torch.zeros(1, 2))
     cmd_fwd = torch.tensor([[0.6, 0.0, 0.0]])
-    cost = on.stance_riser_penalty(state, ctx, contact, cmd_fwd)
+    cost = on.plank_rewards.stance_riser_penalty(state, ctx, contact, cmd_fwd)
     torch.testing.assert_close(cost, torch.tensor([[0.125, 0.0]]))
     grad_pos, grad_contact = torch.autograd.grad(cost.sum(), (state[0], contact), allow_unused=True)
     assert grad_contact is None
     assert grad_pos[0, 0] > 0 and grad_pos[0, 2] == 0
     # Same foot position after crossing backward (board is behind travel direction -> landing side = 0.0)
-    cost_bwd = on.stance_riser_penalty(state, ctx, contact, torch.tensor([[-0.6, 0.0, 0.0]]))
+    cost_bwd = on.plank_rewards.stance_riser_penalty(state, ctx, contact, torch.tensor([[-0.6, 0.0, 0.0]]))
     torch.testing.assert_close(cost_bwd, torch.zeros_like(cost_bwd))
     # Standing (no travel direction) -> 0.0
-    cost_stand = on.stance_riser_penalty(state, ctx, contact, torch.zeros(1, 3))
+    cost_stand = on.plank_rewards.stance_riser_penalty(state, ctx, contact, torch.zeros(1, 3))
     torch.testing.assert_close(cost_stand, torch.zeros_like(cost_stand))
-    action = torch.zeros_like(default[None])
-    inputs = (contact, action, action, cmd_fwd, 0.02)
-    task, reg = on.reward_components(state, ctx, *inputs)
-    base, base_reg = off.reward_components(state, dict(off.context(state), ff=ctx["ff"]), *inputs)
-    torch.testing.assert_close(task - base, -1.5 * 0.02 * cost.sum(-1))
-    torch.testing.assert_close(reg, base_reg)
+    _, _, _, metrics = on.plank_rewards.compute(
+        on, state, ctx, contact, contact, torch.zeros_like(contact), cmd_fwd, torch.zeros_like(contact), 0.02
+    )
+    torch.testing.assert_close(metrics["reward/stance_riser"], -0.5 * cost.sum(-1))
 
 
 def test_riser_clearance_approach_only_along_travel_dir():
@@ -130,14 +130,3 @@ def test_riser_clearance_approach_only_along_travel_dir():
     # Moving -x: x=1.44 is landing side (ignored -> 0.08), x=1.76 is approach side (gap=0.04)
     u_bwd = torch.tensor([[-1.0, 0.0], [-1.0, 0.0]])
     torch.testing.assert_close(field(xy, rot, u_bwd), torch.tensor([0.08, 0.04]), atol=1e-6, rtol=0)
-
-
-def test_amp_v547_has_no_default_checkpoint():
-    root = Path(__file__).resolve().parents[1]
-    cfg = json.loads((root / "config_amp.json").read_text(encoding="utf-8"))
-    assert cfg["resume"] is None
-    assert cfg["log_dir"] == "runs/tgi_g1_25d_amp_wgan_v547_cond_amp"
-    assert cfg["world_model"]["use_foot_column_contact"] is True
-    assert cfg["policy"]["corridor_scan"] is True
-    assert cfg["reward"]["w_stance_riser"] == -1.5
-    assert cfg["reward"]["stance_riser_margin"] == 0.08

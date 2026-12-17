@@ -1,4 +1,4 @@
-"""Geometry and impulse checks independent of a trained policy or external datasets."""
+"""Foot geometry and lightweight model checks independent of a trained policy or external datasets."""
 
 import math
 from pathlib import Path
@@ -8,20 +8,21 @@ import torch
 
 from tgi_genesis.config import load_config
 from tgi_genesis.foot_columns import FootColumnField
-from tgi_genesis.g1 import NUM_JOINTS, XI_NORM_DIM
+from tgi_genesis.g1 import NUM_JOINTS
 from tgi_genesis.heightmap import HeightMap, TerrainFeatures
-from tgi_genesis.world_model import ImpulseWorldModel
+from tgi_genesis.world_model import WorldModel
 
 
-def test_legacy_config_keeps_explicit_column_opt_in(tmp_path):
+def test_flat_checkpoint_preserves_architecture_and_accepts_planks(tmp_path):
     path = Path(__file__).resolve().parents[1] / "config_amp.json"
     old = vars(load_config(path))
-    old["world_model"].pop("use_foot_column_contact")
+    assert "use_foot_column_contact" not in old["world_model"]
     old["world_model"]["hidden"] = [64, 64]
     saved = tmp_path / "legacy.pt"
     torch.save({"config": old}, saved)
-    resumed = load_config(path, resume=str(saved))
-    assert resumed.world_model["use_foot_column_contact"] is True
+    resumed = load_config(path.with_name("config_amp_plank.json"), resume=str(saved))
+    assert resumed.terrain["thin_plank_only"] and resumed.policy["horizon"] == 16
+    assert resumed.reward["base_scale"] == 0.4 and resumed.amp_prior["lerp"] == 0.6
     assert resumed.world_model["hidden"] == [64, 64]
     assert resumed.resume == str(saved)
 
@@ -77,38 +78,9 @@ def test_column_pitch_top_and_flat_ground():
     assert pitch.grad.item() == pytest.approx(0.1 * math.sin(0.3))
 
 
-def test_column_wm_two_loads_and_checkpoint_expansion():
-    field, dim = make_field()
-    mask = torch.ones(2, NUM_JOINTS)
-    legacy = ImpulseWorldModel(dim, [16], mask)
-    model = ImpulseWorldModel(dim, [16], mask, column_dim=field.feature_dim)
-    with torch.no_grad():
-        legacy.network[-1].weight.normal_()
-    assert model.load_checkpoint(legacy.state_dict())
-    torch.testing.assert_close(model.network[0].weight[:, : legacy.input_dim], legacy.network[0].weight)
-    assert not model.network[0].weight[:, legacy.input_dim :].any()
-    torch.testing.assert_close(model.network[-1].weight[: model.base_out], legacy.network[-1].weight)
-    assert not model.load_checkpoint(model.state_dict())
-
-    # Fix outputs to isolate the two branches. Downward friction on the wall is allowed.
-    with torch.no_grad():
-        model.network[-1].weight.zero_()
-        b = model.network[-1].bias
-        b.zero_()
-        b[model.base_out :] = torch.tensor([4.0, 2.0, 0.0, -1.0] * 2)
-    pos = torch.tensor([[[-0.13, 0, 0.002], [-0.7, 0, 0.002]]], requires_grad=True)
-    geo = field.geometry(pos, torch.eye(3).expand(1, 2, 3, 3))
-    geo["ax"] = geo["org"] = torch.zeros(1, NUM_JOINTS, 3)
-    q = torch.zeros(1, NUM_JOINTS)
-    v = torch.zeros(1, 3)
-    state = (v, torch.eye(3)[None], v, v, q, q)
-    _, logits, forces, prob = model.step_full(
-        state, torch.zeros(1, dim), q, q, torch.zeros(1, XI_NORM_DIM), geo
-    )
-    assert forces[0, 0, 0] < -100 and forces[0, 0, 2] < 0
-    assert forces[0, 1, 0] == 0 and forces[0, 1, 2] > 0
-    assert 0 < prob[0, 1] < prob[0, 0] < 1
-    torch.testing.assert_close(logits.sigmoid(), prob)
-    forces.sum().backward()
-    assert torch.isfinite(pos.grad).all() and pos.grad[0, 0, 0] < 0
-    assert b.grad[model.base_out :][:4].abs().sum() > 0
+def test_planks_keep_flat_world_model_dimensions():
+    _, dim = make_field()
+    flat = TerrainFeatures(HeightMap(torch.zeros(51, 51), (-1, -1), 0.04), "cpu")
+    model = WorldModel(dim, [16])
+    model.load_state_dict(WorldModel(flat.wm_dim, [16]).state_dict())
+    assert model.network[-1].out_features == 12 + 2 * NUM_JOINTS + 2

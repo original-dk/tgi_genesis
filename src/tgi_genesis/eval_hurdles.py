@@ -7,30 +7,14 @@ import json
 import statistics
 from pathlib import Path
 
-import numpy as np
 import torch
 
 from .config import load_config
 from .g1 import CONTACT_BODIES, CONTROL_DT, PHYSICS_DT
-from .play import ParkTerrain, ParkZone, run_play
+from .play import Board, run_play
 
 FRONT_X = 1.58
 HALF_SPAN = 1.6
-
-
-def _board_park(res: float, height: float, width: float, offset: float) -> ParkTerrain:
-    origin = (-1.0, -2.0)
-    x = origin[0] + np.arange(round(6.0 / res) + 1) * res
-    y = origin[1] + np.arange(round(4.0 / res) + 1) * res
-    ground = np.zeros((x.size, y.size), dtype=np.float32)
-    inside_x = (x >= FRONT_X - 1e-6) & (x <= FRONT_X + width + 1e-6)
-    inside_y = np.abs(y) <= HALF_SPAN
-    perception = np.where(inside_x[:, None] & inside_y[None, :], height, 0).astype(np.float32)
-    board = ((FRONT_X + width / 2, 0.0, height / 2), (width, 2 * HALF_SPAN, height))
-    zone = ParkZone("0", "Single board", (offset, 0.0, 0.0), (-1.0, 5.0), (-HALF_SPAN, HALF_SPAN))
-    return ParkTerrain(
-        ground, perception, np.zeros_like(ground), origin, res, [], [board], [(FRONT_X + width / 2, width, height)], [zone]
-    )
 
 
 class BoardMeasurements:
@@ -45,10 +29,14 @@ class BoardMeasurements:
         self.reached = False
         self.near_board = False
         self.foot_links = None
+        self.peak_roll_deg = 0.0
 
     def control_step(self, state: tuple[torch.Tensor, ...], ctx: dict, foot_grid: torch.Tensor) -> None:
         x, y = state[0][0, :2].tolist()
         self.near_board = abs(x - FRONT_X) <= 0.55 and abs(y) <= HALF_SPAN + 0.3
+        if self.near_board:
+            roll = torch.atan2(ctx["rot"][0, 0, 2, 1], ctx["rot"][0, 0, 2, 2])
+            self.peak_roll_deg = max(self.peak_roll_deg, abs(float(roll.rad2deg())))
         self.reached |= FRONT_X + self.width + 0.2 <= x and abs(y) <= HALF_SPAN
         sole = ctx["fp"][0, :, None] + torch.einsum("fij,pj->fpi", ctx["rot"][0, 1:3, :, :2], foot_grid)
         if self.previous_sole is not None and self.near_board:
@@ -89,6 +77,7 @@ class BoardMeasurements:
     def result(self) -> dict:
         return {
             "reached": self.reached,
+            "peak_abs_torso_roll_deg": self.peak_roll_deg,
             "front_hit": self.first_hit_z is not None,
             "first_front_hit_z_m": self.first_hit_z,
             "peak_front_opposing_force_n": self.peak_force,
@@ -112,7 +101,6 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("Use positive speed, height and duration and starting offsets between -0.5 m and 1 m.")
     config = load_config(args.config, restore_training_config=False)
     torch.set_num_threads(config.num_threads)
-    res = float(config.terrain.get("hm_res", 0.04))
     report = {
         "height_m": args.height, "speed_mps": args.speed, "front_x_m": FRONT_X, "checkpoints": [],
     }
@@ -124,14 +112,16 @@ def main(argv: list[str] | None = None) -> None:
                 probe = BoardMeasurements(args.height, width)
                 end = run_play(
                     config_path=args.config, checkpoint_path=checkpoint, device_str=args.device,
-                    start_zone=0, headless_steps=max(1, round(args.seconds / CONTROL_DT)), speed=args.speed,
-                    park=_board_park(res, args.height, width, offset),
+                    headless_steps=max(1, round(args.seconds / CONTROL_DT)), speed=args.speed,
+                    board=Board(FRONT_X, width, args.height, HALF_SPAN, offset),
                     on_control_step=probe.control_step, on_physics_step=probe.physics_step,
                 )
                 trials.append({"start_offset_m": offset, **probe.result(), **end})
             summary["widths"][f"{width:.2f}"] = {
                 "front_hits": sum(t["front_hit"] for t in trials),
                 "reached": sum(t["reached"] for t in trials),
+                "stable_crossings": sum(t["reached"] and not t["fell"] for t in trials),
+                "clean_crossings": sum(t["reached"] and not t["fell"] and not t["front_hit"] for t in trials),
                 "trials": trials,
                 "median_board_opposing_impulse_ns": statistics.median(
                     t["board_opposing_impulse_ns"] for t in trials

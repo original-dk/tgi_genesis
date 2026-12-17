@@ -84,6 +84,7 @@ class TrainingUpdates:
         self.config = config
         self.mdp = mdp
         self.cmd_cfg = cmd_cfg
+        self.plank_vx = float(config.terrain.get("plank_vx", 1.0))
         self.wm = world_model
         self.pi = policy
         self.pi_ema = policy_ema
@@ -246,7 +247,7 @@ class TrainingUpdates:
         """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
         s_list, tf_list, fp_list, hb_list = [], [], [], []
         c_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], []
-        turn_list = []
+        turn_list, rot_list = [], []
         sym_obs, sym_extra = [], []
         for step in range(self.imag_unroll):
             if sym_indices is not None:
@@ -266,6 +267,8 @@ class TrainingUpdates:
                 self.dt,
             )
             ctx = self.mdp.context_pose(state)
+            if self.mdp.plank_rewards is not None:
+                rot_list.append(ctx["rot"])
             if self.mdp.cfg.w_turn_progress:
                 # Pair the resulting foot poses with the command that produced this action.
                 turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd))
@@ -308,6 +311,7 @@ class TrainingUpdates:
             torch.stack(cs_list, dim=0),
             torch.stack(cn_list, dim=0),
             torch.stack(turn_list) if turn_list else None,
+            torch.stack(rot_list) if rot_list else None,
             (torch.cat(sym_obs), torch.cat(sym_extra)) if sym_obs else None,
         )
 
@@ -345,6 +349,10 @@ class TrainingUpdates:
             fresh_mask = torch.rand(batch_size, 1, device=dev) < cmd_fresh
             cmd_state = torch.where(fresh_mask, sample_cmd_state(batch_size, dev, self.cmd_cfg), cmd_state)
         fresh_cmd_state = sample_cmd_state(batch_size, dev, self.cmd_cfg)
+        if self.mdp.plank_rewards is not None:
+            for sampled in (cmd_state, fresh_cmd_state):
+                vx = sampled[:, 0]
+                sampled[:, 0] = torch.where(start["plank"], vx.clamp(-self.plank_vx, self.plank_vx), vx)
         cmd = eval_command(cmd_state, state[1], self.cmd_cfg)
         xi_n = normalize_xi(xi)
         xy_d = (2.0 * torch.rand(batch_size, 2, device=dev) - 1.0) * XY_DRIFT
@@ -354,7 +362,7 @@ class TrainingUpdates:
 
         with torch.no_grad():
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
-            c0 = hist["c1"][:, -2]
+            c0 = start["c0"] if "c0" in start else hist["c1"][:, -2]
             fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else self.mdp.bootstrap_footholds(batch_size)
             extra = self.mdp.perceive(state, ctx0, fh, xy_d, z_d, command=cmd)
             win0 = self.amp_frame_fn(unflatten_state(hist["s"][:, -F:]))
@@ -364,7 +372,7 @@ class TrainingUpdates:
         s_chunks = [[] for _ in range(6)]
         tf_chunks, fp_chunks, hb_chunks = [], [], []
         c_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], []
-        turn_chunks = []
+        turn_chunks, rot_chunks = [], []
         self.timer.record("pi_setup")
 
         n_chunks = horizon // self.imag_unroll
@@ -394,6 +402,7 @@ class TrainingUpdates:
                 cs_st,
                 cn_st,
                 turn_st,
+                rot_st,
                 sym_st,
             ) = self.imagine_chunk(
                 state, tf, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm,
@@ -412,6 +421,8 @@ class TrainingUpdates:
             ap_chunks.append(ap_st)
             cs_chunks.append(cs_st)
             cn_chunks.append(cn_st)
+            if rot_st is not None:
+                rot_chunks.append(rot_st)
             if turn_st is not None:
                 turn_chunks.append(turn_st)
         self.timer.record("pi_rollout")
@@ -439,7 +450,17 @@ class TrainingUpdates:
         dones = dones.view(horizon, batch_size)
 
         lerp = float(acfg.lerp)
-        if amp_ramp > 0.0:
+        rewards = self.mdp.base_scale(lerp) * rewards
+        if self.mdp.plank_rewards is not None:
+            # Reuse batched foot velocities and shift by one to get pre-touchdown speeds.
+            pre_vz = torch.cat((self.foot_vel_fn(*state0)[..., 2], fv_all[:-batch_size, :, 2]))
+            previous = torch.cat((c0, c_h[:-1].flatten(0, 1)))
+            ctx_all["rot"] = torch.cat(rot_chunks).flatten(0, 1)
+            terrain_r, terrain_gate, _, _ = self.mdp.plank_rewards.compute(
+                self.mdp, s_all, ctx_all, c_h.flatten(0, 1), previous, pre_vz, cmd_all, start["recovery"], self.dt
+            )
+            rewards = rewards + terrain_r.view(horizon, batch_size)
+        if amp_ramp > 0.0 and lerp > 0.0:
             imag_frames = self.amp_frame_fn(s_all).view(horizon, batch_size, -1).transpose(0, 1)  # (B, H, 76)
             seq = torch.cat((win0, imag_frames), dim=1)  # (B, F + H, 76)
             idx = torch.arange(1, horizon + 1, device=dev)[:, None] + torch.arange(F, device=dev)[None, :]
@@ -451,16 +472,24 @@ class TrainingUpdates:
             )
             t_idx = torch.arange(horizon, device=dev).unsqueeze(0)
             amp_valid = ((~fresh_mask) | (t_idx >= F)).float()  # (B, H): exclude old-history transient on fresh jumps
+            stats_valid = amp_valid
+            if self.mdp.plank_rewards is not None:
+                # The first imagined window includes F-1 replay frames. Never use a
+                # board episode or a contaminated prefix to update flat style stats.
+                clean = (~start["plank"]).float().unsqueeze(1).expand(-1, horizon)
+                clean = clean * (terrain_gate.view(horizon, batch_size).T == 1)
+                clean = torch.cat((hist["amp_ok"][:, -F:], clean), dim=1)
+                stats_valid = amp_valid * clean[:, 1:].unfold(1, F, 1).amin(-1)
             style = self.amp_trainer.style_reward(
-                wins, cond, valid_mask=amp_valid, update_imag_mu=True
+                wins, cond, valid_mask=stats_valid, update_imag_mu=True
             ).transpose(0, 1)  # (H, B), BPTT through D
             gate = self.mdp.amp_style_gate(s_all, cmd_all, float(acfg.track_lo)).view(horizon, batch_size)
+            if self.mdp.plank_rewards is not None:
+                gate = gate * terrain_gate.view(horizon, batch_size)
             r_amp = lerp * self.dt * amp_ramp * amp_valid.transpose(0, 1) * gate * style
-            rewards = (1.0 - lerp) * rewards + r_amp
+            rewards = rewards + r_amp
             self.last_amp_r_style = (r_amp.detach() / self.dt).mean()
         else:
-            # InstantAMP applies (1 - amp_lerp) from iteration 0 so task scale never jumps at amp_delay
-            rewards = (1.0 - lerp) * rewards
             self.last_amp_r_style = torch.zeros((), device=dev)
 
         if turn_chunks:

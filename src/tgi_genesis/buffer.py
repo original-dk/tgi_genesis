@@ -24,12 +24,14 @@ BUFFER_FIELDS = {
 
 
 class ReplayBuffer:
-    def __init__(self, capacity: int, num_envs: int, device: str | torch.device, *, turn_window: int = 0):
+    def __init__(self, capacity: int, num_envs: int, device: str | torch.device, *, turn_window: int = 0, terrain: bool = False):
         self.capacity = capacity
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.fields = dict(BUFFER_FIELDS)
         self.turn_window = turn_window
+        if terrain:
+            self.fields.update(plank=((), torch.bool), recovery=(2, torch.float32), c0=(2, torch.float32))
         if turn_window:
             self.fields["turn_frame"] = (4, torch.float32)
         self.data: dict[str, torch.Tensor] = {}
@@ -99,6 +101,10 @@ class ReplayBuffer:
         hist_envs = env_idx.unsqueeze(-1).expand_as(hist_rows)
         start = {k: self.data[k][row, env_idx] for k in keys}
         history = {k: self.data[k][hist_rows, hist_envs] for k in ("s", "a_prev", "xi", "cmd", "c1")}
+        if "plank" in self.fields:
+            for k in ("plank", "recovery", "c0"):
+                start[k] = self.data[k][row, env_idx]
+            history["amp_ok"] = self.data["amp_ok"][hist_rows, hist_envs]
         if self.turn_window:
             # turn_frame describes s1, so exclude the sampled action's outcome. Never repeat
             # a frame to pad this window: the zero target invalidates incomplete history.

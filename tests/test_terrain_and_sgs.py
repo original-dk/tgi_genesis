@@ -92,16 +92,17 @@ def test_hurdle_labels_preserve_terrain_geometry():
     assert (torch.from_numpy(tracked.heights)[kinds > 0] > 0).all()
 
 
-def test_hurdle_replay_balances_width_within_groups_only():
-    buffer = ReplayBuffer(2, 8, "cpu", hurdle_replay="balanced", seed=5)
-    fields = {name: tensor[0].clone() for name, tensor in buffer.data.items()}
-    fields["hurdle_bucket"] = torch.tensor([1, 1, 1, 1, 2, 0, 3, 3], dtype=torch.uint8)
-    buffer.add(fields)
-    ages = torch.zeros(14, dtype=torch.long)
-    envs = torch.tensor([0] * 8 + [4] * 2 + [5] + [6] * 3)
-    buffer._balance_hurdle_starts(ages, envs)
-    labels = buffer.data["hurdle_bucket"][buffer._row(ages), envs]
-    assert torch.bincount(labels.long(), minlength=5).tolist() == [1, 5, 5, 3, 0]
-    counts = buffer.take_hurdle_metrics()
-    assert counts["hurdle_thin_frames"] == 6 and counts["hurdle_thick_frames"] == 1
-    assert counts["hurdle_rebalanced_starts"] == 3
+def test_mixed_replay_keeps_pre_reset_gate_state_and_clean_history():
+    buffer = ReplayBuffer(4, 2, "cpu", terrain=True)
+    for step in range(6):
+        fields = {name: torch.zeros_like(tensor[0]) for name, tensor in buffer.data.items()}
+        fields["plank"][1] = True
+        fields["amp_ok"][0] = 1
+        fields["recovery"][1, 0] = step / 10
+        fields["ep_step"][:] = step
+        fields["c0"][1, 0] = 1
+        buffer.add(fields)
+    start, hist = buffer.sample_starts(64, history_length=3)
+    assert (start["plank"] == start["c0"][:, 0].bool()).all()
+    assert (start["plank"] == (start["recovery"][:, 0] > 0)).all()
+    assert (hist["amp_ok"] == ~start["plank"][:, None]).all()

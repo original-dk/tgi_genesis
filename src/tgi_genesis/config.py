@@ -7,6 +7,8 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 
+from .plank_rewards import group_scale
+
 
 def load_config(
     path: str | Path = "config_amp.json",
@@ -17,6 +19,20 @@ def load_config(
 ):
     path = Path(path).resolve()
     values = json.loads(path.read_text(encoding="utf-8"))
+    # Resolve grouped experiment files to the legacy flat RewardConfig fields once.
+    reward = values["reward"]
+    if "base" in reward:
+        base = reward["base"]
+        flat = {"base_scale": group_scale(base)}
+        for section in ("tracking", "stability", "regularization"):
+            spec = base[section]
+            for key, value in spec.items():
+                if key != "enabled":
+                    flat[key] = 0.0 if key.startswith("w_") and not spec["enabled"] else value
+        if not base["enabled"]:
+            flat["w_turn_progress"] = 0.0
+        values["amp_prior"]["lerp"] = group_scale(reward["amp"])
+        values["reward"] = {**flat, **{k: reward[k] for k in ("cross", "land", "gates")}}
     if sym_coef is None:
         sym_coef = values["policy"].get("sym_coef")
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import math
 import time
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from pathlib import Path
 
 import mujoco
@@ -41,6 +41,28 @@ from .kinematics import G1Kinematics
 from .mdp import MDP, RewardConfig, bootstrap_footholds, unflatten_state
 from .render_genesis import draw_perception_overlay, studio_vis_options
 from .rotations import mat_to_quat
+
+YAW_STEP = 0.3  # rad/s per keypress
+
+
+@dataclass(frozen=True)
+class Board:
+    """Single rigid board used for matched, fixed-command trials."""
+    front: float = 1.58
+    width: float = 0.04
+    height: float = 0.06
+    half_span: float = 1.6
+    offset: float = 0.0
+
+    def heightmap(self, device, res):
+        x = torch.arange(round(6 / res) + 1, device=device) * res - 1
+        y = torch.arange(round(4 / res) + 1, device=device) * res - 2
+        inside = (x >= self.front - 1e-6) & (x <= self.front + self.width + 1e-6)
+        heights = (inside[:, None] & (y.abs() <= self.half_span)[None, :]).float() * self.height
+        hm = HeightMap(heights, (-1.0, -2.0), res)
+        hm.build_support_field()
+        hm.build_edge_field()
+        return hm
 
 
 class KeyboardController:
@@ -101,8 +123,8 @@ def _register_viewer_keybinds(viewer, ctrl: KeyboardController) -> None:
     binds = [
         Keybind("play_vx_up", Key.UP, KeyAction.PRESS, callback=ctrl.nudge, args=(0, 0.1)),
         Keybind("play_vx_dn", Key.DOWN, KeyAction.PRESS, callback=ctrl.nudge, args=(0, -0.1)),
-        Keybind("play_yaw_l", Key.LEFT, KeyAction.PRESS, callback=ctrl.nudge, args=(2, 0.1)),
-        Keybind("play_yaw_r", Key.RIGHT, KeyAction.PRESS, callback=ctrl.nudge, args=(2, -0.1)),
+        Keybind("play_yaw_l", Key.LEFT, KeyAction.PRESS, callback=ctrl.nudge, args=(2, YAW_STEP)),
+        Keybind("play_yaw_r", Key.RIGHT, KeyAction.PRESS, callback=ctrl.nudge, args=(2, -YAW_STEP)),
         Keybind("play_vy_l", Key.Q, KeyAction.PRESS, callback=ctrl.nudge, args=(1, 0.1)),
         Keybind("play_vy_r", Key.E, KeyAction.PRESS, callback=ctrl.nudge, args=(1, -0.1)),
         Keybind("play_vx_fast_up", Key.EQUAL, KeyAction.PRESS, callback=ctrl.nudge, args=(0, 0.5)),
@@ -140,6 +162,9 @@ def run_play(
     visual_mjcf: str | None = None,
     speed: float = 0.6,
     headless_steps: int = 0,
+    board: Board | None = None,
+    on_control_step=None,
+    on_physics_step=None,
 ) -> dict[str, float | int]:
     import genesis as gs
 
@@ -190,6 +215,13 @@ def run_play(
             gs.morphs.Plane(visualization=vis, plane_size=(1e4, 1e4), tile_size=(1.0, 1.0))
         )
 
+        boards = []
+        if board is not None:
+            boards.append(scene.add_entity(gs.morphs.Box(
+                pos=(board.front + board.width / 2, 0.0, board.height / 2),
+                size=(board.width, 2 * board.half_span, board.height),
+                fixed=True, visualization=vis,
+            )))
         use_visual = vis and vis_mjcf_path is not None
         robot = scene.add_entity(
             gs.morphs.MJCF(file=G1_MJCF_PATH, align=False, visualization=vis and not use_visual),
@@ -203,6 +235,8 @@ def run_play(
         )
         scene.build(n_envs=1, env_spacing=(0.0, 0.0))
         plane.set_friction(1.0)
+        for entity in boards:
+            entity.set_friction(1.0)
 
         joint_names = list(G1_JOINT_NAMES)
         joints = [robot.get_joint(n) for n in joint_names]
@@ -225,7 +259,8 @@ def run_play(
             vis_joint_qpos_idx = [visual_robot.get_joint(n).qs_idx_local[0] for n in joint_names]
             vis_qpos = visual_robot.get_qpos().clone()
 
-        hm = HeightMap(torch.zeros((4, 4), device=device), (0.0, 0.0), float(config.terrain.get("hm_res", 0.04)))
+        res = float(config.terrain.get("hm_res", 0.04))
+        hm = board.heightmap(device, res) if board else HeightMap(torch.zeros((4, 4), device=device), (0., 0.), res)
         kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), joint_names, device)
         lo, hi = kin.soft_joint_limits(0.9)
         action_scale = torch.full((NUM_JOINTS,), ACTION_SCALE, device=device)
@@ -256,7 +291,7 @@ def run_play(
                 vis_qpos[:, vis_joint_qpos_idx] = qpos[:, qpos_idx]
                 visual_robot.set_qpos(vis_qpos, zero_velocity=True)
 
-        place_robot(0.0, 0.0)
+        place_robot(board.offset if board else 0.0, 0.0)
         cmd_cfg = config.command
         vx_rng = tuple(float(x) for x in cmd_cfg.get("lin_vel_x", (-2.0, 2.0)))
         vy_rng = tuple(float(x) for x in cmd_cfg.get("lin_vel_y", (-0.5, 0.5)))
@@ -268,7 +303,7 @@ def run_play(
             print("\n=== TGI Genesis Infinite Flat Playground (Latched Velocity Control) ===", flush=True)
             print(
                 f"  Arrow Up/Down : vx  ±0.10 m/s  [{vx_rng[0]:+.1f}, {vx_rng[1]:+.1f}]  |  "
-                f"Arrow Left/Right : yaw ±0.10 rad/s [{yaw_rng[0]:+.1f}, {yaw_rng[1]:+.1f}]",
+                f"Arrow Left/Right : yaw ±{YAW_STEP:.2f} rad/s [{yaw_rng[0]:+.1f}, {yaw_rng[1]:+.1f}]",
                 flush=True,
             )
             print(
@@ -283,6 +318,7 @@ def run_play(
             print("  P             : Toggle Scan Overlay", flush=True)
             print("=======================================================================\n", flush=True)
 
+        fall_seen = False
         step_count = 0
         last_status_t = 0.0
         last_printed_tgt = np.full(3, np.nan, dtype=np.float32)
@@ -296,7 +332,7 @@ def run_play(
 
             t0 = time.perf_counter()
             if ctrl.reset_requested:
-                place_robot(0.0, 0.0)
+                place_robot(board.offset if board else 0.0, 0.0)
                 ctrl.reset_requested = False
                 ctrl.stop()
 
@@ -319,11 +355,15 @@ def run_play(
             obs = mdp.proprio(state, a_prev, cmd, xi, noise=False)
             fh = fpm(mdp.system_state(state, cmd)) if use_fpm else bootstrap_footholds(1, device)
             extra = mdp.perceive(state, ctx, fh, noise=False, command=cmd)
+            if on_control_step is not None:
+                on_control_step(state, ctx, mdp.terrain.foot_grid)
             action_mj = mdp.jmap.to_mj(policy(obs.unsqueeze(1), extra)).clamp(-10.0, 10.0)
 
             robot.control_dofs_position(default_q + action_scale * action_mj, dof_idx)
             for _ in range(DECIMATION):
                 scene.step()
+                if on_physics_step is not None:
+                    on_physics_step(robot, boards)
             a_prev = action_mj.clone()
 
             if visual_robot is not None:
@@ -340,6 +380,7 @@ def run_play(
             pos_t = robot.get_pos()[0]
             px, py, pz = float(pos_t[0].item()), float(pos_t[1].item()), float(pos_t[2].item())
             fell = float(state[1][0, 2, 2].item()) < math.cos(0.75) or (pz < 0.28)
+            fall_seen |= fell
             if fell and headless_steps <= 0:
                 place_robot(px, py)
                 ctrl.stop()
@@ -365,6 +406,7 @@ def run_play(
         pos_final = robot.get_pos()[0].detach().cpu().numpy()
         return {
             "steps": step_count,
+            "fell": fall_seen,
             "final_x": round(float(pos_final[0]), 2),
             "final_y": round(float(pos_final[1]), 2),
             "final_z": round(float(pos_final[2]), 2),
@@ -382,6 +424,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--device", default=None)
     parser.add_argument("--visual-mjcf", default=None, help="Optional realistic visual G1 MJCF.")
     parser.add_argument("--speed", type=float, default=0.6, help="Preset cruise speed for C toggle (m/s).")
+    parser.add_argument("--plank-height", type=float, help="Add one 4 cm wide board of this height (m).")
     parser.add_argument("--zone", type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument("--seed", type=int, default=42, help=argparse.SUPPRESS)
     parser.add_argument("--headless-steps", type=int, default=0, help="Run N steps without GUI (for smoke testing).")
@@ -393,6 +436,7 @@ def main(argv: list[str] | None = None) -> None:
         visual_mjcf=args.visual_mjcf,
         speed=args.speed,
         headless_steps=args.headless_steps,
+        board=Board(height=args.plank_height) if args.plank_height else None,
     )
 
 

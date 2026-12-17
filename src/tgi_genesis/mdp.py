@@ -1,7 +1,7 @@
-"""Differentiable flat-ground InstantAMP MDP shared by simulator and imagination.
+"""Differentiable InstantAMP MDP shared by simulator and imagination.
 
 Preserves our full deployable perception (99-dim proprio + 102-dim foothold scan + 66-dim corridor scan),
-while using exact InstantAMP 9-term rewards (no termination penalty, no rise/get-up), 76-dim AMP frame
+with optional local plank rewards, 76-dim AMP frame
 features, and shared command sampling / heading-control / tick logic.
 """
 
@@ -38,6 +38,7 @@ from .g1 import (
 )
 from .heightmap import HeightMap, TerrainFeatures
 from .kinematics import G1Kinematics
+from .plank_rewards import PlankRewards
 from .rotations import mat_to_6d, mat_to_quat, mv3, quat_to_mat, yaw_mat
 
 INV_DIM = 6 + 3 + 3 + NUM_JOINTS + NUM_JOINTS  # tilt(6) + v_b(3) + w_b(3) + q(29) + qd(29)
@@ -66,6 +67,11 @@ class RewardConfig:
     w_turn_progress: float = 0.0
     turn_progress_window: int = 30
     turn_progress_scale: float = 0.2
+
+    base_scale: float | None = None
+    cross: dict | None = None
+    land: dict | None = None
+    gates: dict | None = None
 
     def __post_init__(self):
         if not math.isfinite(self.w_turn_progress) or self.w_turn_progress < 0:
@@ -418,6 +424,8 @@ class MDP:
         self.corr_l_unit = torch.tensor((-1.0, 0.0, 1.0), device=device)
         self._bootstrap_fh = torch.tensor(BOOTSTRAP_FOOTHOLDS, dtype=torch.float32, device=device).unsqueeze(0)
 
+        self.plank_rewards = PlankRewards(self, joint_names) if self.cfg.cross and not terrain.hm.is_flat else None
+
     def bootstrap_footholds(self, batch_size: int) -> torch.Tensor:
         return self._bootstrap_fh.expand(batch_size, 2, 2)
 
@@ -598,6 +606,9 @@ class MDP:
     def track_ang(self, state: tuple[torch.Tensor, ...], command: torch.Tensor) -> torch.Tensor:
         """World-frame yaw-rate tracking kernel in (0, 1]."""
         return torch.exp(-self._yaw_tracking_error(state, command))
+
+    def base_scale(self, lerp: float) -> float:
+        return 1.0 - lerp if self.cfg.base_scale is None else self.cfg.base_scale
 
     def amp_style_gate(
         self, state: tuple[torch.Tensor, ...], command: torch.Tensor, track_lo: float

@@ -13,7 +13,7 @@ from .foot_pred import FootholdPredictor
 from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
-from .mdp import CommandConfig, MDP, RewardConfig, bootstrap_footholds
+from .mdp import MDP, CommandConfig, RewardConfig, bootstrap_footholds
 from .policy import Policy
 from .render_genesis import GenesisVideoWriter
 from .sim_genesis import GenesisLocoSim
@@ -160,6 +160,8 @@ def render_videos(
             border_width=2.0,
             hm_res=float(config.terrain.get("hm_res", 0.04)),
             seed=config.seed,
+            hurdle_max_h=float(config.terrain.get("hurdle_max_h", 0.12)),
+            phys_res=config.terrain.get("phys_res"),
         )
         sim = GenesisLocoSim(
             1,

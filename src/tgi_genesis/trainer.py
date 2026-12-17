@@ -1,4 +1,4 @@
-"""Pure flat-ground InstantAMP training loop on Genesis with deployable perception.
+"""Flat and thin-plank InstantAMP training loop on Genesis with deployable perception.
 
 Each iteration follows InstantAMP's exact cadence:
   collect(1) -> amp(2, noise-free envs) -> wm(3, Muon + wm_gate) -> fpm -> pi(2, Adam + BPTT + Critic)
@@ -25,6 +25,7 @@ from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import (
+    INV_DIM,
     MDP,
     CommandConfig,
     RewardConfig,
@@ -128,7 +129,16 @@ class Trainer:
             self.amp_envs = None
 
         turn_window = reward_cfg.turn_progress_window if reward_cfg.w_turn_progress else 0
-        self.buffer = ReplayBuffer(config.buffer_steps, config.num_envs, self.device, turn_window=turn_window)
+        self.mixed = self.mdp.plank_rewards is not None
+        if config.terrain.get("thin_plank_only") and not self.mixed:
+            raise ValueError("Mixed training requires grouped rewards and a non-flat terrain")
+        self.buffer = ReplayBuffer(
+            config.buffer_steps, config.num_envs, self.device, turn_window=turn_window, terrain=self.mixed
+        )
+        self.recovery = torch.zeros(config.num_envs, 2, device=self.device)
+        self.previous_contact = torch.zeros_like(self.recovery)
+        self.terrain_metrics = {}
+        self.adapt_until = 0
         self.turn_history = torch.zeros(turn_window, config.num_envs, 4, device=self.device)
         self.updates = TrainingUpdates(
             config=config,
@@ -244,18 +254,43 @@ class Trainer:
             self.amp_frame_hist[:, -1] = f1
 
             ramp = self.amp_trainer.ramp(self.iteration)
-            task_r = (1.0 - lerp) * task_r
-            reg_r = (1.0 - lerp) * reg_r
-            if ramp > 0.0:
+            task_r = self.mdp.base_scale(lerp) * task_r
+            reg_r = self.mdp.base_scale(lerp) * reg_r
+            if self.mixed:
+                transition["recovery"] = self.recovery
+                transition["c0"] = self.previous_contact
+                # Only entire flat-tile windows may update the discriminator and its stats.
+                transition["amp_ok"] = transition["amp_ok"] * (~transition["plank"] & ~transition["done"])
+                pre_vz = self.mdp.kin.foot_velocities(*s0)[..., 2]
+                terrain_r, terrain_gate, recovery, metrics = self.mdp.plank_rewards.compute(
+                    self.mdp, s1, ctx1, transition["c1"], self.previous_contact, pre_vz,
+                    transition["cmd"], self.recovery, self.sim.dt,
+                )
+                transition["amp_ok"] *= metrics["gate/cross"] == 0
+                done = transition["done"][:, None]
+                self.recovery = recovery.masked_fill(done, 0)
+                self.previous_contact = transition["c1"].masked_fill(done, 0)
+                metrics["terrain_sim_r"] = terrain_r / self.sim.dt
+                metrics["plank_share"] = transition["plank"].float()
+                for name, mask in (("plank", transition["plank"]), ("flat", ~transition["plank"])):
+                    metrics[name + "_falls"] = (mask & transition["term"]).float()
+                    metrics[name + "_episodes"] = (mask & transition["done"]).float()
+                for name, values in metrics.items():
+                    self.terrain_metrics[name] = self.terrain_metrics.get(name, 0) + values.sum()
+            if ramp > 0.0 and lerp > 0.0:
                 cmd_t = transition["cmd"]
                 cond = command_to_amp_cond(cmd_t, float(acfg.jog_lo), float(acfg.jog_hi))
                 style = self.amp_trainer.style_reward(self.amp_frame_hist, cond)
                 gate = self.mdp.amp_style_gate(s1, cmd_t, float(acfg.track_lo))
+                if self.mixed:
+                    gate = gate * terrain_gate
                 style_r = lerp * self.sim.dt * ramp * gate * style
             else:
                 style_r = torch.zeros_like(task_r)
 
             sim_r = task_r + reg_r + style_r
+            if self.mixed:
+                sim_r = sim_r + terrain_r
             if self.mdp.cfg.w_turn_progress:
                 frame = turn_frame(ctx1["rot"], s1[3][..., 2], transition["cmd"])
                 transition["turn_frame"] = frame
@@ -307,6 +342,7 @@ class Trainer:
 
         warmup = max(int(config.warmup_steps), int(config.world_model["window"]) + 1, int(self.amp_trainer.cfg.frames) + 1)
         self.collect(warmup, self.fpm_active(self.iteration))
+        self.terrain_metrics.clear()
         self.sim_reward_sum.zero_()
         self.sim_task_sum.zero_()
         self.sim_reg_sum.zero_()
@@ -331,7 +367,7 @@ class Trainer:
         wm_batches = int(wm_cfg["batches"])
         wm_gate = float(wm_cfg["wm_gate"])
         pi_updates = int(pi_cfg["updates"])
-        wm_only_iters = int(pi_cfg["wm_only_iters"])
+        wm_only_iters = max(self.adapt_until, int(pi_cfg["wm_only_iters"]))
 
         for it in range(self.iteration, int(config.iterations)):
             self.updates.timer.start_iteration()
@@ -341,7 +377,7 @@ class Trainer:
 
             # 2. AMP discriminator updates on fresh noise-free windows (after WM-only warmup)
             amp_ramp = self.amp_trainer.ramp(it)
-            amp_metrics = self.updates.update_amp() if it >= wm_only_iters else {}
+            amp_metrics = self.updates.update_amp() if it >= wm_only_iters and self.amp_trainer.cfg.lerp else {}
 
             # 3. World model updates + InstantAMP wm_gate health check
             wm_losses: list[float] = []
@@ -385,7 +421,7 @@ class Trainer:
                 pi_loss_acc = v_loss_acc = imag_r_acc = gn_acc = surv_acc = r_style_acc = sat_acc = gn_gated_acc = 0.0
                 for u in range(pi_updates):
                     pl, vl, ir, gn, sv = self.updates.update_policy(
-                        self.fpm_active(it), amp_ramp=amp_ramp, first_pi=(it == wm_only_iters and u == 0)
+                        self.fpm_active(it), amp_ramp=amp_ramp, first_pi=(it == wm_only_iters and u == 0 and not self.adapt_until)
                     )
                     pi_loss_acc += float(pl)
                     v_loss_acc += float(vl)
@@ -414,6 +450,14 @@ class Trainer:
             if self.iteration % int(config.log_every) == 0:
                 now = time.monotonic()
                 denom = max(self.sim_reward_count, 1) * self.sim.dt
+                if self.mixed:
+                    for name in ("plank", "flat"):
+                        count = self.terrain_metrics.pop(name + "_episodes")
+                        falls = self.terrain_metrics.pop(name + "_falls")
+                        metrics[name + "_episodes"] = int(count)
+                        metrics[name + "_fall_rate"] = float(falls / count.clamp_min(1))
+                    metrics.update({k: float(v) / self.sim_reward_count for k, v in self.terrain_metrics.items()})
+                    self.terrain_metrics.clear()
                 metrics["sim_r"] = float(self.sim_reward_sum) / denom
                 metrics["task_sim_r"] = float(self.sim_task_sum) / denom
                 metrics["reg_sim_r"] = float(self.sim_reg_sum) / denom
@@ -423,6 +467,9 @@ class Trainer:
                 metrics["turn_sim_r"] = (
                     self.mdp.cfg.w_turn_progress * float(self.turn_score_sum) / max(self.sim_reward_count, 1)
                 )
+                if self.mixed:
+                    metrics["reward/base"] = metrics["task_sim_r"] + metrics["reg_sim_r"] + metrics["turn_sim_r"]
+                    metrics["reward/amp"] = metrics["style_sim_r"]
                 metrics["episode_return"] = (
                     sum(self.ep_return_window) / len(self.ep_return_window) if self.ep_return_window else 0.0
                 )
@@ -488,6 +535,7 @@ class Trainer:
             "sim_steps": self.sim_steps,
             "wall_time": wall_time,
             "wm_ema": self.wm_ema,
+            "adapt_until": self.adapt_until,
             "gn_ema": self.updates.gn_ema,
             "nonfinite_pi": self.updates.nonfinite_pi,
             "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -525,4 +573,16 @@ class Trainer:
         self.wm_ema = float(state.get("wm_ema", 0.0))
         self.updates.gn_ema = float(state.get("gn_ema", 0.0))
         self.updates.nonfinite_pi = int(state.get("nonfinite_pi", 0))
+        if self.mixed:
+            self.adapt_until = int(state.get("adapt_until", 0))
+            if not state["config"]["terrain"].get("thin_plank_only"):
+                self.adapt_until = self.iteration + int(self.config.terrain["adapt_iters"])
+                self.wm_ema = 0.0
+                # Only re-scale channels that were identically zero on flat ground.
+                # Preserve all proprioception, pelvis/sole heights and optimizer state.
+                nb = self.mdp.terrain.base_grid.shape[0]
+                end = INV_DIM + self.mdp.terrain.wm_dim
+                for norm in (self.world_model.input_normalizer, self.critic.norm):
+                    norm.var[INV_DIM + 1 : INV_DIM + 1 + nb].clamp_min_(0.04**2)
+                    norm.var[INV_DIM + 1 + nb + 2 : end].clamp_min_(0.04**2)
         print(f"Resumed iteration {self.iteration} from {path}", flush=True)

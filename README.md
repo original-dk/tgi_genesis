@@ -1,5 +1,47 @@
 # TGI Genesis
 
+## v0.5.4.14 平地与薄板混合训练
+
+平地基线仍使用 `config_amp.json`。混合实验使用独立的 `config_amp_plank.json`，从 40k 平地里程碑开始续训，默认到 50k，输出到 `runs/v0.5.4.14-pure-amp-thin-plank`。
+
+```bash
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-policy-symmetry/last.pt
+```
+
+- 每次重置等概率抽平地或薄板，四行等概率抽样。8 m 方形地块的中心保留平坦出生区。板宽 4 cm，按行中点计算板高，默认 4.5、5.5、6.5、7.5 cm。感知分辨率 4 cm，物理高度场细化到 2 cm。离开出生地块会截断回合，跌倒单独计数。不同地形的回合长度可能不同，实际帧占比见 `plank_share`。
+- 保留动作帧初始化、推扰、8 模式 AMP、镜像损失和轻量世界模型。平地沿用原指令，薄板的前后速度限制为 ±1 m/s。采集和想象均应用该限制。
+- 首次从平地迁移时，世界模型和 Critic 的平地常零地形通道设 4 cm 标准差下限。前 300 轮更新世界模型和落脚点预测器，暂停策略、Critic 和判别器更新。适应截止轮次随 checkpoint 保存。想象长度设为 16 步，续训可通过 `policy.horizon` 调整。
+
+### 奖励与消融
+
+默认按 `0.4 Base + 0.6 G_amp AMP + G_cross Cross + G_land Land` 计算，原地转向进度沿用原有混合后权重。四组可独立调整 `enabled` 和 `scale`。地形奖励权重为首轮实验初值，需要结合真实过板结果调参。
+
+| 配置路径 | 控制内容 |
+|---|---|
+| `reward.base` | 指令跟踪、基础稳定性、动作正则化 |
+| `reward.amp` | 风格奖励，关闭同时暂停判别器更新 |
+| `reward.cross.approach` | 支撑脚与运动方向前方板面的距离 |
+| `reward.cross.swing` | 脚前障碍碰撞、足底最低点越板净空 |
+| `reward.cross.posture` | 躯干直立、超出 5° 的侧倾、侧倾角速度 |
+| `reward.land.placement` | 足底支撑质量、板边缘 |
+| `reward.land.support` | 连续支撑时的足底贴合度 |
+| `reward.land.touchdown` | 触地前向下速度超过 0.4 m/s 的部分 |
+| `reward.gates` | 接近、跨越、恢复的 AMP 系数及恢复时长 |
+
+前方扫描和足底覆盖共同决定门控。左右脚分别记录越板状态，离开板面后用 0.3 s 逐步释放落脚和姿态约束。距离障碍足够远且恢复结束时，AMP 地形系数为 1，越障与落脚奖励为零。关闭 Cross 或 Land 不影响 AMP 门控。平地判别器更新要求整个窗口来自干净平地，想象风格统计同样排除薄板窗口。
+
+日志 `metrics.jsonl` 中的 `reward/base`、`reward/amp`、`reward/cross`、`reward/land` 合计为 `sim_r`。十项地形奖励分别记录 `raw/` 原始量和 `reward/` 加权贡献。另记录 `gate/` 门控均值及分地形回合数和跌倒率。
+
+### 验证
+
+```bash
+python -m tgi_genesis.evaluate --config config_amp_plank.json --checkpoint runs/v0.5.4.14-pure-amp-thin-plank/last.pt
+python -m tgi_genesis.play --config config_amp_plank.json --checkpoint runs/v0.5.4.14-pure-amp-thin-plank/last.pt --plank-height 0.06
+python -m tgi_genesis.eval_hurdles --config config_amp_plank.json --checkpoint runs/amp-policy-symmetry/last.pt --checkpoint runs/v0.5.4.14-pure-amp-thin-plank/last.pt --height 0.06 --speed 0.6
+```
+
+单板测试使用直角刚体板，分别报告到达、通过且未跌倒、通过且未跌倒也未撞击前缘的次数，另有躯干最大侧倾角、足底净空和反向冲量。12 cm 宽板仅用于对照。下面的多地形、冲量模型及旧版消融说明对应历史分支。
+
 ## 条件 AMP 策略镜像实验
 
 默认的 `config_amp.json` 启用全局镜像损失（`policy.sym_coef = 2.0`），保留原地转向奖励（`w_turn_progress = 0.15`）。默认输出目录为 `runs/amp-policy-symmetry`。续训时，镜像系数按命令行、当前 JSON、checkpoint 的顺序取值，三者都未设置时为 0。下面两组实验从同一个 15k 权重续训，按实际位置替换路径。
