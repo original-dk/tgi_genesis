@@ -1,12 +1,38 @@
 # TGI Genesis
 
-## 条件 AMP 策略镜像实验
+## 慢速原地转向漂移实验
 
-默认的 `config_amp.json` 启用全局镜像损失（`policy.sym_coef = 2.0`），保留原地转向奖励（`w_turn_progress = 0.15`）。默认输出目录为 `runs/amp-policy-symmetry`。续训时，镜像系数按命令行、当前 JSON、checkpoint 的顺序取值，三者都未设置时为 0。下面两组实验从同一个 15k 权重续训，按实际位置替换路径。
+40k 里程碑分支为 `codex/milestone-amp-policy-symmetry-40k`（`ee265e1`）。本实验从该分支派生，保留 `sym_coef = 2.0` 和 `w_turn_progress = 0.15`。权重文件单独保存，下面用同一份 40k checkpoint 分别续训到 45k。未指定 `--resume` 时仍从零开始训练。
 
 ```bash
-python -m tgi_genesis.train --resume runs/amp-turn-progress/checkpoints/iteration_015000.pt --iterations 20000 --sym-coef 2 --log-dir runs/amp-policy-symmetry
-python -m tgi_genesis.train --resume runs/amp-turn-progress/checkpoints/iteration_015000.pt --iterations 20000 --sym-coef 0 --log-dir runs/amp-policy-control
+python -m tgi_genesis.train --resume runs/amp-policy-symmetry/last.pt --iterations 45000 --log-dir runs/amp-slow-turn-drift
+python -m tgi_genesis.train --resume runs/amp-policy-symmetry/last.pt --iterations 45000 --turn-drift-weight 0 --log-dir runs/amp-slow-turn-control
+python -m tgi_genesis.eval_turn --checkpoint runs/amp-slow-turn-drift/last.pt > drift.csv
+python -m tgi_genesis.eval_turn --checkpoint runs/amp-slow-turn-control/last.pt > control.csv
+```
+
+每帧先把骨盆水平速度转到该帧的航向坐标系。连续 30 帧（0.6 秒）内先求速度向量的均值，再取模长，允许左右换重心相互抵消。仅对连续相同的原地转向命令生效。重置、切换转速或给想象轨迹重新抽取命令后，需重新积满有效窗口。
+
+漂移速度不超过 0.01 m/s 时不扣分。超出部分除以 0.04 m/s 得到 `u`。门控系数在转速绝对值不超过 0.30 rad/s 时为 1，之后线性下降，在 0.45 rad/s 及以上为 0。原始转向得分乘以 `1 - turn_drift_weight × gate × u² / (1 + u²)`。默认最多削减该项的 25%。续训读取当前 JSON 的奖励参数，命令行可覆盖权重。旧 checkpoint 单独评估时沿用原始得分。
+
+| 训练日志及评估 CSV | 含义 |
+|---|---|
+| `turn_progress_raw` | 全部有效转向窗口的原始得分，与调整后的 `turn_progress` 对照 |
+| `turn_drift_valid_count` | 门控范围内的有效慢转窗口数，包含死区内的窗口 |
+| `turn_drift_speed` | 各慢转窗口平均速度向量的模长，单位 m/s |
+| `turn_drift_vx` | 窗口平均前向速度，负值表示后退，单位 m/s |
+| `turn_drift_vy_abs` | 窗口平均侧向速度的绝对值，单位 m/s |
+| `turn_drift_penalty` | 乘过转速门控、尚未乘权重的惩罚因子 |
+
+慢转指标按有效慢转窗口求平均。权重设为 0 时仍统计漂移，便于对照。没有有效窗口时训练日志记 0，评估 CSV 的均值留空。比较 ±0.2、±0.3、±0.4 时同时看净位移、转速误差和双脚卸载情况，防止策略靠少转或碎步降低漂移。
+
+## 条件 AMP 策略镜像实验
+
+续训时，镜像系数按命令行、当前 JSON、checkpoint 的顺序取值，三者都未设置时为 0。复现早期镜像对照时关闭漂移折扣，从同一个 15k 权重续训，按实际位置替换路径。
+
+```bash
+python -m tgi_genesis.train --resume runs/amp-turn-progress/checkpoints/iteration_015000.pt --iterations 20000 --turn-drift-weight 0 --sym-coef 2 --log-dir runs/amp-policy-symmetry-20k
+python -m tgi_genesis.train --resume runs/amp-turn-progress/checkpoints/iteration_015000.pt --iterations 20000 --turn-drift-weight 0 --sym-coef 0 --log-dir runs/amp-policy-control
 ```
 
 默认每次策略更新从 48 步想象轨迹中每步抽取 85 个观测，共 4080 对。观测与轨迹计算图断开，原始和镜像输入合并执行一次策略前向，两侧均对策略参数反传。训练目标为 `-mean(G) + sym_coef * sym_loss`，部署和评估保持原有推理方式。
@@ -28,8 +54,8 @@ python -m tgi_genesis.train --resume runs/amp-turn-progress/checkpoints/iteratio
 复现早期转向对照时关闭镜像损失，用同一个 5k checkpoint 分别续训到 10k，结果写入不同目录。请将路径换成本机的 checkpoint 路径。续训会重新采集经验，两个实验都需要从同一起点恢复。
 
 ```bash
-python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --sym-coef 0 --turn-progress-weight 0 --log-dir runs/turn-control
-python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --sym-coef 0 --turn-progress-weight 0.15 --log-dir runs/turn-progress
+python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --sym-coef 0 --turn-drift-weight 0 --turn-progress-weight 0 --log-dir runs/turn-control
+python -m tgi_genesis.train --resume runs/amp-slow-turn/iteration_005000.pt --iterations 10000 --sym-coef 0 --turn-drift-weight 0 --turn-progress-weight 0.15 --log-dir runs/turn-progress
 python -m tgi_genesis.eval_turn --checkpoint runs/turn-control/last.pt > turn-control.csv
 python -m tgi_genesis.eval_turn --checkpoint runs/turn-progress/last.pt > turn-progress.csv
 ```
@@ -38,7 +64,7 @@ python -m tgi_genesis.eval_turn --checkpoint runs/turn-progress/last.pt > turn-p
 
 日志中的 `turn_progress` 是有效窗口的未加权均分，`turn_valid_count` 为窗口数，`turn_sim_r` 是对全部样本平均的每秒奖励贡献。权重为零时训练跳过该项，这三个日志值都为零。独立评估会对任意 checkpoint 计算未加权分数，非转向行留空。
 
-评估使用 EMA 策略，在平地上并行执行 20 组固定命令，预热 4 秒、统计 8 秒。先检查 `fell` 和实际转速，特别关注 ±0.3 rad/s 能否起转。再比较离地次数、离地中位时长、承重脚速度和骨盆净位移。离地按单脚竖直力低于 1 N 计，含边界片段，承重按高于 50 N 计。足高取脚部标记点。同步核对零速关节速度、前后行走、慢跑、侧移与行进转向的跟踪误差。
+评估使用 EMA 策略，在平地上并行执行 26 组固定命令（原 20 组后追加 ±0.2、±0.4、±0.45 rad/s），预热 4 秒、统计 8 秒。先检查 `fell` 和实际转速，特别关注 ±0.3 rad/s 能否起转。再比较离地次数、离地中位时长、承重脚速度和骨盆净位移。离地按单脚竖直力低于 1 N 计，含边界片段，承重按高于 50 N 计。足高取脚部标记点。同步核对零速关节速度、前后行走、慢跑、侧移与行进转向的跟踪误差。
 
 ## 项目背景
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 
@@ -41,6 +42,7 @@ from .kinematics import G1Kinematics
 from .rotations import mat_to_6d, mat_to_quat, mv3, quat_to_mat, yaw_mat
 
 INV_DIM = 6 + 3 + 3 + NUM_JOINTS + NUM_JOINTS  # tilt(6) + v_b(3) + w_b(3) + q(29) + qd(29)
+TURN_FRAME_DIM = 6  # cos/sin of foot yaw difference, world wz, turn target, heading-frame vx and vy
 
 
 @dataclass
@@ -66,6 +68,11 @@ class RewardConfig:
     w_turn_progress: float = 0.0
     turn_progress_window: int = 30
     turn_progress_scale: float = 0.2
+    turn_drift_weight: float = 0.0  # Old checkpoints retain their original score.
+    turn_drift_deadzone: float = 0.01
+    turn_drift_scale: float = 0.04
+    turn_drift_full_wz: float = 0.30
+    turn_drift_end_wz: float = 0.45
 
     def __post_init__(self):
         if not math.isfinite(self.w_turn_progress) or self.w_turn_progress < 0:
@@ -74,27 +81,55 @@ class RewardConfig:
             raise ValueError("turn_progress_window must be an integer >= 2")
         if not math.isfinite(self.turn_progress_scale) or self.turn_progress_scale <= 0:
             raise ValueError("turn_progress_scale must be finite and positive")
+        if not 0 <= self.turn_drift_weight <= 1:
+            raise ValueError("turn_drift_weight must be in [0, 1]")
+        if not math.isfinite(self.turn_drift_deadzone) or self.turn_drift_deadzone < 0:
+            raise ValueError("turn_drift_deadzone must be finite and nonnegative")
+        if not math.isfinite(self.turn_drift_scale) or self.turn_drift_scale <= 0:
+            raise ValueError("turn_drift_scale must be finite and positive")
+        if not 0 <= self.turn_drift_full_wz < self.turn_drift_end_wz < math.inf:
+            raise ValueError("Expected 0 <= turn_drift_full_wz < turn_drift_end_wz < infinity")
 
 
 def _is_in_place_turn(command: torch.Tensor) -> torch.Tensor:
     return (command[..., :2].norm(dim=-1) < 0.05) & (command[..., 2].abs() > 0.05)
 
 
-def turn_frame(body_rot: torch.Tensor, wz: torch.Tensor, command: torch.Tensor) -> torch.Tensor:
-    """Post-step [cos(L-R), sin(L-R), world yaw rate, requested turn rate or zero]."""
+def heading_velocity_xy(base_rot: torch.Tensor, world_velocity: torch.Tensor) -> torch.Tensor:
+    """Rotate each velocity before averaging so sustained backing up cannot cancel during a turn."""
+    return mv3(yaw_mat(base_rot).transpose(-1, -2), world_velocity)[..., :2]
+
+
+def turn_frame(
+    body_rot: torch.Tensor, wz: torch.Tensor, command: torch.Tensor, velocity_xy: torch.Tensor
+) -> torch.Tensor:
+    """Post-step foot headings and base motion paired with the command that produced them."""
     # Project each foot's forward axis onto the ground. Avoid angle wrap and atan2(0, 0).
     axes = torch.nn.functional.normalize(body_rot[..., 1:3, :2, 0].float(), dim=-1, eps=1e-6)
     left, right = axes.unbind(-2)
     cos = (left * right).sum(-1)
     sin = left[..., 1] * right[..., 0] - left[..., 0] * right[..., 1]
     target = torch.where(_is_in_place_turn(command), command[..., 2], 0.0)
-    return torch.stack((cos, sin, wz, target.detach()), dim=-1)
+    vx, vy = velocity_xy.unbind(-1)
+    return torch.stack((cos, sin, wz, target.detach(), vx, vy), dim=-1)
 
 
-def turn_progress_reward(frames: torch.Tensor, cfg: RewardConfig) -> tuple[torch.Tensor, torch.Tensor]:
-    """Unweighted score and valid mask for every full window in (time, batch, 4) frames."""
+class TurnProgress(NamedTuple):
+    score: torch.Tensor
+    valid: torch.Tensor
+    raw: torch.Tensor
+    drift_valid: torch.Tensor
+    mean_xy: torch.Tensor
+    speed: torch.Tensor
+    penalty: torch.Tensor
+
+
+def turn_progress_terms(frames: torch.Tensor, cfg: RewardConfig) -> TurnProgress:
+    """Score each full window. Keep drift diagnostics available even for a zero-weight control."""
+    if frames.ndim != 3 or frames.shape[-1] != TURN_FRAME_DIM:
+        raise ValueError(f"Expected (time, batch, {TURN_FRAME_DIM}) turn frames")
     windows = frames.unfold(0, cfg.turn_progress_window, 1)
-    cos, sin, wz, targets = windows.unbind(2)
+    cos, sin, wz, targets = windows[:, :, :4].unbind(2)
     target = targets[..., -1]
     # A zero target also marks padding, resets and commands outside in-place turns.
     valid = (target != 0) & (targets == target.unsqueeze(-1)).all(-1)
@@ -104,7 +139,23 @@ def turn_progress_reward(frames: torch.Tensor, cfg: RewardConfig) -> tuple[torch
     mean_wz = wz.mean(-1)
     progress = (mean_wz * target.sign() / (0.8 * target.abs().clamp_min(0.1))).clamp(0, 1)
     tracking = torch.exp(-((mean_wz - target) / (0.5 * target.abs() + 0.1)).square())
-    return torch.where(valid, progress * tracking * swing, 0.0), valid
+    raw = torch.where(valid, progress * tracking * swing, 0.0)
+
+    # Average vectors first: alternating weight shifts should cancel within the window.
+    mean_xy = windows[:, :, 4:6].mean(-1)
+    speed = mean_xy.norm(dim=-1)
+    drift_valid = valid & (target.abs() < cfg.turn_drift_end_wz)
+    span = cfg.turn_drift_end_wz - cfg.turn_drift_full_wz
+    gate = (1.0 - (target.abs() - cfg.turn_drift_full_wz) / span).clamp(0, 1)
+    excess_sq = ((speed - cfg.turn_drift_deadzone).relu() / cfg.turn_drift_scale).square()
+    penalty = torch.where(drift_valid, gate * (excess_sq / (1.0 + excess_sq)), 0.0)
+    score = raw * (1.0 - cfg.turn_drift_weight * penalty) if cfg.turn_drift_weight else raw
+    return TurnProgress(score, valid, raw, drift_valid, mean_xy, speed, penalty)
+
+
+def turn_progress_reward(frames: torch.Tensor, cfg: RewardConfig) -> tuple[torch.Tensor, torch.Tensor]:
+    terms = turn_progress_terms(frames, cfg)
+    return terms.score, terms.valid
 
 
 def _tracking_variance(command: torch.Tensor, std: float, turn_std: float | None) -> torch.Tensor | float:

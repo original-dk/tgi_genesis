@@ -441,10 +441,11 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     sim = FakeLocoSim(cfg.num_envs, "cpu")
     sim._cmd_state.zero_()
     sim._cmd_state[:, 2] = 0.9
+    sim._cmd_state[::2, 2] = 0.3
     sim._cmd_state[:, 6] = 1.0
     sim._cmd_state[:, 7] = 5.0
     sim._cmd = eval_command(sim._cmd_state, sim._r)
-    sim._w[:, 2] = 0.9
+    sim._w[:, 2] = sim._cmd_state[:, 2]
     trainer = Trainer(cfg, sim=sim)
     # det_share=0.5 splits 8 envs into 4 clean amp_envs and 4 noisy envs
     assert trainer.amp_envs is not None and trainer.amp_envs.tolist() == [0, 2, 4, 6]
@@ -480,7 +481,12 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     ):
         assert key in m2, f"Missing {key}"
     assert m2["turn_valid_count"] == cfg.num_envs
-    assert m2["turn_progress"] > 0
+    assert m2["turn_drift_valid_count"] == cfg.num_envs // 2
+    assert 0 < m2["turn_progress"] < m2["turn_progress_raw"]
+    # FakeLocoSim moves at +0.5 m/s with fixed heading, including in-place turns.
+    assert m2["turn_drift_speed"] == m2["turn_drift_vx"] == 0.5
+    assert m2["turn_drift_vy_abs"] == 0.0
+    assert math.isclose(m2["turn_drift_penalty"], 0.49**2 / (0.04**2 + 0.49**2), rel_tol=1e-6)
     assert math.isclose(m2["turn_sim_r"], cfg.reward["w_turn_progress"] * m2["turn_progress"])
     parts = ("task_sim_r", "reg_sim_r", "style_sim_r", "turn_sim_r")
     assert abs(m2["sim_r"] - sum(m2[k] for k in parts)) < 1e-4
@@ -497,3 +503,4 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     assert "turn_frame" not in resumed.buffer.data
     last = json.loads((ckpt.parent / "metrics.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert all(last[k] == 0 for k in sym_keys)
+    assert last["turn_progress_raw"] == last["turn_drift_valid_count"] == last["turn_drift_speed"] == 0

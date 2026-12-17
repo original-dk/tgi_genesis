@@ -26,11 +26,13 @@ from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import (
     MDP,
+    TURN_FRAME_DIM,
     CommandConfig,
     RewardConfig,
+    heading_velocity_xy,
     normalize_xi,
     turn_frame,
-    turn_progress_reward,
+    turn_progress_terms,
     unflatten_state,
 )
 from .optimizers import make_optimizer
@@ -129,7 +131,7 @@ class Trainer:
 
         turn_window = reward_cfg.turn_progress_window if reward_cfg.w_turn_progress else 0
         self.buffer = ReplayBuffer(config.buffer_steps, config.num_envs, self.device, turn_window=turn_window)
-        self.turn_history = torch.zeros(turn_window, config.num_envs, 4, device=self.device)
+        self.turn_history = torch.zeros(turn_window, config.num_envs, TURN_FRAME_DIM, device=self.device)
         self.updates = TrainingUpdates(
             config=config,
             mdp=self.mdp,
@@ -164,6 +166,8 @@ class Trainer:
         self.sim_reg_sum = torch.zeros((), device=self.device)
         self.sim_style_sum = torch.zeros((), device=self.device)
         self.turn_score_sum = torch.zeros((), device=self.device)
+        self.turn_raw_sum = torch.zeros((), device=self.device)
+        self.turn_drift_sums = torch.zeros(5, device=self.device)  # count, speed, vx, |vy|, gated penalty
         self.turn_valid_count = torch.zeros((), device=self.device)
         self.sim_reward_count = 0
         self.ep_return_window: list[float] = []
@@ -257,15 +261,20 @@ class Trainer:
 
             sim_r = task_r + reg_r + style_r
             if self.mdp.cfg.w_turn_progress:
-                frame = turn_frame(ctx1["rot"], s1[3][..., 2], transition["cmd"])
+                v_xy = heading_velocity_xy(s1[1], s1[2])
+                frame = turn_frame(ctx1["rot"], s1[3][..., 2], transition["cmd"], v_xy)
                 transition["turn_frame"] = frame
                 self.turn_history = self.turn_history.roll(-1, dims=0)
                 self.turn_history.masked_fill_(ep_first[None, :, None], 0.0)
                 self.turn_history[-1] = frame
-                score, valid = turn_progress_reward(self.turn_history, self.mdp.cfg)
-                self.turn_score_sum.add_(score.sum())
-                self.turn_valid_count.add_(valid.sum())
-                sim_r = sim_r + self.sim.dt * self.mdp.cfg.w_turn_progress * score[0]
+                terms = turn_progress_terms(self.turn_history, self.mdp.cfg)
+                self.turn_score_sum.add_(terms.score.sum())
+                self.turn_raw_sum.add_(terms.raw.sum())
+                self.turn_valid_count.add_(terms.valid.sum())
+                vx, vy = terms.mean_xy.unbind(-1)
+                drift = torch.stack((terms.drift_valid, terms.speed, vx, vy.abs(), terms.penalty), dim=-1)
+                self.turn_drift_sums.add_(drift.masked_fill(~terms.drift_valid[..., None], 0).sum((0, 1)))
+                sim_r = sim_r + self.sim.dt * self.mdp.cfg.w_turn_progress * terms.score[0]
             self.buffer.add(transition)
             self.sim_reward_sum.add_(sim_r.sum())
             self.sim_task_sum.add_(task_r.sum())
@@ -312,6 +321,8 @@ class Trainer:
         self.sim_reg_sum.zero_()
         self.sim_style_sum.zero_()
         self.turn_score_sum.zero_()
+        self.turn_raw_sum.zero_()
+        self.turn_drift_sums.zero_()
         self.turn_valid_count.zero_()
         self.sim_reward_count = 0
         self.ep_return_window.clear()
@@ -419,6 +430,13 @@ class Trainer:
                 metrics["reg_sim_r"] = float(self.sim_reg_sum) / denom
                 metrics["style_sim_r"] = float(self.sim_style_sum) / denom
                 metrics["turn_progress"] = float(self.turn_score_sum / self.turn_valid_count.clamp_min(1))
+                metrics["turn_progress_raw"] = float(self.turn_raw_sum / self.turn_valid_count.clamp_min(1))
+                count, speed, vx, vy_abs, penalty = self.turn_drift_sums.tolist()
+                metrics["turn_drift_valid_count"] = int(count)
+                metrics["turn_drift_speed"] = speed / max(count, 1)
+                metrics["turn_drift_vx"] = vx / max(count, 1)
+                metrics["turn_drift_vy_abs"] = vy_abs / max(count, 1)
+                metrics["turn_drift_penalty"] = penalty / max(count, 1)
                 metrics["turn_valid_count"] = int(self.turn_valid_count)
                 metrics["turn_sim_r"] = (
                     self.mdp.cfg.w_turn_progress * float(self.turn_score_sum) / max(self.sim_reward_count, 1)
@@ -435,6 +453,8 @@ class Trainer:
                 self.sim_reg_sum.zero_()
                 self.sim_style_sum.zero_()
                 self.turn_score_sum.zero_()
+                self.turn_raw_sum.zero_()
+                self.turn_drift_sums.zero_()
                 self.turn_valid_count.zero_()
                 self.sim_reward_count = 0
                 self.ep_return_window.clear()

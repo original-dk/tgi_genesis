@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 
 from .g1 import NUM_FEET, NUM_JOINTS, STATE_DIM, XI_DIM
+from .mdp import TURN_FRAME_DIM
 
 CMD_STATE_DIM = 8  # [raw_vx, raw_vy, raw_wz, heading_target, is_heading, is_standing, is_turning, time_left]
 
@@ -31,7 +32,7 @@ class ReplayBuffer:
         self.fields = dict(BUFFER_FIELDS)
         self.turn_window = turn_window
         if turn_window:
-            self.fields["turn_frame"] = (4, torch.float32)
+            self.fields["turn_frame"] = (TURN_FRAME_DIM, torch.float32)
         self.data: dict[str, torch.Tensor] = {}
         for name, (shape, dtype) in self.fields.items():
             full_shape = (capacity, num_envs) + ((shape,) if isinstance(shape, int) else shape)

@@ -13,6 +13,7 @@ from .mdp import (
     MDP,
     CommandConfig,
     eval_command,
+    heading_velocity_xy,
     normalize_xi,
     sample_cmd_state,
     tick_cmd_state_pre,
@@ -268,7 +269,8 @@ class TrainingUpdates:
             ctx = self.mdp.context_pose(state)
             if self.mdp.cfg.w_turn_progress:
                 # Pair the resulting foot poses with the command that produced this action.
-                turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd))
+                v_xy = heading_velocity_xy(state[1], state[2])
+                turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd, v_xy))
             tf = ctx["tf"]
             cmd_state = tick_cmd_state_pre(cmd_state, fresh_cmd_state, self.dt)
             cmd = eval_command(cmd_state, state[1], self.cmd_cfg)
