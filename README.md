@@ -4,11 +4,13 @@
 
 使用 [config_amp_impulse.json](config_amp_impulse.json) 从零开始训练 40,000 轮，输出至 `runs/v0.5.4.23-impulse-flat-amp`。原有的 `config_amp.json` 和 `config_amp_plank.json` 保持独立。
 
-实验沿用 `codex/milestone-amp-policy-symmetry-40k` 的平地、动作数据、指令、奖励、策略、Critic 和训练节奏。AMP 混合系数为 0.6，对称损失系数为 2.0，策略展开 48 步。不开启薄板、地形奖励、FootColumnField 或额外的冲击力惩罚。
+实验沿用 `codex/milestone-amp-policy-symmetry-40k` 的平地、动作数据、指令、奖励、策略网络和 Critic。AMP 混合系数为 0.6，对称损失系数为 2.0。不开启薄板、地形奖励、FootColumnField 或额外的冲击力惩罚。
 
 唯一的模型变化是恢复 m05 的 `ImpulseWorldModel`（3×1024，输出 2534 维）。训练和策略想象都使用接触力及力矩修正动力学。三轴足端力监督权重为 0.5，只参与 WM 的损失。WM 学习率 0.0004、每轮更新 3 次，沿用平地基线。
 
-m05 和本实验的 `world_model.window` 均为 8 步（0.16 秒）。m05 的 `policy.horizon` 为 32 步（0.64 秒），本实验与平地 40k 基线一致，为 48 步（0.96 秒）。每次策略更新展开的时间步数比 m05 多 50%。在 CUDA 上，日志中的 `torch_peak_allocated_gib` 记录进程启动以来 PyTorch 张量分配的显存峰值，不包含 Genesis 等其他分配器使用的显存。
+本实验与 m05 一致，`world_model.window` 为 8 步（0.16 秒），`policy.horizon` 为 32 步（0.64 秒）。从旧版 48 步的 Impulse 断点续训时，展开长度也采用当前配置。平地 40k 基线保留 48 步，因此比较结果时要同时考虑 WM 和展开长度的变化。
+
+在 CUDA 上，日志中的 `torch_peak_allocated_gib` 记录进程启动以来 PyTorch 张量分配的显存峰值，不包含 Genesis 等其他分配器使用的显存。
 
 在 Linux CUDA 训练机的项目根目录运行以下命令。首次训练不传 `--resume`，中断后仅从同一实验的断点恢复。
 
