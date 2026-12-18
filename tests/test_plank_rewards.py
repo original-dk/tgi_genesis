@@ -139,6 +139,7 @@ def test_local_gates_and_gradients(disable):
     assert metrics["reward/touchdown_velocity"][3] < 0
     assert metrics["reward/touchdown_velocity"][4] == 0
     # Disabled legacy terms contribute zero under default clean config.
+    assert metrics["reward/stance_riser"].abs().max() == 0
     assert metrics["reward/foot_collision"].abs().max() == 0
     assert metrics["reward/obstacle_clearance"].abs().max() == 0
     assert metrics["reward/foot_flatness"].abs().max() == 0
@@ -219,7 +220,7 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
     # 1-row rim step receives full span penalty matching dead-center step (no 9x dilution).
     torch.testing.assert_close(metrics["raw/foothold"][1], metrics["raw/foothold"][2], atol=1e-4, rtol=1e-4)
     assert metrics["raw/foothold"][1].item() > 0.9
-    assert metrics["reward/foothold"][1].item() < -2.0
+    assert metrics["reward/foothold"][1].item() < -0.5
     reward.sum().backward()
     assert ctx["fp"].grad[1, 0, 0] != 0.0
 

@@ -1,5 +1,46 @@
 # TGI Genesis
 
+## v0.5.4.20 薄板四项正交有界奖励定型（去 `stance_riser` + 防自杀尺度校准 + 10 cm 板）
+
+平地基线仍使用 `config_amp.json`。`v0.5.4.19` 从 40k 平地冷启动时暴露了负回报诱发提前自杀的问题：`stance_riser` 在踩板重叠（`gap < 0`）时无上限平方飙升至 `-1.2 ~ -2.7/s`，叠加未回调的 `foothold(span) = -2.5`（单排踩沿 `-2.36/s`）使踩板瞬间总扣分达到正向存活底盘（`+1.15/s`）的 3–4 倍，外加 40k 冷启动直撞 `12 cm` 高板，导致策略在 `it=40350` 梯度尖峰后收敛到“板前 40 cm 粘脚前扑早死”。
+
+本轮移除 `stance_riser`，将薄板奖励进一步收敛为**四项正交、全部有界、按 `+1.15/s` 底盘精确校准**的可微奖励，确保 40k 冷启动 48 步跨板净回报全速段严格为正（杜绝自杀与停步），同时保留 `foothold(span)` 对单排踩沿 3 倍加强与无门控 `r_edge` 的板前/板后全向缓冲。
+
+默认输出到 `runs/v0.5.4.20-amp-plank-4term-h10`（`iterations = 60000`）：
+
+```bash
+# 从原始 40k 平地里程碑干净续训（自动扩展 WM 并先跑 300 轮 WM 适应）：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-policy-symmetry/last.pt
+
+# 或基于 v0.5.4.18 60k 权重继续精调：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.18-amp-plank-wm-columns/last.pt --iterations 70000
+```
+
+相对 v0.5.4.19 的修复项：
+
+- **移除 `stance_riser`**：`cross.approach.enabled = false`、`stance_riser = 0.0`，彻底消除 `gap < 0` 重叠平方爆炸与双重计费；板前防贴根由无门控 `r_edge` + `foothold(span)` 共同接管。
+- **按 `+1.15/s` 底盘校准 `foothold(span)`**：权重由 `-2.5` 回调至 **`-0.7`**（天然封顶 `-0.70/s`，单排踩沿 `-0.66/s` 仍为 `v0.5.4.18` 的 **3 倍**，且单脚踩板净回报始终 `> 0`）。
+- **无门控 `r_edge` 全向缓冲**：权重由 `-0.10` 微调至 **`-0.15`**（天然封顶 `-0.15/s`，跨板窗口均值仅 `-0.03/s`），提供板前+板后 `±4~8 cm` 抗漂移落脚缓冲。
+- **摆动净空与板高**：`swing_clearance` 恢复 **`-6.0`**（保持 `margin = 0.04 m`）；`terrain.hurdle_max_h` 设为 **`0.10 m`**（较 `v0.5.4.18` 提高 25%，既有真实绊脚失稳后果，又保证 40k 冷启动存活样本充足）。
+
+### 跨板地形核心维护表（四项奖励职责、BPTT 梯度方向与 WM 链路）
+
+后续薄板及扩展地形的调参维护均围绕下面这四项正交有界奖励展开（`stance_riser` 已默认关闭）：
+
+| 奖励项 | 默认权重 | BPTT 拿到的直接梯度方向 | 专治问题 |
+| --- | --- | --- | --- |
+| `swing_clearance` | `-6.0` | 向上（`+z`）拉高摆动脚 | 绊脚 / 蹭顶 |
+| `foothold(span)` | `-0.7` | 水平推离板面（有界硬红线，平地与宽台阶零税） | 踩板正中 + 单排踩沿 + 顶入板根 |
+| `r_edge`（无门控） | `-0.15` | 水平推离 ±4~8 cm 禁区（前后全向轻缓冲带） | 板前防贴根 + 板后抗 `±5 cm` 漂移 |
+| `touchdown_velocity` | `-0.35` | 减小触地前向下速度 `-vz`（`land` 0.3 s 门控） | 跨板后下跳重摔 |
+
+| 奖励项 | WM 想象里的实际输入来源 | 梯度链路 |
+| --- | --- | --- |
+| `swing_clearance` | WM 预测状态 → 可微 FK 得到 `fp, rot` → 算 `sole.amin(-1)` | `sole_z` → FK → WM → Policy（`+z` 抬脚） |
+| `foothold(span)` | WM 预测状态 → 可微 FK 得到 `xy` → 双线性高度直通估计 `surface` + WM `contact` | `hm.query(xy)` 双线性斜坡 → `xy` → FK → WM → Policy（水平推离板面） |
+| `r_edge`（无门控） | WM 预测状态 → 可微 FK 得到 `xy` → 双线性查询 `hm.query_edge(xy)` + WM `contact` | `query_edge(xy)` 斜坡 → `xy` → FK → WM → Policy（水平推离禁区） |
+| `touchdown_velocity` | WM 预测状态 → 可微雅可比 `foot_vel_fn` 得到上一帧 `pre_vz` + WM `contact` 跳变 | `pre_vz` → 速度雅可比 → WM → Policy（减小砸地速度） |
+
 ## v0.5.4.19 薄板跨板核心五项奖励定型与防踩沿/防绊脚/防板根增强
 
 平地基线仍使用 `config_amp.json`。本轮基于 `v0.5.4.18`（`FootColumnField` 130 维竖直立面特征 + `PlankRewards` 地形适配封装）进一步收敛薄板跨板的**五项核心可微奖励**，针对 60k 评估暴露的“低矮板碰撞无摔倒后果、起跨支撑脚顶板根、`11×5` 网格单排踩沿被稀释 9 倍、缺少板边抗漂移缓冲”四个根因做精准修复，全部变更封装在 [plank_rewards.py](src/tgi_genesis/plank_rewards.py) 与 [config_amp_plank.json](config_amp_plank.json) 内，不污染平地主干。
