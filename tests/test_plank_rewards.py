@@ -301,9 +301,9 @@ def test_gait_flight_penalizes_double_flight_up_to_2mps_and_is_zero_on_single_su
         metrics["monitor/cross_walk_flight_rate"], torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0])
     )
     metrics["reward/gait_flight"].sum().backward()
-    # Contact logits receive positive gradient (keep a foot grounded); lower foot (R) gets -z pull down.
+    # Contact logits receive positive gradient (keep a foot grounded); zero direct -z conflict with swing_clearance.
     assert c.grad[1, 0].item() > 0.0 and c.grad[1, 1].item() > 0.0
-    assert ctx["fp"].grad[1, 1, 2].item() < 0.0
+    assert ctx["fp"].grad is None or ctx["fp"].grad[1, :, 2].abs().max().item() == 0.0
 
 
 def test_edge_triggers_ungated_on_approach_and_is_zero_in_air_or_flat():

@@ -13,7 +13,7 @@ python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.
 
 相对 v0.5.4.21 的唯一两处改动：
 
-- **新增全速段零税防腾空项 `gait_flight = -1.0`**（[plank_rewards.py](src/tgi_genesis/plank_rewards.py)）：挂在 `cross` 门控下、开放至全部移动速度（`0.05 ~ 2.0 m/s`），仅在双脚同时离地 `(1 - c_L)(1 - c_R)` 时触发，并叠加较低脚的直接 `-z` 下压梯度防止 contact logits 饱和；平地及任意单/双脚支撑帧严格为 `0`。
+- **新增全速段零税防腾空项 `gait_flight = -1.0`**（[plank_rewards.py](src/tgi_genesis/plank_rewards.py)）：挂在 `cross` 门控下、开放至全部移动速度（`0.05 ~ 2.0 m/s`），纯粹使用 `moving * (1 - c_L)(1 - c_R)` 通过冻结 WM 的 contact logits 反传（与 `swing_clearance` 无 `-z` 梯度冲突）；平地及任意单/双脚支撑帧严格为 `0`。
 - **关闭 `touchdown_velocity`**：`land.touchdown.enabled = false`、`touchdown_velocity = 0.0`。
 
 ### 小跳监控指标与达标判定（`metrics.jsonl`）
@@ -34,14 +34,14 @@ python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.
 | `swing_clearance` | `-8.0` | `cross` + 摆动 `(1-stance)` | 向上（`+z`）拉高摆动脚 | 绊脚 / 蹭顶 |
 | `foothold(span)` | `-1.5` | 几何自门控（无 `land`） | 水平推离板面（有界硬红线，平地与宽台阶零税） | 踩板正中 + 单排踩沿 + 顶入板根 |
 | `r_edge` | `-0.35` | 几何自门控（无 `land`） | 水平推离 ±4~8 cm 禁区（前后全向轻缓冲带） | 板前防贴根 + 板后抗 `±5 cm` 漂移 |
-| `gait_flight` | `-1.0` | `cross`（全速 `0.05~2.0 m/s`） | 冻结 WM `contact` 保持着地 + 较低脚 `-z` 下压 | 跨板双脚腾空小跳 |
+| `gait_flight` | `-1.0` | `cross`（全速 `0.05~2.0 m/s`） | 冻结 WM `contact` 保持单/双脚着地（无 `-z` 冲突） | 跨板双脚腾空小跳 |
 
 | 奖励项 | WM 想象里的实际输入来源 | 梯度链路 |
 | --- | --- | --- |
 | `swing_clearance` | WM 预测状态 → 可微 FK 得到 `fp, rot` → 算 `sole.amin(-1)` | `sole_z` → FK → WM → Policy（`+z` 抬脚） |
 | `foothold(span)` | WM 预测状态 → 可微 FK 得到 `xy` → 双线性高度直通估计 `surface` + WM `contact` | `hm.query(xy)` 双线性斜坡 → `xy` → FK → WM → Policy（水平推离板面） |
 | `r_edge`（无门控） | WM 预测状态 → 可微 FK 得到 `xy` → 双线性查询 `hm.query_edge(xy)` + WM `contact` | `query_edge(xy)` 斜坡 → `xy` → FK → WM → Policy（水平推离禁区） |
-| `gait_flight` | 冻结 WM 预测 `contact = sigmoid(logits)` + 可微 FK 得到较低脚 `sole.amin(-1)` | `contact` logits + `lower_sole_z` → FK → WM → Policy（禁双脚腾空） |
+| `gait_flight` | 冻结 WM 预测 `contact = sigmoid(logits)` | `contact` logits → WM → Policy（禁双脚腾空） |
 
 ## v0.5.4.21 二段精调（几何自门控统一收口 + 踩沿/禁区/抬脚加压）
 

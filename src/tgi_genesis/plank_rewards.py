@@ -262,10 +262,9 @@ class PlankRewards:
         clearance = overlap * (1 - stance) * torch.relu(under + self.swing_margin - sole.amin(-1)).square()
         swing_clearance = moving * (1 - stance) * torch.relu(h_req - sole.amin(-1))
         # Zero-tax double-flight guard during plank crossing across all moving speeds (up to 2.0 m/s):
-        # differentiable through frozen WM contact logits plus a direct -z pull on the lower sole.
+        # pure (1 - c_L)(1 - c_R) differentiable through frozen WM contact logits (zero -z conflict with swing_clearance).
         flight = (1.0 - contact[:, 0]) * (1.0 - contact[:, 1])
-        lower_sole_z = sole.amin(-1).amin(-1).clamp_min(0.0)
-        gait_flight = moving.squeeze(-1).float() * (flight + flight.detach() * lower_sole_z * 10.0)
+        gait_flight = moving.squeeze(-1).float() * flight
 
         posture = self.cross["posture"]
         gravity = ctx["rot"][:, 0, 2, :2]
