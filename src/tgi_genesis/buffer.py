@@ -24,12 +24,17 @@ BUFFER_FIELDS = {
 
 
 class ReplayBuffer:
-    def __init__(self, capacity: int, num_envs: int, device: str | torch.device, *, turn_window: int = 0, terrain: bool = False):
+    def __init__(
+        self, capacity: int, num_envs: int, device: str | torch.device, *,
+        turn_window: int = 0, terrain: bool = False, foot_forces: bool = False,
+    ):
         self.capacity = capacity
         self.num_envs = num_envs
         self.device = torch.device(device)
         self.fields = dict(BUFFER_FIELDS)
         self.turn_window = turn_window
+        if foot_forces:
+            self.fields["f1"] = ((NUM_FEET, 3), torch.float32)
         if terrain:
             self.fields.update(plank=((), torch.bool), recovery=(2, torch.float32), c0=(2, torch.float32))
         if turn_window:
@@ -59,11 +64,15 @@ class ReplayBuffer:
         self,
         batch_size: int,
         window_length: int,
-        keys: tuple[str, ...] = ("s", "s1", "a", "a_prev", "xi", "c1", "done"),
+        keys: tuple[str, ...] | None = None,
         recent: int | None = None,
         env_ids: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Sample ``window_length``-step windows; returns dict of (B, k, ...) tensors and validity mask (B, k)."""
+        if keys is None:
+            keys = ("s", "s1", "a", "a_prev", "xi", "c1", "done")
+            if "f1" in self.fields:
+                keys += ("f1",)
         max_start = self.size - window_length + 1
         lo = max(0, self.size - recent) if recent is not None else 0
         lo = min(lo, max_start - 1)

@@ -86,6 +86,9 @@ class TrainingUpdates:
         self.cmd_cfg = cmd_cfg
         self.plank_vx = float(config.terrain.get("plank_vx", 1.0))
         self.wm = world_model
+        self.impulse = config.world_model.get("type") == "impulse"
+        if self.impulse:
+            self.force_stats = torch.zeros(4, device=config.device)
         self.pi = policy
         self.pi_ema = policy_ema
         self.critic = critic
@@ -139,6 +142,23 @@ class TrainingUpdates:
         self.sym_stats.zero_()
         return dict(zip(SYM_METRICS, means, strict=True))
 
+    def report_forces(self) -> dict[str, float]:
+        means = (self.force_stats[:3] / self.force_stats[3].clamp_min(1)).tolist()
+        self.force_stats.zero_()
+        return dict(zip(("wm_force_loss", "f_err_n", "fz_err_n"), means, strict=True))
+
+    def _wm_step(self, state, tf, aux, target, previous_target, xi_n):
+        if self.impulse:
+            next_state, logits, forces, _ = self.wm.step_full(state, tf, target, previous_target, xi_n, aux)
+            return next_state, logits, forces
+        next_state, logits = self.wm.step(state, tf, target, previous_target, xi_n, self.dt, column_features=aux)
+        return next_state, logits, None
+
+    def _rollout_aux(self, state, ctx):
+        if self.impulse:
+            return self.mdp.impulse_geometry(state, ctx["fp"], ctx["rot"][..., 1:3, :, :])
+        return ctx.get("col")
+
     def compute_wm_loss(
         self,
         s: torch.Tensor,
@@ -148,28 +168,29 @@ class TrainingUpdates:
         s1: torch.Tensor,
         c1: torch.Tensor,
         mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        f1: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         wm_cfg = self.config.world_model
         state = unflatten_state(s[:, 0])
-        preds, logits_list = [], []
+        preds, logits_list, force_list = [], [], []
         for step_idx in range(wm_cfg["window"]):
-            tf, col = self.mdp.wm_inputs(state)
-            state, logits = self.wm.step(
-                state,
-                tf,
+            tf, aux = self.mdp.wm_inputs(state, impulse=self.impulse)
+            state, logits, forces = self._wm_step(
+                state, tf, aux,
                 self.mdp.joint_target(a[:, step_idx]),
                 self.mdp.joint_target(a_prev[:, step_idx]),
                 normalize_xi(xi[:, step_idx]),
-                self.dt,
-                column_features=col,
             )
+            if forces is not None:
+                force_list.append(forces)
             preds.append(state)
             logits_list.append(logits)
 
         s_hat = tuple(torch.stack([pred[i] for pred in preds], dim=1) for i in range(6))
         logits_all = torch.stack(logits_list, dim=1)
 
-        std = torch.maximum(self.wm.increment_normalizer.std(), self.err_floor)
+        norm = self.wm.output_normalizer if self.impulse else self.wm.increment_normalizer
+        std = torch.maximum(norm.std(), self.err_floor)
         err = ((self.wm.state_error(s_hat, unflatten_state(s1)) / std) ** 2).mean(-1)
         bce = nn.functional.binary_cross_entropy_with_logits(logits_all, c1, reduction="none").mean(-1)
         batch_size = s1.shape[0]
@@ -178,13 +199,31 @@ class TrainingUpdates:
         acc = ((((logits_all > 0).float() == c1).float().mean(-1)) * mask).sum() / mask.sum().clamp(min=1.0)
 
         total_loss = l_dyn + wm_cfg["contact_weight"] * l_contact
-        return total_loss, l_dyn, err[:, -1], acc
+        stats = None
+        if self.impulse:
+            # m05 supervises the full 3D net force averaged over the physics substeps.
+            assert f1 is not None
+            predicted = torch.stack(force_list, dim=1)
+            force_error = nn.functional.smooth_l1_loss(
+                predicted / self.wm.F0, f1 / self.wm.F0, reduction="none"
+            ).sum(-1).mean(-1)
+            force_sum = (force_error * mask).sum()
+            total_loss = total_loss + wm_cfg["force_weight"] * force_sum / batch_size
+            with torch.no_grad():
+                delta = predicted - f1
+                stats = torch.stack((
+                    force_sum.detach(),
+                    (delta.norm(dim=-1).mean(-1) * mask).sum(),
+                    (delta[..., 2].abs().mean(-1) * mask).sum(),
+                    mask.sum(),
+                ))
+        return total_loss, l_dyn, err[:, -1], acc, stats
 
     def update_world_model(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         wm_cfg = self.config.world_model
         windows = self.buffer.sample_windows(wm_cfg["batch_size"], wm_cfg["window"])
         self.timer.record("wm_sample")
-        loss, l_dyn, e_last, acc = self.compute_wm_loss(
+        loss, l_dyn, e_last, acc, stats = self.compute_wm_loss(
             windows["s"],
             windows["a"],
             windows["a_prev"],
@@ -192,7 +231,10 @@ class TrainingUpdates:
             windows["s1"],
             windows["c1"],
             windows["mask"],
+            windows.get("f1"),
         )
+        if stats is not None:
+            self.force_stats.add_(stats)
         self.timer.record("wm_forward")
         self.opt_wm.zero_grad(set_to_none=True)
         loss.backward()
@@ -232,7 +274,7 @@ class TrainingUpdates:
         self,
         state: tuple[torch.Tensor, ...],
         tf: torch.Tensor,
-        col: torch.Tensor | None,
+        aux: torch.Tensor | dict[str, torch.Tensor] | None,
         obs: torch.Tensor,
         extra: torch.Tensor,
         a_prev: torch.Tensor,
@@ -260,14 +302,11 @@ class TrainingUpdates:
             cs_list.append(cmd)
             action_isaac = self.pi(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
-            state, logits = self.wm.step(
-                state,
-                tf,
+            state, logits, _ = self._wm_step(
+                state, tf, aux,
                 self.mdp.joint_target(action_mj),
                 self.mdp.joint_target(a_prev),
                 xi_n,
-                self.dt,
-                column_features=col,
             )
             ctx = self.mdp.context_pose(state)
             if self.mdp.plank_rewards is not None:
@@ -276,7 +315,7 @@ class TrainingUpdates:
                 # Pair the resulting foot poses with the command that produced this action.
                 turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd))
             tf = ctx["tf"]
-            col = ctx.get("col")
+            aux = self._rollout_aux(state, ctx)
             cmd_state = tick_cmd_state_pre(cmd_state, fresh_cmd_state, self.dt)
             cmd = eval_command(cmd_state, state[1], self.cmd_cfg)
             obs = self.mdp.proprio(state, action_mj, cmd, xi)
@@ -300,7 +339,7 @@ class TrainingUpdates:
         return (
             state,
             tf,
-            col,
+            aux,
             obs,
             extra,
             a_prev,
@@ -363,7 +402,7 @@ class TrainingUpdates:
         z_d = (2.0 * torch.rand(batch_size, device=dev) - 1.0) * Z_DRIFT
         ctx0 = self.mdp.context_pose(state)
         tf = ctx0["tf"]
-        col = ctx0.get("col")
+        aux = self._rollout_aux(state, ctx0)
 
         with torch.no_grad():
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
@@ -392,7 +431,7 @@ class TrainingUpdates:
             (
                 state,
                 tf,
-                col,
+                aux,
                 obs,
                 extra,
                 a_prev,
@@ -411,7 +450,7 @@ class TrainingUpdates:
                 rot_st,
                 sym_st,
             ) = self.imagine_chunk(
-                state, tf, col, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm,
+                state, tf, aux, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm,
                 None if sym_indices is None else sym_indices[chunk],
             )
             if sym_st is not None:

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import mujoco
+import pytest
 import torch
 
 from tgi_genesis.config import load_config
 from tgi_genesis.g1 import (
     ACTION_SCALE,
+    CONTACT_BODIES,
     G1_JOINT_NAMES,
     G1_MJCF_PATH,
     NUM_JOINTS,
@@ -29,7 +32,7 @@ from tgi_genesis.mdp import (
 )
 from tgi_genesis.terrain_gen import generate_terrain_grid
 from tgi_genesis.trainer import Trainer
-from tgi_genesis.world_model import WorldModel
+from tgi_genesis.world_model import ImpulseWorldModel, WorldModel
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -96,6 +99,8 @@ class FakeLocoSim:
         phase = (self._step_idx // 3) % 2
         c1 = torch.zeros(self.N, 2, device=self.device)
         c1[:, phase] = 1.0
+        forces = torch.zeros(self.N, 2, 3, device=self.device)
+        forces[:, phase, 2] = 320.0
 
         self.ep_len += 1
         done = self.ep_len >= 40
@@ -106,6 +111,7 @@ class FakeLocoSim:
             "a_prev": a_prev,
             "s1": s1,
             "c1": c1,
+            "f1": forces,
             "cmd": self._cmd.clone(),
             "cmd_state": self._cmd_state.clone(),
             "xi": self._xi.clone(),
@@ -195,8 +201,48 @@ def test_semi_implicit_world_model_roundtrip_and_flat_short_circuit():
     assert s_req[0].grad is not None and torch.isfinite(s_req[0].grad).all()
 
 
-def test_trainer_full_loop_and_resume(tmp_path):
-    cfg = load_config(REPO_ROOT / "config_amp.json", restore_training_config=False)
+def test_impulse_config_matches_flat_milestone():
+    base = load_config(REPO_ROOT / "config_amp.json")
+    cfg = load_config(REPO_ROOT / "config_amp_impulse.json")
+    assert cfg.resume is None and cfg.log_dir != base.log_dir
+    assert cfg.world_model == dict(base.world_model, type="impulse", hidden=[1024] * 3, force_weight=0.5)
+    for key in vars(base).keys() - {"log_dir", "world_model"}:
+        assert getattr(cfg, key) == getattr(base, key)
+
+
+def test_impulse_wrench_and_direct_increment_integration():
+    sim = FakeLocoSim(2)
+    kin = G1Kinematics(sim.kin_model, sim.joint_names, "cpu")
+    mdp = MDP(
+        kin, TerrainFeatures(sim.heightmap("cpu"), "cpu"), sim.default_q, sim.joint_names,
+        *sim.soft_limits, sim.action_scale,
+    )
+    wm = ImpulseWorldModel(mdp.terrain.wm_dim, (32, 32), kin.joint_mask(CONTACT_BODIES))
+    assert wm.network[-1].out_features == 2534
+    state = sim.state()
+    state[0][1, 2] += 0.3
+    state[2][:, 0] = 0.5
+    tf, geo = mdp.wm_inputs(state, impulse=True)
+    # Map vertical base force to vertical velocity, leaving the free increment at zero.
+    with torch.no_grad():
+        wm.network[-1].bias[84:].view(70, 35)[8, 2] = 1.0
+    next_state, logits, forces, load = wm.step_full(
+        state, tf, state[4], state[4], normalize_xi(sim.xi()), geo
+    )
+    torch.testing.assert_close(logits.sigmoid(), load.clamp(1e-5, 1 - 1e-5))
+    assert forces[0, :, 2].min() > 0 and forces[1, :, 2].max() < 1e-5
+    assert next_state[2][0, 2] > 0
+    torch.testing.assert_close(next_state[0], state[0])
+    for actual, expected in zip(wm.integrate(state, wm.targets(state, next_state)), next_state, strict=True):
+        torch.testing.assert_close(actual, expected)
+    next_state[2].sum().backward()
+    assert wm.network[-1].bias.grad[70:84].abs().sum() > 0
+
+
+@pytest.mark.parametrize("impulse", [False, True])
+def test_trainer_full_loop_and_resume(tmp_path, impulse):
+    name = "config_amp_impulse.json" if impulse else "config_amp.json"
+    cfg = load_config(REPO_ROOT / name, restore_training_config=False)
     cfg.device = "cpu"
     cfg.log_dir = str(tmp_path / "run")
     cfg.num_envs = 8
@@ -232,12 +278,37 @@ def test_trainer_full_loop_and_resume(tmp_path):
     cfg.amp_prior["ramp_iters"] = 1
 
     trainer = Trainer(cfg, sim=FakeLocoSim(cfg.num_envs, "cpu"))
+    assert isinstance(trainer.world_model, ImpulseWorldModel if impulse else WorldModel)
+    assert not trainer.mixed and trainer.mdp.plank_rewards is None and trainer.mdp.columns is None
+    assert ("f1" in trainer.buffer.data) == impulse
     trainer.run()
     assert trainer.iteration == 3
     last_ckpt = tmp_path / "run" / "last.pt"
     assert last_ckpt.exists()
     assert (tmp_path / "run" / "metrics.jsonl").exists()
     assert trainer.fpm_trainer.num_candidates > 0
+    if impulse:
+        last = json.loads((last_ckpt.parent / "metrics.jsonl").read_text().splitlines()[-1])
+        assert last["wm_force_loss"] > 0 and last["fz_err_n"] > 0
+        assert last["nonfinite_pi"] == 0 and last["amp_ramp"] > 0
+        assert "reward/cross" not in last and "terrain_sim_r" not in last
+        assert trainer.world_model.network[-1].weight[70:84].abs().sum() > 0
+        # A reset inside a window must mask force supervision as well as state and contact losses.
+        batch = trainer.buffer.sample_windows(4, cfg.world_model["window"])
+        batch["mask"][:, -1] = 0
+        args = [batch[k] for k in ("s", "a", "a_prev", "xi", "s1", "c1", "mask")]
+        with torch.no_grad():
+            normal = trainer.updates.compute_wm_loss(*args, batch["f1"])
+            batch["f1"][:, -1] += 1e5
+            masked = trainer.updates.compute_wm_loss(*args, batch["f1"])
+            torch.testing.assert_close(normal[0], masked[0])
+            torch.testing.assert_close(normal[-1], masked[-1])
+            batch["f1"][:, 0] += 1e5
+            changed = trainer.updates.compute_wm_loss(*args, batch["f1"])
+            assert changed[0] > masked[0]
+            torch.testing.assert_close(changed[1], masked[1])
+        with pytest.raises(ValueError, match="world model types"):
+            load_config(REPO_ROOT / "config_amp.json", resume=str(last_ckpt))
 
     cfg.iterations = 5
     resumed = Trainer(cfg, sim=FakeLocoSim(cfg.num_envs, "cpu"))

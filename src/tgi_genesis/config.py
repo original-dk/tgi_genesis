@@ -50,6 +50,8 @@ def load_config(
 
         checkpoint = torch.load(values["resume"], map_location="cpu", weights_only=False)
         saved_config = checkpoint["config"]
+        if values["world_model"].get("type", "semi_implicit") != saved_config["world_model"].get("type", "semi_implicit"):
+            raise ValueError("Cannot resume across world model types. Use the matching training config.")
         runtime_fields = (
             "device",
             "num_threads",
@@ -87,6 +89,15 @@ def load_config(
         raise ValueError("policy.sym_coef must be finite and nonnegative")
     values["policy"]["sym_coef"] = sym_coef
     config = SimpleNamespace(**values)
+    wm_type = config.world_model.get("type", "semi_implicit")
+    if wm_type not in ("semi_implicit", "impulse"):
+        raise ValueError(f"Unknown world_model.type: {wm_type}")
+    if wm_type == "impulse":
+        weight = config.world_model.get("force_weight", 0.0)
+        if not math.isfinite(weight) or weight <= 0:
+            raise ValueError("Impulse training requires positive world_model.force_weight")
+        if config.world_model.get("use_foot_column_contact"):
+            raise ValueError("ImpulseWorldModel does not consume foot column features")
     assert config.amp in ("none", "bf16"), "amp must be 'none' or 'bf16'"
     assert config.env_steps >= 1
     assert 0.0 <= config.det_share < 1.0

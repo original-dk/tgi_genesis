@@ -21,11 +21,10 @@ from .amp import AMPConfig, AMPTrainer, command_to_amp_cond
 from .amp_data import AMP_FRAME_DIM
 from .buffer import ReplayBuffer
 from .foot_pred import FootholdPredictor, FPMTrainer
-from .g1 import EXTRA_OBS_DIM, PROPRIO_DIM, XY_DRIFT, Z_DRIFT
+from .g1 import CONTACT_BODIES, EXTRA_OBS_DIM, PROPRIO_DIM, XY_DRIFT, Z_DRIFT
 from .heightmap import TerrainFeatures
 from .kinematics import G1Kinematics
 from .mdp import (
-    INV_DIM,
     MDP,
     CommandConfig,
     RewardConfig,
@@ -39,7 +38,7 @@ from .plank_monitor import PlankMonitor
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
 from .updates import TrainingUpdates
-from .world_model import WorldModel
+from .world_model import ImpulseWorldModel, WorldModel
 
 
 class Trainer:
@@ -93,11 +92,15 @@ class Trainer:
         self.sim.term_angle = reward_cfg.term_angle
         self.sim.term_height = reward_cfg.term_height
 
-        self.world_model = WorldModel(
-            self.mdp.terrain.wm_dim,
-            tuple(wm_cfg["hidden"]),
-            column_dim=self.mdp.column_dim,
-        ).to(self.device)
+        self.impulse = wm_cfg.get("type") == "impulse"
+        if self.impulse:
+            self.world_model = ImpulseWorldModel(
+                self.mdp.terrain.wm_dim, tuple(wm_cfg["hidden"]), kin.joint_mask(CONTACT_BODIES)
+            ).to(self.device)
+        else:
+            self.world_model = WorldModel(
+                self.mdp.terrain.wm_dim, tuple(wm_cfg["hidden"]), column_dim=self.mdp.column_dim
+            ).to(self.device)
         self.policy = Policy(
             obs_dim=PROPRIO_DIM,
             history_length=1,
@@ -135,7 +138,8 @@ class Trainer:
         if config.terrain.get("thin_plank_only") and not self.mixed:
             raise ValueError("Mixed training requires grouped rewards and a non-flat terrain")
         self.buffer = ReplayBuffer(
-            config.buffer_steps, config.num_envs, self.device, turn_window=turn_window, terrain=self.mixed
+            config.buffer_steps, config.num_envs, self.device, turn_window=turn_window, terrain=self.mixed,
+            foot_forces=self.impulse,
         )
         self.recovery = torch.zeros(config.num_envs, 2, device=self.device)
         self.previous_contact = torch.zeros_like(self.recovery)
@@ -335,7 +339,7 @@ class Trainer:
                 )
             if wm.output_normalizer.count < wm.output_normalizer.max_count:
                 wm.output_normalizer.update(wm.targets(s0, s1, self.sim.dt))
-            if wm.increment_normalizer.count < wm.increment_normalizer.max_count:
+            if not self.impulse and wm.increment_normalizer.count < wm.increment_normalizer.max_count:
                 wm.increment_normalizer.update(wm.increments(s0, s1))
 
             self.sim_steps += self.sim.N
@@ -466,6 +470,10 @@ class Trainer:
             self.updates.timer.end_iteration()
 
             if self.iteration % int(config.log_every) == 0:
+                if self.impulse:
+                    metrics.update(self.updates.report_forces())
+                    if self.device.type == "cuda" and config.profile_speed:
+                        metrics["torch_peak_allocated_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
                 now = time.monotonic()
                 denom = max(self.sim_reward_count, 1) * self.sim.dt
                 if self.mixed:

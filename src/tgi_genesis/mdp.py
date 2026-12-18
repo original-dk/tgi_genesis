@@ -481,11 +481,20 @@ class MDP:
             "sole_min_z": sole_z.gather(-1, sole_z.detach().argmin(-1, keepdim=True)).squeeze(-1),
         }
 
-    def wm_inputs(self, state: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def impulse_geometry(self, state, foot_pos_w, foot_rot_w) -> dict[str, torch.Tensor]:
+        geo = self.terrain.foot_contact_geometry(foot_pos_w, foot_rot_w)
+        geo["ax"], geo["org"] = self.kin.joint_frames(state[0], state[1], state[4])
+        return geo
+
+    def wm_inputs(
+        self, state: tuple[torch.Tensor, ...], *, impulse: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor | dict[str, torch.Tensor] | None]:
         base_pos_w, base_rot_mat_w, _, _, joint_pos, _ = state
         foot_pos_w, body_rot_w, _ = self.kin.forward_poses(base_pos_w, base_rot_mat_w, joint_pos)
         foot_rot_w = body_rot_w[..., 1:3, :, :]
         tf = self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, foot_rot_w)[0]
+        if impulse:
+            return tf, self.impulse_geometry(state, foot_pos_w, foot_rot_w)
         col = (
             self.columns.wm_features(foot_pos_w, foot_rot_w, yaw_mat(base_rot_mat_w))
             if self.columns is not None

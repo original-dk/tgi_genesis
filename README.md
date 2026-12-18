@@ -1,5 +1,37 @@
 # TGI Genesis
 
+## v0.5.4.23 平地 AMP 对照实验
+
+使用 [config_amp_impulse.json](config_amp_impulse.json) 从零开始训练 40,000 轮，输出至 `runs/v0.5.4.23-impulse-flat-amp`。原有的 `config_amp.json` 和 `config_amp_plank.json` 保持独立。
+
+实验沿用 `codex/milestone-amp-policy-symmetry-40k` 的平地、动作数据、指令、奖励、策略、Critic 和训练节奏。AMP 混合系数为 0.6，对称损失系数为 2.0，策略展开 48 步。不开启薄板、地形奖励、FootColumnField 或额外的冲击力惩罚。
+
+唯一的模型变化是恢复 m05 的 `ImpulseWorldModel`（3×1024，输出 2534 维）。训练和策略想象都使用接触力及力矩修正动力学。三轴足端力监督权重为 0.5，只参与 WM 的损失。WM 学习率 0.0004、每轮更新 3 次，沿用平地基线。
+
+m05 和本实验的 `world_model.window` 均为 8 步（0.16 秒）。m05 的 `policy.horizon` 为 32 步（0.64 秒），本实验与平地 40k 基线一致，为 48 步（0.96 秒）。每次策略更新展开的时间步数比 m05 多 50%。在 CUDA 上，日志中的 `torch_peak_allocated_gib` 记录进程启动以来 PyTorch 张量分配的显存峰值，不包含 Genesis 等其他分配器使用的显存。
+
+在 Linux CUDA 训练机的项目根目录运行以下命令。首次训练不传 `--resume`，中断后仅从同一实验的断点恢复。
+
+```bash
+uv run python -m tgi_genesis.train --config config_amp_impulse.json
+
+# 仅在中断后使用
+uv run python -m tgi_genesis.train --config config_amp_impulse.json --resume runs/v0.5.4.23-impulse-flat-amp/last.pt
+```
+
+训练完成后，在相同平地设置下评估两个 40k 模型。
+
+```bash
+uv run python -m tgi_genesis.evaluate --config config_amp.json --checkpoint runs/amp-policy-symmetry/last.pt --num-envs 256 --num-steps 1000
+uv run python -m tgi_genesis.evaluate --config config_amp_impulse.json --checkpoint runs/v0.5.4.23-impulse-flat-amp/last.pt --num-envs 256 --num-steps 1000
+
+# 20 条固定速度和转向指令
+uv run python -m tgi_genesis.eval_turn --config config_amp.json --checkpoint runs/amp-policy-symmetry/last.pt
+uv run python -m tgi_genesis.eval_turn --config config_amp_impulse.json --checkpoint runs/v0.5.4.23-impulse-flat-amp/last.pt
+```
+
+比较评估中的 `fall_rate` 和 `mean_vel_err`，并比较两组训练最后 1,000 轮的 `sim_r`、`style_sim_r`、`sym_loss`、`turn_progress`、`term_rate` 和 `mean_ep_len`。新日志中的 `wm_force_loss` 为有效步平均的未加权 Smooth L1 力损失，`f_err_n` 和 `fz_err_n` 分别为每脚三维力误差范数与竖直力绝对误差的均值，单位为 N。
+
 ## v0.5.4.22 控制变量实验：`gait_flight = -1.0` 替代 `touchdown_velocity`（解决跨板小跳）
 
 平地基线仍使用 `config_amp.json`。`v0.5.4.21`（53.3k）在 7.5 cm 刚体板 6 相位扫频中已达到 `15/18 (83.3%)` 完全零接触通过、`0/18` 踩沿，但逐帧实测发现 `touchdown_velocity` 单帧 `onset` 被策略用“落地前 1 帧急刹”绕过，慢速过板仍出现 20 ms 双脚腾空小跳（`v = 0.45 / 0.60 m/s` 均在 `x = 1.60 / 1.65 m` 触发）。
