@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.21-amp-plank-stage2-polish",
+  "log_dir": "runs/v0.5.4.22-amp-plank-gait-guard",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -213,6 +213,7 @@
         "margin": 0.04,
         "weights": {
           "swing_clearance": -8.0,
+          "gait_flight": -1.0,
           "foot_collision": 0.0,
           "obstacle_clearance": 0.0
         }
@@ -245,10 +246,10 @@
         }
       },
       "touchdown": {
-        "enabled": true,
+        "enabled": false,
         "safe_vz": 0.75,
         "weights": {
-          "touchdown_velocity": -0.35
+          "touchdown_velocity": 0.0
         }
       }
     },

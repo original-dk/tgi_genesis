@@ -1,5 +1,48 @@
 # TGI Genesis
 
+## v0.5.4.22 控制变量实验：`gait_flight = -1.0` 替代 `touchdown_velocity`（解决跨板小跳）
+
+平地基线仍使用 `config_amp.json`。`v0.5.4.21`（53.3k）在 7.5 cm 刚体板 6 相位扫频中已达到 `15/18 (83.3%)` 完全零接触通过、`0/18` 踩沿，但逐帧实测发现 `touchdown_velocity` 单帧 `onset` 被策略用“落地前 1 帧急刹”绕过，慢速过板仍出现 20 ms 双脚腾空小跳（`v = 0.45 / 0.60 m/s` 均在 `x = 1.60 / 1.65 m` 触发）。
+
+本轮严格控制变量，**仅改动两项**（其余起坡距离、门控阈值、地形参数全部与 `v0.5.4.21` 保持一致），所有新增逻辑和监控全部封装在 [plank_rewards.py](src/tgi_genesis/plank_rewards.py) 内，默认输出到 `runs/v0.5.4.22-amp-plank-gait-guard`（`iterations = 60000`）：
+
+```bash
+# 直接基于 v0.5.4.21 (53.3k) 续训精调至 60k（推荐）：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.21-amp-plank-stage2-polish/last.pt
+```
+
+相对 v0.5.4.21 的唯一两处改动：
+
+- **新增全速段零税防腾空项 `gait_flight = -1.0`**（[plank_rewards.py](src/tgi_genesis/plank_rewards.py)）：挂在 `cross` 门控下、开放至全部移动速度（`0.05 ~ 2.0 m/s`），仅在双脚同时离地 `(1 - c_L)(1 - c_R)` 时触发，并叠加较低脚的直接 `-z` 下压梯度防止 contact logits 饱和；平地及任意单/双脚支撑帧严格为 `0`。
+- **关闭 `touchdown_velocity`**：`land.touchdown.enabled = false`、`touchdown_velocity = 0.0`。
+
+### 小跳监控指标与达标判定（`metrics.jsonl`）
+
+在 `PlankRewards.compute` 中新增两项专属监控（自动汇总至 `metrics.jsonl`）：
+
+| 日志字段 | 统计含义 | 小跳已解决的达标阈值 |
+| --- | --- | --- |
+| `monitor/cross_walk_flight_rate` | 走路速度（`0.05 < v < 1.0 m/s`）且处于 `cross > 0.1` 过板窗口内的双脚腾空帧占比 | **`< 0.0005`**（< 0.05%，即慢速过板几乎 0 帧腾空，**慢速小跳彻底解决**） |
+| `monitor/cross_flight_rate` | 全速段（`0.05 ~ 2.0 m/s`）且处于 `cross > 0.1` 过板窗口内的双脚腾空帧占比 | **`< 0.003`**（< 0.3%，配合 `reward/gait_flight > -0.005`，**全速段小跳解决**） |
+
+### 跨板地形核心维护表（四项奖励职责、BPTT 梯度方向与 WM 链路）
+
+后续薄板及扩展地形的调参维护均围绕下面这四项正交有界奖励展开（`stance_riser` 与 `touchdown_velocity` 已默认关闭）：
+
+| 奖励项 | 默认权重 | 门控方式 | BPTT 拿到的直接梯度方向 | 专治问题 |
+| --- | --- | --- | --- | --- |
+| `swing_clearance` | `-8.0` | `cross` + 摆动 `(1-stance)` | 向上（`+z`）拉高摆动脚 | 绊脚 / 蹭顶 |
+| `foothold(span)` | `-1.5` | 几何自门控（无 `land`） | 水平推离板面（有界硬红线，平地与宽台阶零税） | 踩板正中 + 单排踩沿 + 顶入板根 |
+| `r_edge` | `-0.35` | 几何自门控（无 `land`） | 水平推离 ±4~8 cm 禁区（前后全向轻缓冲带） | 板前防贴根 + 板后抗 `±5 cm` 漂移 |
+| `gait_flight` | `-1.0` | `cross`（全速 `0.05~2.0 m/s`） | 冻结 WM `contact` 保持着地 + 较低脚 `-z` 下压 | 跨板双脚腾空小跳 |
+
+| 奖励项 | WM 想象里的实际输入来源 | 梯度链路 |
+| --- | --- | --- |
+| `swing_clearance` | WM 预测状态 → 可微 FK 得到 `fp, rot` → 算 `sole.amin(-1)` | `sole_z` → FK → WM → Policy（`+z` 抬脚） |
+| `foothold(span)` | WM 预测状态 → 可微 FK 得到 `xy` → 双线性高度直通估计 `surface` + WM `contact` | `hm.query(xy)` 双线性斜坡 → `xy` → FK → WM → Policy（水平推离板面） |
+| `r_edge`（无门控） | WM 预测状态 → 可微 FK 得到 `xy` → 双线性查询 `hm.query_edge(xy)` + WM `contact` | `query_edge(xy)` 斜坡 → `xy` → FK → WM → Policy（水平推离禁区） |
+| `gait_flight` | 冻结 WM 预测 `contact = sigmoid(logits)` + 可微 FK 得到较低脚 `sole.amin(-1)` | `contact` logits + `lower_sole_z` → FK → WM → Policy（禁双脚腾空） |
+
 ## v0.5.4.21 二段精调（几何自门控统一收口 + 踩沿/禁区/抬脚加压）
 
 平地基线仍使用 `config_amp.json`。`v0.5.4.20` 第一阶段从 40k 平地冷启动训至 49.5k 已达成 0% 跌倒、0% 停步、7.5 cm 刚体板完全干净通过率提升 2.5 倍、顶板根下降 80%，但 `raw/foothold ≈ 0.045`、`raw/edge ≈ 0.032` 在温和冷启动权重下进入平台期，且慢速（`0.2 m/s`）与倒退（`vx < 0`）仍偶发踩沿/顶根。

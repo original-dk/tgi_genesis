@@ -135,10 +135,12 @@ def test_local_gates_and_gradients(disable):
     assert metrics["reward/swing_clearance"][1] < 0
     assert metrics["reward/swing_clearance"][2] < metrics["reward/swing_clearance"][1]
     assert metrics["reward/swing_clearance"][3] == 0
-    # Touchdown velocity fires only at contact onset (step 3) and not sustained contact (step 4).
-    assert metrics["reward/touchdown_velocity"][3] < 0
-    assert metrics["reward/touchdown_velocity"][4] == 0
+    # gait_flight fires during double-flight over the board (steps 1..2) and is zero on stance or flat ground.
+    assert metrics["reward/gait_flight"][0] == 0
+    assert metrics["reward/gait_flight"][2] < 0
+    assert metrics["reward/gait_flight"][3] == 0
     # Disabled legacy terms contribute zero under default clean config.
+    assert metrics["reward/touchdown_velocity"].abs().max() == 0
     assert metrics["reward/stance_riser"].abs().max() == 0
     assert metrics["reward/foot_collision"].abs().max() == 0
     assert metrics["reward/obstacle_clearance"].abs().max() == 0
@@ -270,6 +272,38 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
     assert d_metrics["gate/land"][0].item() == 0.0
     assert d_metrics["raw/foothold"][0].item() > 0.9
     assert d_metrics["reward/foothold"][0].item() < -1.0
+
+
+def test_gait_flight_penalizes_double_flight_up_to_2mps_and_is_zero_on_single_support():
+    mdp = make_mdp(False)
+    # x=0.0: flat double-flight; x=1.575: crossing double-flight at 0.4 and 1.8 m/s;
+    # x=1.575: single support (c=[0, 1]); x=1.575: standing (cmd=0).
+    state, ctx, c, _ = trajectory(mdp, [0.0, 1.575, 1.575, 1.575, 1.575])
+    with torch.no_grad():
+        ctx["fp"][:, 0, 2] = 0.14
+        ctx["fp"][:, 1, 2] = 0.04
+    c[3, 1] = 1.0
+    c.requires_grad_()
+    command = torch.tensor([[0.6, 0.0, 0.0], [0.4, 0.0, 0.0], [1.8, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    _, _, _, metrics = mdp.plank_rewards.compute(
+        mdp, state, ctx, c, c.detach(), torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
+    )
+    assert metrics["reward/gait_flight"][0].item() == 0.0
+    assert metrics["reward/gait_flight"][1].item() < 0.0
+    assert metrics["reward/gait_flight"][2].item() < 0.0
+    assert metrics["reward/gait_flight"][3].item() == 0.0
+    assert metrics["reward/gait_flight"][4].item() == 0.0
+    # Dedicated hop monitors track double-flight inside cross (all speeds vs walking < 1.0 m/s).
+    torch.testing.assert_close(
+        metrics["monitor/cross_flight_rate"], torch.tensor([0.0, 1.0, 1.0, 0.0, 0.0])
+    )
+    torch.testing.assert_close(
+        metrics["monitor/cross_walk_flight_rate"], torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0])
+    )
+    metrics["reward/gait_flight"].sum().backward()
+    # Contact logits receive positive gradient (keep a foot grounded); lower foot (R) gets -z pull down.
+    assert c.grad[1, 0].item() > 0.0 and c.grad[1, 1].item() > 0.0
+    assert ctx["fp"].grad[1, 1, 2].item() < 0.0
 
 
 def test_edge_triggers_ungated_on_approach_and_is_zero_in_air_or_flat():

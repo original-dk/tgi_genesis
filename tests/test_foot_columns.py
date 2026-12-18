@@ -24,7 +24,7 @@ def test_flat_checkpoint_preserves_architecture_and_accepts_planks(tmp_path):
     resumed = load_config(path.with_name("config_amp_plank.json"), resume=str(saved))
     assert resumed.terrain["thin_plank_only"] and resumed.policy["horizon"] == 48
     assert resumed.terrain["adapt_iters"] == 300 and resumed.world_model["window"] == 8
-    assert Path(resumed.log_dir).name == "v0.5.4.21-amp-plank-stage2-polish"
+    assert Path(resumed.log_dir).name == "v0.5.4.22-amp-plank-gait-guard"
     assert resumed.world_model["use_foot_column_contact"] is True
     assert resumed.reward["base_scale"] == 0.4 and resumed.amp_prior["lerp"] == 0.6
     assert resumed.world_model["hidden"] == [64, 64]

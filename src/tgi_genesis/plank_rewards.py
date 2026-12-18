@@ -97,6 +97,7 @@ class PlankRewards:
         self.weights = {
             "stance_riser": 0.0,
             "swing_clearance": 0.0,
+            "gait_flight": 0.0,
             "foot_collision": 0.0,
             "obstacle_clearance": 0.0,
             "torso_upright": 0.0,
@@ -260,6 +261,11 @@ class PlankRewards:
         collision = moving * approach * speed.clamp(max=2.0) * gap
         clearance = overlap * (1 - stance) * torch.relu(under + self.swing_margin - sole.amin(-1)).square()
         swing_clearance = moving * (1 - stance) * torch.relu(h_req - sole.amin(-1))
+        # Zero-tax double-flight guard during plank crossing across all moving speeds (up to 2.0 m/s):
+        # differentiable through frozen WM contact logits plus a direct -z pull on the lower sole.
+        flight = (1.0 - contact[:, 0]) * (1.0 - contact[:, 1])
+        lower_sole_z = sole.amin(-1).amin(-1).clamp_min(0.0)
+        gait_flight = moving.squeeze(-1).float() * (flight + flight.detach() * lower_sole_z * 10.0)
 
         posture = self.cross["posture"]
         gravity = ctx["rot"][:, 0, 2, :2]
@@ -270,6 +276,7 @@ class PlankRewards:
         cross_terms = {
             "stance_riser": self.stance_riser_penalty(state, ctx, contact, command).sum(-1),
             "swing_clearance": swing_clearance.sum(-1),
+            "gait_flight": gait_flight,
             "foot_collision": collision.sum(-1),
             "obstacle_clearance": clearance.sum(-1),
             "torso_upright": torch.exp(-gravity.square().sum(-1) / posture["upright_std"] ** 2) - 1,
@@ -311,4 +318,7 @@ class PlankRewards:
         metrics["reward/cross"] = sum(weighted[k] for k in cross_terms)
         metrics["reward/land"] = sum(weighted[k] for k in land_terms)
         metrics.update({"gate/cross": cross, "gate/land": land.amax(-1), "gate/amp": amp})
+        in_cross_flight = (cross > 0.1) & (flight.detach() > 0.5) & moving.squeeze(-1)
+        metrics["monitor/cross_flight_rate"] = in_cross_flight.float()
+        metrics["monitor/cross_walk_flight_rate"] = (in_cross_flight & (cmd_speed.squeeze(-1) < 1.0)).float()
         return dt * sum(weighted.values()), amp, trace[-1], metrics
