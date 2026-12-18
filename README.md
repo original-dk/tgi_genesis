@@ -1,5 +1,43 @@
 # TGI Genesis
 
+## v0.5.4.21 二段精调（几何自门控统一收口 + 踩沿/禁区/抬脚加压）
+
+平地基线仍使用 `config_amp.json`。`v0.5.4.20` 第一阶段从 40k 平地冷启动训至 49.5k 已达成 0% 跌倒、0% 停步、7.5 cm 刚体板完全干净通过率提升 2.5 倍、顶板根下降 80%，但 `raw/foothold ≈ 0.045`、`raw/edge ≈ 0.032` 在温和冷启动权重下进入平台期，且慢速（`0.2 m/s`）与倒退（`vx < 0`）仍偶发踩沿/顶根。
+
+本轮直接基于已稳跨的 **`v0.5.4.20`（49.5k）权重**做二段精调（不再有 40k 冷启动自杀风险），并将 `foothold(span)` 与 `r_edge` 统一收口为**几何自门控**（仅平地也会误触发的 `touchdown_velocity` 保留 `land` 门控），默认输出到 `runs/v0.5.4.21-amp-plank-stage2-polish`（`iterations = 60000`）：
+
+```bash
+# 基于 v0.5.4.20 49.5k 权重续训二段精调至 60k（推荐）：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.20-amp-plank-4term-h10/last.pt
+```
+
+相对 v0.5.4.20 的改动：
+
+- **几何自门控统一收口**（[plank_rewards.py](src/tgi_genesis/plank_rewards.py)）：`ungated_land = {"foothold", "edge"}`，`foothold(span)` 取消 `land` 门控（平地与宽平台前向值及梯度均严格为 `0`，当前凸起薄板完全等价，同时天然兼容未来下楼梯/坑洞等负台阶边缘）。
+- **二段精调加压**（[config_amp_plank.json](config_amp_plank.json)）：
+  - `foothold(span)`: `-0.7 -> -1.5`（压制慢速 `0.2 m/s` 与倒退踩沿）
+  - 无门控 `r_edge`: `-0.15 -> -0.35`（强化板前+板后 `±4~8 cm` 全向推离缓冲）
+  - `swing_clearance`: `-6.0 -> -8.0`（零税 `+z` 护栏，清除高速剩余蹭顶）
+  - `touchdown_velocity = -0.35`、`hurdle_max_h = 0.10`、`XY_DRIFT = 0.05` 保持不变。
+
+### 跨板地形核心维护表（四项奖励职责、BPTT 梯度方向与 WM 链路）
+
+后续薄板及扩展地形的调参维护均围绕下面这四项正交有界奖励展开（`stance_riser` 已默认关闭）：
+
+| 奖励项 | 一段冷启动 / 二段精调权重 | 门控方式 | BPTT 拿到的直接梯度方向 | 专治问题 |
+| --- | --- | --- | --- | --- |
+| `swing_clearance` | `-6.0` / **`-8.0`** | `cross` + 摆动 `(1-stance)` | 向上（`+z`）拉高摆动脚 | 绊脚 / 蹭顶 |
+| `foothold(span)` | `-0.7` / **`-1.5`** | 几何自门控（无 `land`） | 水平推离板面（有界硬红线，平地与宽台阶零税） | 踩板正中 + 单排踩沿 + 顶入板根 |
+| `r_edge` | `-0.15` / **`-0.35`** | 几何自门控（无 `land`） | 水平推离 ±4~8 cm 禁区（前后全向轻缓冲带） | 板前防贴根 + 板后抗 `±5 cm` 漂移 |
+| `touchdown_velocity` | `-0.35` / **`-0.35`** | `land` 0.3 s 恢复门控 | 减小触地前向下速度 `-vz` | 跨板后下跳重摔 |
+
+| 奖励项 | WM 想象里的实际输入来源 | 梯度链路 |
+| --- | --- | --- |
+| `swing_clearance` | WM 预测状态 → 可微 FK 得到 `fp, rot` → 算 `sole.amin(-1)` | `sole_z` → FK → WM → Policy（`+z` 抬脚） |
+| `foothold(span)` | WM 预测状态 → 可微 FK 得到 `xy` → 双线性高度直通估计 `surface` + WM `contact` | `hm.query(xy)` 双线性斜坡 → `xy` → FK → WM → Policy（水平推离板面） |
+| `r_edge`（无门控） | WM 预测状态 → 可微 FK 得到 `xy` → 双线性查询 `hm.query_edge(xy)` + WM `contact` | `query_edge(xy)` 斜坡 → `xy` → FK → WM → Policy（水平推离禁区） |
+| `touchdown_velocity` | WM 预测状态 → 可微雅可比 `foot_vel_fn` 得到上一帧 `pre_vz` + WM `contact` 跳变 | `pre_vz` → 速度雅可比 → WM → Policy（减小砸地速度） |
+
 ## v0.5.4.20 薄板四项正交有界奖励定型（去 `stance_riser` + 防自杀尺度校准 + 10 cm 板）
 
 平地基线仍使用 `config_amp.json`。`v0.5.4.19` 从 40k 平地冷启动时暴露了负回报诱发提前自杀的问题：`stance_riser` 在踩板重叠（`gap < 0`）时无上限平方飙升至 `-1.2 ~ -2.7/s`，叠加未回调的 `foothold(span) = -2.5`（单排踩沿 `-2.36/s`）使踩板瞬间总扣分达到正向存活底盘（`+1.15/s`）的 3–4 倍，外加 40k 冷启动直撞 `12 cm` 高板，导致策略在 `it=40350` 梯度尖峰后收敛到“板前 40 cm 粘脚前扑早死”。

@@ -248,6 +248,29 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
     assert p_metrics["raw/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
     assert p_metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
 
+    # Negative step / drop-off (z=0 -> z=-0.15): land gate is 0, yet ungated foothold(span) still fires.
+    drop = torch.zeros((64, 64))
+    drop[32:, :] = -0.15
+    hm_drop = HeightMap(drop, (-1.28, -1.28), 0.04)
+    hm_drop.build_edge_field()
+    drop_mdp = MDP(
+        kin,
+        TerrainFeatures(hm_drop, "cpu"),
+        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
+        G1_JOINT_NAMES,
+        *kin.soft_joint_limits(0.9),
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+        RewardConfig(**cfg.reward),
+    )
+    st_d, cx_d, ct_d, cmd_d = trajectory(drop_mdp, [0.0])
+    ct_d[:, 0] = 1.0
+    _, _, _, d_metrics = drop_mdp.plank_rewards.compute(
+        drop_mdp, st_d, cx_d, ct_d, ct_d, torch.zeros_like(ct_d), cmd_d, torch.zeros(1, 2), 0.02
+    )
+    assert d_metrics["gate/land"][0].item() == 0.0
+    assert d_metrics["raw/foothold"][0].item() > 0.9
+    assert d_metrics["reward/foothold"][0].item() < -1.0
+
 
 def test_edge_triggers_ungated_on_approach_and_is_zero_in_air_or_flat():
     mdp = make_mdp(False)

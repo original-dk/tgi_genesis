@@ -295,9 +295,10 @@ class PlankRewards:
             ),
         }
         weighted = {k: v * self.weights[k] * cross * self.cross_scale for k, v in cross_terms.items()}
-        # ``edge`` is geometrically self-gated (identically 0 outside the edge band),
-        # so it triggers directly upon entering the forbidden zone rather than behind ``land``.
-        ungated_land = {"edge"}
+        # ``foothold`` and ``edge`` are geometrically self-gated (identically 0 on flat ground
+        # and wide uniform surfaces), so they trigger directly on positive/negative step edges
+        # without being masked by ``land``.
+        ungated_land = {"foothold", "edge"}
         weighted.update(
             {
                 k: (v if k in ungated_land else v * land).sum(-1) * self.weights[k] * self.land_scale

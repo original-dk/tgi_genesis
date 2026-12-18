@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.20-amp-plank-4term-h10",
+  "log_dir": "runs/v0.5.4.21-amp-plank-stage2-polish",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -212,7 +212,7 @@
         "full_distance_vel_gain": 0.05,
         "margin": 0.04,
         "weights": {
-          "swing_clearance": -6.0,
+          "swing_clearance": -8.0,
           "foot_collision": 0.0,
           "obstacle_clearance": 0.0
         }
@@ -234,8 +234,8 @@
       "placement": {
         "enabled": true,
         "weights": {
-          "foothold": -0.7,
-          "edge": -0.15
+          "foothold": -1.5,
+          "edge": -0.35
         }
       },
       "support": {
