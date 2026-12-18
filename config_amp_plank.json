@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.18-amp-plank-wm-columns",
+  "log_dir": "runs/v0.5.4.19-amp-plank-rim-guard",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -47,7 +47,7 @@
     "field_hole": 0.25,
     "thin_plank_only": true,
     "phys_res": 0.02,
-    "hurdle_max_h": 0.08,
+    "hurdle_max_h": 0.12,
     "plank_vx": 2.0,
     "adapt_iters": 300,
     "stall_seconds": 3.5,
@@ -201,7 +201,7 @@
         "enabled": true,
         "margin": 0.06,
         "weights": {
-          "stance_riser": -0.08
+          "stance_riser": -0.3
         }
       },
       "swing": {
@@ -212,7 +212,7 @@
         "full_distance_vel_gain": 0.05,
         "margin": 0.04,
         "weights": {
-          "swing_clearance": -6.0,
+          "swing_clearance": -8.0,
           "foot_collision": 0.0,
           "obstacle_clearance": 0.0
         }
@@ -235,7 +235,7 @@
         "enabled": true,
         "weights": {
           "foothold": -2.5,
-          "edge": 0.0
+          "edge": -0.1
         }
       },
       "support": {

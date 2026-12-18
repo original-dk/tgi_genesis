@@ -205,6 +205,72 @@ def test_adapter_speed_envelope_and_amp_transfer():
     torch.testing.assert_close(cmd_state[:, 0], torch.tensor([1.6, 1.8]))
 
 
+def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
+    mdp = make_mdp(False)
+    # Board center at x=1.60 (h=0.06, width=0.04 -> 1.58..1.62); sole spans [-0.10, +0.10].
+    # x=0.0: flat; x=1.49: toe 1 row on rim (center on flat); x=1.60: dead center on board.
+    state, ctx, c, command = trajectory(mdp, [0.0, 1.49, 1.60])
+    c[:, 0] = 1.0
+    reward, _, _, metrics = mdp.plank_rewards.compute(
+        mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
+    )
+    assert metrics["raw/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
+    assert metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
+    # 1-row rim step receives full span penalty matching dead-center step (no 9x dilution).
+    torch.testing.assert_close(metrics["raw/foothold"][1], metrics["raw/foothold"][2], atol=1e-4, rtol=1e-4)
+    assert metrics["raw/foothold"][1].item() > 0.9
+    assert metrics["reward/foothold"][1].item() < -2.0
+    reward.sum().backward()
+    assert ctx["fp"].grad[1, 0, 0] != 0.0
+
+    # Uniform wide raised plateau (z=0.15 everywhere): span == 0 -> strictly zero foothold penalty.
+    from tgi_genesis.heightmap import HeightMap
+
+    hm = HeightMap(torch.full((64, 64), 0.15), (-1.0, -1.0), 0.04)
+    hm.build_edge_field()
+    cfg = load_config(ROOT / "config_amp_plank.json")
+    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), G1_JOINT_NAMES, "cpu")
+    plateau_mdp = MDP(
+        kin,
+        TerrainFeatures(hm, "cpu"),
+        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
+        G1_JOINT_NAMES,
+        *kin.soft_joint_limits(0.9),
+        torch.full((NUM_JOINTS,), ACTION_SCALE),
+        RewardConfig(**cfg.reward),
+    )
+    st, cx, ct, cmd = trajectory(plateau_mdp, [0.0])
+    ct[:, 0] = 1.0
+    _, _, _, p_metrics = plateau_mdp.plank_rewards.compute(
+        plateau_mdp, st, cx, ct, ct, torch.zeros_like(ct), cmd, torch.zeros(1, 2), 0.02
+    )
+    assert p_metrics["raw/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
+    assert p_metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
+
+
+def test_edge_triggers_ungated_on_approach_and_is_zero_in_air_or_flat():
+    mdp = make_mdp(False)
+    # Board at x=1.60 (hm_res=0.04 -> edge=1 at 1.56, 1.60, 1.64; ramp out to 1.52..1.68).
+    # x=0.0: flat stance; x=1.45: pre-board stance (toe at 1.55 in edge band, land==0);
+    # x=1.45 airborne: swing foot over edge band.
+    state, ctx, c, command = trajectory(mdp, [0.0, 1.45, 1.45])
+    c[0, 0] = 1.0
+    c[1, 0] = 1.0
+    c[2, 0] = 0.0
+    reward, _, _, metrics = mdp.plank_rewards.compute(
+        mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
+    )
+    assert metrics["reward/edge"][0].item() == 0.0
+    assert metrics["gate/land"][1].item() == 0.0
+    # Fires on pre-board approach even though land gate is 0, and stays 0 when airborne.
+    assert metrics["raw/edge"][1].item() > 0.0
+    assert metrics["reward/edge"][1].item() < 0.0
+    assert metrics["reward/edge"][2].item() == 0.0
+    metrics["reward/edge"][1].backward()
+    # Gradient pushes the approach foot away from the board (-x).
+    assert ctx["fp"].grad[1, 0, 0].item() < 0.0
+
+
 def test_grouped_base_matches_milestone_coefficients():
     flat = load_config(ROOT / "config_amp.json")
     mixed = load_config(ROOT / "config_amp_plank.json")

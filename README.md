@@ -1,5 +1,47 @@
 # TGI Genesis
 
+## v0.5.4.19 薄板跨板核心五项奖励定型与防踩沿/防绊脚/防板根增强
+
+平地基线仍使用 `config_amp.json`。本轮基于 `v0.5.4.18`（`FootColumnField` 130 维竖直立面特征 + `PlankRewards` 地形适配封装）进一步收敛薄板跨板的**五项核心可微奖励**，针对 60k 评估暴露的“低矮板碰撞无摔倒后果、起跨支撑脚顶板根、`11×5` 网格单排踩沿被稀释 9 倍、缺少板边抗漂移缓冲”四个根因做精准修复，全部变更封装在 [plank_rewards.py](src/tgi_genesis/plank_rewards.py) 与 [config_amp_plank.json](config_amp_plank.json) 内，不污染平地主干。
+
+默认输出到 `runs/v0.5.4.19-amp-plank-rim-guard`（`iterations = 60000`）：
+
+```bash
+# 从原始 40k 平地里程碑续训（自动扩展 WM 并先跑 300 轮 WM 适应）：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/amp-policy-symmetry/last.pt
+
+# 或基于 v0.5.4.18 60k 权重继续精调（需调大 --iterations）：
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.18-amp-plank-wm-columns/last.pt --iterations 70000
+```
+
+相对 v0.5.4.18 的改动：
+
+- **物理板高上限**：`terrain.hurdle_max_h` 由 `0.08` 提升至 **`0.12 m`**，让低抬脚撞板与踩沿在 `FootColumnField` 世界模型里产生真实的失稳/摔倒物理代价。
+- **摆动净空护栏**：`cross.swing.weights.swing_clearance` 由 `-6.0` 调整至 **`-8.0`**（保持 `margin = 0.04 m`），补足 1.2–2.0 m/s 高速蹭顶痛感，抬够高仍严格为 0。
+- **起跨防顶板根**：`cross.approach.weights.stance_riser` 由 `-0.08` 调整至 **`-0.30`**（保持窄 `margin = 0.06 m`），压制起跨支撑脚顶进板根导致离地钩板。
+- **堵死 `foothold` 单排踩沿 9 倍漏洞**：在 `foothold` 中并入脚底峰谷高差 `span = surface.amax(-1) - surface.amin(-1)`（`torch.maximum(unsupported, rim) - base_sigmoid`，权重保持 **`-2.5`**），单排脚尖/脚跟踩沿与踩正中同等满额扣分，且纯平地与未来宽台阶仍严格为 0。
+- **无门控 `r_edge` 轻缓冲**：取消 `edge` 原先挂在 `land` 门控下的前侧盲区，改为进入禁区直接触发（平地恒为 0，板前板后全向对称生效），权重设为 **`-0.10`**，提供抗 `XY_DRIFT = ±5 cm` 落脚缓冲。
+
+### 跨板地形核心维护表（五项奖励职责、BPTT 梯度方向与 WM 链路）
+
+后续薄板及扩展地形的调参维护均围绕下面这五项正交奖励展开：
+
+| 奖励项 | BPTT 拿到的直接梯度方向 | 专治问题 |
+| --- | --- | --- |
+| `swing_clearance` | 向上（`+z`）拉高摆动脚 | 绊脚 / 蹭顶 |
+| `stance_riser` | 向后（`-x`）拉离板前立面（平方递增） | 起跨脚顶板根 |
+| `foothold(span)` | 水平推离板面（重罚硬红线，平地零税） | 踩板正中 + 踩沿 |
+| `r_edge`（无门控） | 水平推离 ±4~8 cm 禁区（轻缓冲带） | 抗 `±5 cm` 漂移贴边落地 |
+| `touchdown_velocity` | 减小触地前向下速度 `-vz` | 跨板后下跳重摔 |
+
+| 奖励项 | WM 想象里的实际输入来源 | 梯度链路 |
+| --- | --- | --- |
+| `swing_clearance` | WM 预测状态 → 可微 FK 得到 `fp, rot` → 算 `sole.amin(-1)` | `sole_z` → FK → WM → Policy（`+z` 抬脚） |
+| `stance_riser` | WM 预测状态 → 可微 FK 得到 `fp_xy, yaw` + WM 预测 `contact`（99.1% 准确率） | `RiserClearance._gap` → `xy, yaw` → FK → WM → Policy（`-x` 离板根） |
+| `foothold(span)` | WM 预测状态 → 可微 FK 得到 `xy` → 双线性高度直通估计 `surface` + WM `contact` | `hm.query(xy)` 双线性斜坡 → `xy` → FK → WM → Policy（水平推离板面） |
+| `r_edge`（无门控） | WM 预测状态 → 可微 FK 得到 `xy` → 双线性查询 `hm.query_edge(xy)` + WM `contact` | `query_edge(xy)` 斜坡 → `xy` → FK → WM → Policy（水平推离禁区） |
+| `touchdown_velocity` | WM 预测状态 → 可微雅可比 `foot_vel_fn` 得到上一帧 `pre_vz` + WM `contact` 跳变 | `pre_vz` → 速度雅可比 → WM → Policy（减小砸地速度） |
+
 ## v0.5.4.18 轻量世界模型接入 FootColumnField 竖直立面特征
 
 平地基线仍使用 `config_amp.json`。本轮将 [foot_columns.py](src/tgi_genesis/foot_columns.py) 的 3D 足底柱体、独立竖直立面（`wall_phi` / `wall_n`）及 2.5 cm 加密支撑间隙（共 130 维归一化特征）作为可插拔地形适配层接入轻量 `WorldModel(512×3)`，补齐纯 MLP 世界模型在 4 cm 薄板前缘的竖直碰撞盲区，并保持对 40k 平地里程碑和 53k `v0.5.4.17` 权重的零初始化平滑兼容（加载旧权重时自动右填零扩展第一层并触发 300 轮 WM 适应期）。

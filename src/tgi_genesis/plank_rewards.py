@@ -279,13 +279,15 @@ class PlankRewards:
 
         relative = surface - surface[..., g.shape[0] // 2, None]
         unsupported = torch.sigmoid((relative.abs() - self.foothold_step_dz) / self.foothold_step_temp).mean(-1)
+        span = surface.amax(-1) - surface.amin(-1)
+        rim = torch.sigmoid((span - self.foothold_step_dz) / self.foothold_step_temp)
         gaps = sole - surface
         flatness = (
             (gaps - gaps.mean(-1, keepdim=True)).clamp(-self.flatness_clip, self.flatness_clip).square().mean(-1)
         )
         base_sigmoid = torch.sigmoid(surface.new_tensor(-self.foothold_step_dz / self.foothold_step_temp))
         land_terms = {
-            "foothold": stance * (unsupported - base_sigmoid),
+            "foothold": stance * (torch.maximum(unsupported, rim) - base_sigmoid),
             "edge": stance * hm.query_edge(xy).mean(-1),
             "foot_flatness": torch.minimum(stance, previous.detach()) * flatness,
             "touchdown_velocity": touchdown_velocity(
@@ -293,8 +295,14 @@ class PlankRewards:
             ),
         }
         weighted = {k: v * self.weights[k] * cross * self.cross_scale for k, v in cross_terms.items()}
+        # ``edge`` is geometrically self-gated (identically 0 outside the edge band),
+        # so it triggers directly upon entering the forbidden zone rather than behind ``land``.
+        ungated_land = {"edge"}
         weighted.update(
-            {k: (v * land).sum(-1) * self.weights[k] * self.land_scale for k, v in land_terms.items()}
+            {
+                k: (v if k in ungated_land else v * land).sum(-1) * self.weights[k] * self.land_scale
+                for k, v in land_terms.items()
+            }
         )
         raw = {**cross_terms, **{k: v.sum(-1) for k, v in land_terms.items()}}
         metrics = {f"raw/{k}": v for k, v in raw.items()}
