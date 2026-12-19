@@ -87,6 +87,9 @@ class TrainingUpdates:
         self.plank_vx = float(config.terrain.get("plank_vx", 1.0))
         self.wm = world_model
         self.impulse = config.world_model.get("type") == "impulse"
+        self.collect_plank_forces = mdp.plank_rewards is not None and mdp.plank_rewards.requires_forces
+        if self.collect_plank_forces and not self.impulse:
+            raise ValueError("Enabled land.impact requires world_model.type='impulse'")
         if self.impulse:
             self.force_stats = torch.zeros(4, device=config.device)
         self.pi = policy
@@ -291,7 +294,7 @@ class TrainingUpdates:
         """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
         s_list, tf_list, fp_list, hb_list = [], [], [], []
         c_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], []
-        turn_list, rot_list = [], []
+        turn_list, rot_list, force_list = [], [], []
         sym_obs, sym_extra = [], []
         for step in range(self.imag_unroll):
             if sym_indices is not None:
@@ -302,7 +305,7 @@ class TrainingUpdates:
             cs_list.append(cmd)
             action_isaac = self.pi(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
-            state, logits, _ = self._wm_step(
+            state, logits, forces = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(action_mj),
                 self.mdp.joint_target(a_prev),
@@ -311,6 +314,8 @@ class TrainingUpdates:
             ctx = self.mdp.context_pose(state)
             if self.mdp.plank_rewards is not None:
                 rot_list.append(ctx["rot"])
+            if self.collect_plank_forces:
+                force_list.append(forces)
             if self.mdp.cfg.w_turn_progress:
                 # Pair the resulting foot poses with the command that produced this action.
                 turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd))
@@ -356,6 +361,7 @@ class TrainingUpdates:
             torch.stack(cn_list, dim=0),
             torch.stack(turn_list) if turn_list else None,
             torch.stack(rot_list) if rot_list else None,
+            torch.stack(force_list) if force_list else None,
             (torch.cat(sym_obs), torch.cat(sym_extra)) if sym_obs else None,
         )
 
@@ -416,7 +422,7 @@ class TrainingUpdates:
         s_chunks = [[] for _ in range(6)]
         tf_chunks, fp_chunks, hb_chunks = [], [], []
         c_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], []
-        turn_chunks, rot_chunks = [], []
+        turn_chunks, rot_chunks, force_chunks = [], [], []
         self.timer.record("pi_setup")
 
         n_chunks = horizon // self.imag_unroll
@@ -448,6 +454,7 @@ class TrainingUpdates:
                 cn_st,
                 turn_st,
                 rot_st,
+                force_st,
                 sym_st,
             ) = self.imagine_chunk(
                 state, tf, aux, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm,
@@ -468,6 +475,8 @@ class TrainingUpdates:
             cn_chunks.append(cn_st)
             if rot_st is not None:
                 rot_chunks.append(rot_st)
+            if force_st is not None:
+                force_chunks.append(force_st)
             if turn_st is not None:
                 turn_chunks.append(turn_st)
         self.timer.record("pi_rollout")
@@ -501,6 +510,8 @@ class TrainingUpdates:
             pre_vz = torch.cat((self.foot_vel_fn(*state0)[..., 2], fv_all[:-batch_size, :, 2]))
             previous = torch.cat((c0, c_h[:-1].flatten(0, 1)))
             ctx_all["rot"] = torch.cat(rot_chunks).flatten(0, 1)
+            if force_chunks:
+                ctx_all["foot_forces"] = torch.cat(force_chunks).flatten(0, 1)
             terrain_r, terrain_gate, _, _ = self.mdp.plank_rewards.compute(
                 self.mdp, s_all, ctx_all, c_h.flatten(0, 1), previous, pre_vz, cmd_all, start["recovery"], self.dt
             )

@@ -266,6 +266,8 @@ class Trainer:
             if self.mixed:
                 transition["recovery"] = self.recovery
                 transition["c0"] = self.previous_contact
+                if self.mdp.plank_rewards.requires_forces:
+                    ctx1["foot_forces"] = transition["f1"]
                 pre_vz = self.mdp.kin.foot_velocities(*s0)[..., 2]
                 terrain_r, terrain_gate, recovery, metrics = self.mdp.plank_rewards.compute(
                     self.mdp, s1, ctx1, transition["c1"], self.previous_contact, pre_vz,

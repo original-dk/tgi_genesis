@@ -12,7 +12,7 @@ import math
 import torch
 
 from .heightmap import RiserClearance
-from .rotations import yaw_mat
+from .rotations import mv3, yaw_mat
 
 VALID_TRANSFER_MODES = ("track_lin", "track_lin_xy", "none")
 
@@ -93,6 +93,12 @@ class PlankRewards:
         self.foothold_step_dz = float(self.land["placement"].get("step_dz", 0.03))
         self.foothold_step_temp = float(self.land["placement"].get("step_temp", 0.01))
         self.flatness_clip = float(self.land["support"].get("clip", 0.05))
+        self.overspeed_margin = float(self.cross.get("motion", {}).get("overspeed_margin", 0.1))
+        self.impact_n = float(self.land.get("impact", {}).get("threshold_n", 360.0))
+        if not math.isfinite(self.overspeed_margin) or self.overspeed_margin < 0:
+            raise ValueError("cross.motion.overspeed_margin must be finite and nonnegative")
+        if not math.isfinite(self.impact_n) or self.impact_n <= 0:
+            raise ValueError("land.impact.threshold_n must be finite and positive")
         self.riser = RiserClearance(self.terrain.hm, 0.10, 0.04, self.margin)
         self.weights = {
             "stance_riser": 0.0,
@@ -100,6 +106,8 @@ class PlankRewards:
             "gait_flight": 0.0,
             "foot_collision": 0.0,
             "obstacle_clearance": 0.0,
+            "lin_z": 0.0,
+            "overspeed": 0.0,
             "torso_upright": 0.0,
             "torso_roll": 0.0,
             "torso_roll_rate": 0.0,
@@ -107,15 +115,20 @@ class PlankRewards:
             "edge": 0.0,
             "foot_flatness": 0.0,
             "touchdown_velocity": 0.0,
+            "impact": 0.0,
         }
         for group, sections in (
-            (self.cross, ("approach", "swing", "posture")),
-            (self.land, ("placement", "support", "touchdown")),
+            (self.cross, ("approach", "swing", "posture", "motion")),
+            (self.land, ("placement", "support", "touchdown", "impact")),
         ):
             for section in sections:
+                # Older plank checkpoints predate the optional m05 terms.
+                if section not in group and section in ("motion", "impact"):
+                    continue
                 spec = group[section]
                 for key, weight in spec["weights"].items():
                     self.weights[key] = weight if spec["enabled"] else 0.0
+        self.requires_forces = self.land_scale != 0 and self.weights["impact"] != 0
 
     @staticmethod
     def clamp_command_state(cmd_state: torch.Tensor, is_plank: torch.Tensor, max_vx: float) -> torch.Tensor:
@@ -206,6 +219,21 @@ class PlankRewards:
         )
         return (speed > self.moving_cmd_threshold) * contact.detach() * torch.relu(1 - gap / self.margin).square()
 
+    def motion_penalties(self, state, cmd_speed):
+        """m05 base-frame motion costs, before applying the approach/recovery gate."""
+        velocity = mv3(state[1].transpose(-1, -2), state[2])
+        speed = torch.sqrt(velocity[:, :2].square().sum(-1) + 1e-6)
+        return {
+            "lin_z": velocity[:, 2].square(),
+            "overspeed": torch.relu(speed - cmd_speed.squeeze(-1) - self.overspeed_margin).square(),
+        }
+
+    def impact_penalty(self, forces):
+        """Per-foot excess in units of 100 N. Keep gradients through the WM's 3D force."""
+        if forces is None:
+            raise ValueError("Enabled land.impact requires 3D foot forces from ImpulseWorldModel")
+        return torch.relu(forces.norm(dim=-1) - self.impact_n) / 100.0
+
     def compute(self, mdp, state, ctx, contact, previous, pre_vz, command, initial, dt):
         """Inputs flattened (time * batch, ...), except initial recovery (batch, 2)."""
         terrain, hm = self.terrain, self.terrain.hm
@@ -224,7 +252,7 @@ class PlankRewards:
         with torch.no_grad():
             pts, _, _ = mdp._corridor_points(state, ctx, None, command)
             ahead = hm.query_nearest(pts).amax(-1)
-            distance = torch.where(ahead > self.obstacle_height, self.dist, 1.0).amin(-1)
+            distance = torch.where(ahead > self.obstacle_height, self.dist, torch.inf).amin(-1)
             under = nodes.amax(-1)
             overlap = under > self.obstacle_height
             trace = recovery_trace(
@@ -238,6 +266,8 @@ class PlankRewards:
             )
             near = torch.maximum(near, crossing)
             cross = torch.maximum(near, land).amax(-1)
+            # Either foot crossing can transfer load to the other. Exclude distant approach.
+            impact_gate = torch.maximum(crossing, land).amax(-1)
             reduction = near * (1 - self.approach_amp)
             reduction += crossing * (self.approach_amp - self.cross_amp)
             amp = 1 - torch.maximum(reduction, land * (1 - self.recovery_amp)).amax(-1)
@@ -281,6 +311,7 @@ class PlankRewards:
             "torso_upright": torch.exp(-gravity.square().sum(-1) / posture["upright_std"] ** 2) - 1,
             "torso_roll": roll.square(),
             "torso_roll_rate": roll_rate.square(),
+            **self.motion_penalties(state, cmd_speed),
         }
 
         relative = surface - surface[..., g.shape[0] // 2, None]
@@ -299,24 +330,26 @@ class PlankRewards:
             "touchdown_velocity": touchdown_velocity(
                 contact, previous, pre_vz, self.land["touchdown"]["safe_vz"]
             ),
+            "impact": (
+                self.impact_penalty(ctx.get("foot_forces")) if self.requires_forces else torch.zeros_like(stance)
+            ),
         }
         weighted = {k: v * self.weights[k] * cross * self.cross_scale for k, v in cross_terms.items()}
         # ``foothold`` and ``edge`` are geometrically self-gated (identically 0 on flat ground
         # and wide uniform surfaces), so they trigger directly on positive/negative step edges
         # without being masked by ``land``.
-        ungated_land = {"foothold", "edge"}
-        weighted.update(
-            {
-                k: (v if k in ungated_land else v * land).sum(-1) * self.weights[k] * self.land_scale
-                for k, v in land_terms.items()
-            }
-        )
+        land_gates = {"foot_flatness": land, "touchdown_velocity": land, "impact": impact_gate[:, None]}
+        for key, value in land_terms.items():
+            gated = value * land_gates[key] if key in land_gates else value
+            weighted[key] = gated.sum(-1) * self.weights[key] * self.land_scale
         raw = {**cross_terms, **{k: v.sum(-1) for k, v in land_terms.items()}}
         metrics = {f"raw/{k}": v for k, v in raw.items()}
         metrics.update({f"reward/{k}": v for k, v in weighted.items()})
         metrics["reward/cross"] = sum(weighted[k] for k in cross_terms)
         metrics["reward/land"] = sum(weighted[k] for k in land_terms)
-        metrics.update({"gate/cross": cross, "gate/land": land.amax(-1), "gate/amp": amp})
+        metrics.update(
+            {"gate/cross": cross, "gate/impact": impact_gate, "gate/land": land.amax(-1), "gate/amp": amp}
+        )
         in_cross_flight = (cross > 0.1) & (flight.detach() > 0.5) & moving.squeeze(-1)
         metrics["monitor/cross_flight_rate"] = in_cross_flight.float()
         metrics["monitor/cross_walk_flight_rate"] = (in_cross_flight & (cmd_speed.squeeze(-1) < 1.0)).float()

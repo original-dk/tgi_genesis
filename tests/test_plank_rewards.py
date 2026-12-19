@@ -48,8 +48,12 @@ def test_plank_monitor_filters_walks_and_captures_intermediate_spikes():
     assert metrics["flat_walk_clearance_p95_mm"] == pytest.approx(60)
 
 
-def make_mdp(disable=False):
+def make_mdp(disable=False, *, legacy=False):
     cfg = load_config(ROOT / "config_amp_plank.json")
+    if legacy:
+        cfg.reward["cross"].pop("motion")
+        cfg.reward["land"].pop("impact")
+        cfg.reward["cross"]["swing"]["weights"]["gait_flight"] = -1.0
     if disable:
         cfg.reward["cross"]["enabled"] = False
         cfg.reward["land"]["enabled"] = False
@@ -70,12 +74,14 @@ def trajectory(mdp, positions):
     base = torch.zeros(n, 3)
     rot = torch.eye(3).expand(n, 3, 3)
     q = mdp.default_q.expand(n, -1)
-    state = base, rot, base, base, q, torch.zeros_like(q)
+    state = base, rot, torch.zeros_like(base), torch.zeros_like(base), q, torch.zeros_like(q)
     foot = torch.zeros(n, 2, 3)
     foot[:, 0, 0] = torch.tensor(positions)
     foot[..., 2] = 0.02
     foot.requires_grad_()
     ctx = {"fp": foot, "rot": rot[:, None].expand(n, 3, 3, 3), "fv": torch.ones_like(foot)}
+    if mdp.plank_rewards.requires_forces:
+        ctx["foot_forces"] = torch.zeros_like(foot)
     contact = torch.zeros(n, 2)
     command = torch.tensor([[0.6, 0.0, 0.0]]).expand(n, 3)
     return state, ctx, contact, command
@@ -109,6 +115,73 @@ def test_touchdown_penalizes_fast_descent_only_at_contact_onset():
     assert c.grad is None and vz.grad[0] < 0 and not vz.grad[1:].any()
 
 
+def test_motion_and_impact_gates_and_gradients():
+    mdp = make_mdp()
+    # Flat, approach, close, overlap, recovery, then flat again.
+    state, ctx, c, cmd = trajectory(mdp, [0.0, 1.08, 1.36, 1.60] + [2.0] * 16)
+    vel = torch.tensor([[0.9, 0.0, -0.5]] * len(c), requires_grad=True)
+    state = (*state[:2], vel, *state[3:])
+    # Both feet contribute, including the opposite foot during the leading foot's recovery.
+    forces = torch.tensor([[[300.0, 0, 400.0], [0, 0, 460.0]]] * len(c), requires_grad=True)
+    ctx["foot_forces"] = forces
+    _, _, _, m = mdp.plank_rewards.compute(mdp, state, ctx, c, c, c, cmd, torch.zeros(1, 2), 0.02)
+    cross, impact = m["gate/cross"], m["gate/impact"]
+    assert not cross.requires_grad and not impact.requires_grad
+    assert 0 < cross[1] < 1 and impact[1] == 0
+    assert cross[2] == 1 and 0 < impact[2] < 1
+    assert cross[3] == impact[3] == 1
+    assert cross[4] == impact[4] and impact[4].item() == pytest.approx(14 / 15)
+    for key in ("lin_z", "overspeed", "impact"):
+        assert m[f"reward/{key}"][0] == m[f"reward/{key}"][-1] == 0
+    torch.testing.assert_close(m["reward/lin_z"], -0.125 * cross)
+    torch.testing.assert_close(m["reward/overspeed"], -0.16 * cross)
+    torch.testing.assert_close(m["reward/impact"], -2.4 * impact)
+    (m["reward/lin_z"] + m["reward/overspeed"] + m["reward/impact"]).sum().backward()
+    assert not vel.grad[0].any() and not forces.grad[:2].any()
+    assert vel.grad[1, 0] < 0 and vel.grad[1, 2] > 0
+    assert forces.grad[3, 0, 0] < 0 and forces.grad[4, 1, 2] < 0
+    assert ctx["fp"].grad is None
+
+
+def test_m05_body_frame_tolerance_and_impact_threshold():
+    pr = make_mdp().plank_rewards
+    # Pitch the base 90 degrees. World z is now horizontal in the base frame.
+    rot = torch.tensor([[[0.0, 0, 1], [0, 1, 0], [-1, 0, 0]]])
+    costs = pr.motion_penalties((None, rot, torch.tensor([[0.5, 0, 0.65]])), torch.tensor([[0.6]]))
+    assert costs["lin_z"].item() == pytest.approx(0.25)
+    assert costs["overspeed"].item() == 0
+    f = torch.tensor([[[0.0, 0, 360], [0, 0, 0]]], requires_grad=True)
+    cost = pr.impact_penalty(f)
+    assert not cost.any()
+    cost.sum().backward()
+    assert not f.grad.any()
+    with pytest.raises(ValueError, match="foot forces"):
+        pr.impact_penalty(None)
+
+
+def test_plank_costs_match_stepwise_and_batched_rollouts_without_leaking_to_flat_env():
+    mdp = make_mdp()
+    state, ctx, c, cmd = trajectory(mdp, [1.60, 0.0, 1.95, 0.0, 2.0, 0.0])
+    state[2][:] = torch.tensor([1.0, 0.0, 0.4])
+    ctx["foot_forces"][..., 2] = 500.0
+    initial = torch.zeros(2, 2)
+    batched, _, _, metrics = mdp.plank_rewards.compute(mdp, state, ctx, c, c, c, cmd, initial, 0.02)
+    torch.testing.assert_close(batched, 0.02 * (metrics["reward/cross"] + metrics["reward/land"]))
+    stepwise = []
+    for i in range(0, len(c), 2):
+        sl = slice(i, i + 2)
+        reward, _, initial, _ = mdp.plank_rewards.compute(
+            mdp, tuple(x[sl] for x in state), {k: v[sl] for k, v in ctx.items()},
+            c[sl], c[sl], c[sl], cmd[sl], initial, 0.02,
+        )
+        stepwise.append(reward)
+    torch.testing.assert_close(torch.cat(stepwise), batched)
+    for key in ("lin_z", "overspeed", "impact"):
+        assert (metrics[f"raw/{key}"] > 0).all()
+        assert (metrics[f"reward/{key}"][::2] < 0).all()
+        assert not metrics[f"reward/{key}"][1::2].any()
+
+
 @pytest.mark.parametrize("disable", [False, True])
 def test_local_gates_and_gradients(disable):
     mdp = make_mdp(disable)
@@ -135,10 +208,8 @@ def test_local_gates_and_gradients(disable):
     assert metrics["reward/swing_clearance"][1] < 0
     assert metrics["reward/swing_clearance"][2] < metrics["reward/swing_clearance"][1]
     assert metrics["reward/swing_clearance"][3] == 0
-    # gait_flight fires during double-flight over the board (steps 1..2) and is zero on stance or flat ground.
-    assert metrics["reward/gait_flight"][0] == 0
-    assert metrics["reward/gait_flight"][2] < 0
-    assert metrics["reward/gait_flight"][3] == 0
+    assert metrics["raw/gait_flight"][2] > 0
+    assert not metrics["reward/gait_flight"].any()
     # Disabled legacy terms contribute zero under default clean config.
     assert metrics["reward/touchdown_velocity"].abs().max() == 0
     assert metrics["reward/stance_riser"].abs().max() == 0
@@ -275,7 +346,7 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
 
 
 def test_gait_flight_penalizes_double_flight_up_to_2mps_and_is_zero_on_single_support():
-    mdp = make_mdp(False)
+    mdp = make_mdp(legacy=True)
     # x=0.0: flat double-flight; x=1.575: crossing double-flight at 0.4 and 1.8 m/s;
     # x=1.575: single support (c=[0, 1]); x=1.575: standing (cmd=0).
     state, ctx, c, _ = trajectory(mdp, [0.0, 1.575, 1.575, 1.575, 1.575])
@@ -315,7 +386,7 @@ def test_edge_triggers_ungated_on_approach_and_is_zero_in_air_or_flat():
     c[0, 0] = 1.0
     c[1, 0] = 1.0
     c[2, 0] = 0.0
-    reward, _, _, metrics = mdp.plank_rewards.compute(
+    _, _, _, metrics = mdp.plank_rewards.compute(
         mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
     )
     assert metrics["reward/edge"][0].item() == 0.0
@@ -337,3 +408,15 @@ def test_grouped_base_matches_milestone_coefficients():
     assert mixed.amp_prior == flat.amp_prior
     assert mixed.reward["base_scale"] == 1 - flat.amp_prior["lerp"]
     assert mixed.log_dir != flat.log_dir
+
+
+def test_impulse_plank_resume_from_flat_h48(tmp_path):
+    flat = load_config(ROOT / "config_amp_impulse.json")
+    saved = tmp_path / "flat.pt"
+    torch.save({"config": vars(flat)}, saved)
+    cfg = load_config(ROOT / "config_amp_plank.json", resume=str(saved))
+    assert cfg.world_model == flat.world_model
+    assert cfg.policy == flat.policy and cfg.policy["horizon"] == 48
+    assert cfg.terrain["thin_plank_only"] and cfg.terrain["adapt_iters"] == 300
+    assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
+    assert Path(cfg.log_dir).name == "v0.5.4.24-impulse-plank"

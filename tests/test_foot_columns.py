@@ -1,5 +1,6 @@
 """Foot geometry and lightweight model checks independent of a trained policy or external datasets."""
 
+import json
 import math
 from pathlib import Path
 
@@ -21,7 +22,15 @@ def test_flat_checkpoint_preserves_architecture_and_accepts_planks(tmp_path):
     old["policy"]["horizon"] = 16  # The experiment must override a conflicting saved horizon.
     saved = tmp_path / "legacy.pt"
     torch.save({"config": old}, saved)
-    resumed = load_config(path.with_name("config_amp_plank.json"), resume=str(saved))
+    # Recreate the legacy .22 column model experiment from the current plank template.
+    legacy = json.loads(path.with_name("config_amp_plank.json").read_text(encoding="utf-8"))
+    legacy["world_model"] = dict(load_config(path).world_model, use_foot_column_contact=True)
+    legacy["reward"]["land"].pop("impact")
+    legacy["reward"]["cross"].pop("motion")
+    legacy["log_dir"] = "runs/v0.5.4.22-amp-plank-gait-guard"
+    template = tmp_path / "legacy.json"
+    template.write_text(json.dumps(legacy), encoding="utf-8")
+    resumed = load_config(template, resume=str(saved))
     assert resumed.terrain["thin_plank_only"] and resumed.policy["horizon"] == 48
     assert resumed.terrain["adapt_iters"] == 300 and resumed.world_model["window"] == 8
     assert Path(resumed.log_dir).name == "v0.5.4.22-amp-plank-gait-guard"

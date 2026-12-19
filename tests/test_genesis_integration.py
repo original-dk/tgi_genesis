@@ -14,8 +14,14 @@ from tgi_genesis.sim_genesis import GenesisLocoSim
 from tgi_genesis.trainer import Trainer
 
 
-def test_real_genesis_tgi_sim_and_training_step(tmp_path):
+@pytest.mark.parametrize("impulse", [True, False])
+def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
     cfg = load_config(Path(__file__).resolve().parents[1] / "config_amp_plank.json")
+    if not impulse:
+        cfg.world_model = load_config(Path(__file__).resolve().parents[1] / "config_amp.json").world_model
+        cfg.world_model["use_foot_column_contact"] = True
+        cfg.reward["land"].pop("impact")
+        cfg.reward["cross"].pop("motion")
     cfg.device = "cpu"
     cfg.num_threads = 2
     cfg.log_dir = str(tmp_path / "genesis_run")
@@ -43,7 +49,10 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path):
         assert isinstance(trainer.sim, GenesisLocoSim)
         assert trainer.sim.has_terrain and trainer.sim.terrain_grid.phys_res == 0.02
         assert trainer.mixed and not trainer.mdp.terrain.hm.is_flat
-        assert trainer.mdp.columns is not None and trainer.world_model.column_dim == 130
+        if impulse:
+            assert trainer.mdp.columns is None and trainer.updates.collect_plank_forces
+        else:
+            assert trainer.mdp.columns is not None and trainer.world_model.column_dim == 130
         assert (trainer.sim.state()[0][:, :2] - trainer.sim.env_origins[:, :2]).abs().max() <= 0.31
         # Step a few times and verify finite state and contact force tensor shapes
         tr = trainer.sim.step(torch.zeros(cfg.num_envs, 29))

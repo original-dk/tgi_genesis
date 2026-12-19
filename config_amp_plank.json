@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.22-amp-plank-gait-guard",
+  "log_dir": "runs/v0.5.4.24-impulse-plank",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -83,16 +83,17 @@
     "heading_k": 1.0
   },
   "world_model": {
-    "use_foot_column_contact": true,
+    "type": "impulse",
     "hidden": [
-      512,
-      512,
-      512
+      1024,
+      1024,
+      1024
     ],
     "window": 8,
     "batches": 3,
     "batch_size": 2048,
     "contact_weight": 0.5,
+    "force_weight": 0.5,
     "lr": 0.0004,
     "muon_min_dim": 1,
     "muon_lr_mult": 1.0,
@@ -213,9 +214,17 @@
         "margin": 0.04,
         "weights": {
           "swing_clearance": -8.0,
-          "gait_flight": -1.0,
+          "gait_flight": 0.0,
           "foot_collision": 0.0,
           "obstacle_clearance": 0.0
+        }
+      },
+      "motion": {
+        "enabled": true,
+        "overspeed_margin": 0.1,
+        "weights": {
+          "lin_z": -0.5,
+          "overspeed": -4.0
         }
       },
       "posture": {
@@ -243,6 +252,13 @@
         "enabled": false,
         "weights": {
           "foot_flatness": -40.0
+        }
+      },
+      "impact": {
+        "enabled": true,
+        "threshold_n": 360.0,
+        "weights": {
+          "impact": -1.0
         }
       },
       "touchdown": {

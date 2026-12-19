@@ -1,5 +1,29 @@
 # TGI Genesis
 
+## v0.5.4.24 薄板训练（Impulse H48）
+
+薄板训练沿用 [config_amp_plank.json](config_amp_plank.json)。当前配置使用与 .23 相同的 Impulse WM 和 H48 策略，从平地权重继续时先进行 300 轮地形适应，再恢复策略更新。默认目标为累计 60,000 轮，输出到 `runs/v0.5.4.24-impulse-plank`。
+
+```bash
+# 首次从 .23 平地权重转入薄板
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.23-impulse-flat-amp/last.pt
+
+# 中断后从 .24 继续
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.24-impulse-plank/last.pt
+```
+
+[plank_rewards.py](src/tgi_genesis/plank_rewards.py) 统一计算仿真与想象训练中的地形奖励。保留 `swing_clearance`、`foothold` 和 `edge`，关闭 `gait_flight` 和 `touchdown_velocity`。以下三项使用 m05 的初始系数，分别由 `reward.cross.motion` 和 `reward.land.impact` 控制。
+
+| 项目 | 初始权重 | 惩罚量 | 生效范围 |
+|---|---:|---|---|
+| `lin_z` | −0.5 | 基座坐标系竖直速度的平方 | 接近板子时从 60 cm 到 20 cm 逐渐开启 |
+| `overspeed` | −4.0 | 基座水平速率超出指令速率加 0.1 m/s 的部分取平方 | 同上 |
+| `impact` | −1.0 | 每只脚三轴合力超过 360 N 的部分除以 100 N，再对双脚求和 | 从 20 cm 到 4 cm 逐渐开启 |
+
+任一脚覆盖板面时三项全开。脚离开板面后保留 0.3 秒线性衰减，双脚取较强的门控。无板且恢复结束时三项贡献均为零。仿真使用控制帧内平均足力，策略梯度通过冻结的 Impulse WM 预测力反传。
+
+检查 `gate/cross`、`gate/impact` 和 `reward/lin_z`、`reward/overspeed`、`reward/impact`。`raw/*` 是门控前的量，平地上也可能非零。旧版 .22 及更早的轻量 WM 训练请使用对应分支的配置。
+
 ## v0.5.4.23 平地 AMP 对照实验
 
 使用 [config_amp_impulse.json](config_amp_impulse.json) 从零开始训练 40,000 轮，输出至 `runs/v0.5.4.23-impulse-flat-amp`。原有的 `config_amp.json` 和 `config_amp_plank.json` 保持独立。
