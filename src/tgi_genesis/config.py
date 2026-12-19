@@ -75,7 +75,7 @@ def load_config(
             "reward",
         )
         runtime_config = {name: values[name] for name in runtime_fields}
-        if values["terrain"].get("thin_plank_only"):
+        if values["reward"].get("cross"):
             # Keep trained widths and optimizer settings, but use the terrain update schedule.
             for section, keys in (
                 ("policy", ("horizon", "updates", "pg_event")),

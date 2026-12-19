@@ -427,12 +427,9 @@ class MDP:
         self.corr_l_unit = torch.tensor((-1.0, 0.0, 1.0), device=device)
         self._bootstrap_fh = torch.tensor(BOOTSTRAP_FOOTHOLDS, dtype=torch.float32, device=device).unsqueeze(0)
 
-        self.plank_rewards = PlankRewards(self, joint_names) if self.cfg.cross and not terrain.hm.is_flat else None
-        self.columns = (
-            FootColumnField(terrain.hm, terrain.foot_grid)
-            if use_foot_column_contact and not terrain.hm.is_flat
-            else None
-        )
+        # A plane can still run the full reward pipeline and the same WM as a plank run.
+        self.plank_rewards = PlankRewards(self, joint_names) if self.cfg.cross else None
+        self.columns = FootColumnField(terrain.hm, terrain.foot_grid) if use_foot_column_contact else None
         self.column_dim = self.columns.wm_feature_dim if self.columns is not None else 0
 
     def bootstrap_footholds(self, batch_size: int) -> torch.Tensor:

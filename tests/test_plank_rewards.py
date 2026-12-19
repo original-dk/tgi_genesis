@@ -427,6 +427,15 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
 
 
+def test_flat_control_only_changes_physics_and_log_dir():
+    plank = load_config(ROOT / "config_amp_plank.json")
+    flat = load_config(ROOT / "config_amp_flat_plank.json")
+    assert Path(flat.log_dir).name == "v0.5.4.27-flat-plank-rewards"
+    assert vars(flat) == dict(
+        vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
+    )
+
+
 def test_plank_config_rejects_old_adam_checkpoint(tmp_path):
     saved = tmp_path / "old.pt"
     torch.save({"config": vars(load_config(ROOT / "config_amp_impulse.json"))}, saved)

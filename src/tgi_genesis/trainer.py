@@ -141,8 +141,9 @@ class Trainer:
             self.amp_envs = None
 
         turn_window = reward_cfg.turn_progress_window if reward_cfg.w_turn_progress else 0
+        # Grouped rewards also drive replay, AMP filtering and timing on the flat control.
         self.mixed = self.mdp.plank_rewards is not None
-        if config.terrain.get("thin_plank_only") and not self.mixed:
+        if config.terrain.get("thin_plank_only") and (not self.mixed or hm.is_flat):
             raise ValueError("Mixed training requires grouped rewards and a non-flat terrain")
         self.buffer = ReplayBuffer(
             config.buffer_steps, config.num_envs, self.device, turn_window=turn_window, terrain=self.mixed,
@@ -668,7 +669,7 @@ class Trainer:
                 sgs.outcomes.copy_(state["sgs"]["outcomes"])
                 sgs.count.copy_(state["sgs"]["count"])
             self.adapt_until = int(state.get("adapt_until", 0))
-            if not state["config"]["terrain"].get("thin_plank_only"):
+            if not state["config"]["reward"].get("cross"):
                 self.adapt_until = self.iteration + int(self.config.terrain["adapt_iters"])
                 self.wm_ema = 0.0
                 self.mdp.plank_rewards.adapt_normalizers(self.mdp, self.world_model, self.critic)

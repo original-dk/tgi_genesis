@@ -76,6 +76,23 @@ def test_column_faces_and_signed_gradients(axis, sign):
     assert inside["phi"].item() == pytest.approx(0.002)
 
 
+def test_plane_columns_match_flat_region_and_extend_beyond_grid():
+    reference, _ = make_field()
+    plane = FootColumnField(HeightMap(torch.zeros(51, 51), (-1, -1), 0.04), reference.grid)
+    # Keep samples off cell seams, where the discrete search can pick either cell.
+    center = torch.tensor([[-0.703, 0.0, z] for z in (-0.01, 0.05, 0.16)], requires_grad=True)
+    rotation = torch.eye(3).expand(3, 3, 3)
+    expected = reference.geometry(center, rotation)
+    ref_grad, = torch.autograd.grad(expected["column_d"].sum(), center)
+    for offset in (0.0, 40.0):
+        actual = plane.geometry(center + torch.tensor([offset, 0.0, 0.0]), rotation)
+        for key in ("phi", "column_d", "column_n", "wall_phi", "wall_n"):
+            torch.testing.assert_close(actual[key], expected[key])
+        grad, = torch.autograd.grad(actual["column_d"].sum(), center)
+        assert not grad[:, :2].any()
+        torch.testing.assert_close(grad, ref_grad)
+
+
 def test_column_pitch_top_and_flat_ground():
     field, _ = make_field()
     center = torch.tensor([[-0.13, 0, 0.11], [-0.08, 0, 0.1], [-0.7, 0, 0.0]])

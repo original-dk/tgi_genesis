@@ -105,9 +105,20 @@ class FootColumnField:
 
     def geometry(self, center, rotation):
         points = center.unsqueeze(-2) + self.grid @ rotation[..., :, :2].transpose(-1, -2)
-        i, j = self.hm.nearest_indices(points[..., :2])
-        distance, normal = self._nearest(points, i, j)
-        wall_gap, wall_normal, wall_point = self._wall(points, center, i, j)
+        if self.hm.is_flat:
+            # The Genesis plane extends beyond the heightmap. Its nearest point is
+            # directly below each sample, with no exposed walls anywhere.
+            z = points[..., 2]
+            distance = z.clamp(-self.RANGE, self.RANGE)
+            normal = torch.zeros_like(points)
+            normal[..., 2] = z < self.RANGE
+            wall_gap = torch.full_like(center[..., 2], self.RANGE)
+            wall_normal = torch.zeros_like(center)
+            wall_point = center
+        else:
+            i, j = self.hm.nearest_indices(points[..., :2])
+            distance, normal = self._nearest(points, i, j)
+            wall_gap, wall_normal, wall_point = self._wall(points, center, i, j)
         # A toe crossing a tall board's footprint is not standing on its top.
         support = center.unsqueeze(-2) + self.support_grid @ rotation[..., :, :2].transpose(-1, -2)
         vertical = support[..., 2] - self.hm.query_nearest(support[..., :2])

@@ -1,5 +1,22 @@
 # TGI Genesis
 
+## v0.5.4.27 纯平地 AMP 对照实验（保留薄板奖励和原始门控）
+
+[config_amp_flat_plank.json](config_amp_flat_plank.json) 仅将 .26 的 `terrain.thin_plank_only` 改为 `false` 并更换输出目录。默认从零训练 60,000 轮，保留 8,192 个环境、Impulse、Muon、H32、FootColumn、奖励权重、AMP 数据集和更新时序。
+
+```bash
+# 从零训练
+python -m tgi_genesis.train --config config_amp_flat_plank.json
+
+# 仅在 .27 中断后使用
+python -m tgi_genesis.train --config config_amp_flat_plank.json --resume runs/v0.5.4.27-flat-plank-rewards/last.pt
+```
+
+Genesis 使用无限平面，感知与奖励读取全零高度图。没有薄板地块，SGS、地块越界截断和薄板停滞判定自然停用。FootColumn 在平面上直接计算有符号距离和法向，保留原有输入维度和侧壁输出。仿真与想象仍执行完整的薄板奖励、门控和 AMP 样本筛选。
+
+- **验证门控**　在 `metrics.jsonl` 中检查 `gate/amp = 1`，`plank_share`、`gate/cross`、`gate/land`、`gate/impact`、`reward/amp_transfer` 和 `terrain_sim_r` 应为零（允许浮点误差）。`raw/impact` 等原始量可以非零。
+- **比较风格和速度**　在两组 AMP 权重升满后，取相同迭代区间比较 `style_sim_r`、`amp_gap_walk`、`amp_gap_jog`、`flat_walk_clearance_p95_mm`、`it_per_sec` 和 `collect_physics_ms`。.26 的 `style_sim_r` 含近板权重转移，建议同时用相同平地指令回放两组策略。
+
 ## v0.5.4.26 薄板从零训练（Impulse + Muon、SGS、H32）
 
 沿用 [config_amp_plank.json](config_amp_plank.json) 和 .25 的地形奖励，默认从零训练 60,000 轮，输出到 `runs/v0.5.4.26-impulse-muon`。首次启动请省略 `--resume`，旧版 Adam 策略的 checkpoint 与本版优化器不兼容。平地配置保持不变。

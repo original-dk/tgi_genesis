@@ -17,9 +17,10 @@ from tgi_genesis.sim_genesis import GenesisLocoSim
 from tgi_genesis.trainer import Trainer
 
 
-@pytest.mark.parametrize("impulse", [True, False])
-def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
-    cfg = load_config(Path(__file__).resolve().parents[1] / "config_amp_plank.json")
+@pytest.mark.parametrize("impulse,flat", [(True, False), (False, False), pytest.param(True, True, id="flat27")])
+def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
+    name = "config_amp_flat_plank.json" if flat else "config_amp_plank.json"
+    cfg = load_config(Path(__file__).resolve().parents[1] / name)
     if not impulse:
         cfg.world_model = load_config(Path(__file__).resolve().parents[1] / "config_amp.json").world_model
         cfg.world_model.update(use_foot_column_contact=True, wm_gate=0.0)
@@ -51,24 +52,28 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
         cfg.policy.update(hidden=[512, 256, 128], critic_hidden=[512, 256], horizon=32, wm_only_iters=1)
     cfg.fpm.update(hidden=[32, 32], batch_size=8, steps=1, bootstrap_iters=1)
     cfg.amp_prior.update(hidden=[64, 32], steps=1, batch_size=16)
-    if not impulse:
+    if not impulse or flat:
         cfg.amp_prior.update(delay_iters=0, ramp_iters=1)
     try:
         trainer = Trainer(cfg)
         assert isinstance(trainer.sim, GenesisLocoSim)
-        assert trainer.sim.has_terrain and trainer.sim.terrain_grid.phys_res == 0.02
-        assert trainer.mixed and not trainer.mdp.terrain.hm.is_flat
+        assert trainer.sim.has_terrain == (not flat)
+        assert trainer.mixed and trainer.mdp.terrain.hm.is_flat == flat
+        if flat:
+            assert trainer.sim.sgs is None and not trainer.sim.plank.any()
+        else:
+            assert trainer.sim.terrain_grid.phys_res == 0.02 and trainer.sim.sgs is not None
         if impulse:
             assert trainer.mdp.columns is not None and trainer.updates.collect_plank_forces
             assert trainer.world_model.column_dim == 128 and trainer.world_model.wall_dim == 8
         else:
             assert trainer.mdp.columns is not None and trainer.world_model.column_dim == 130
         assert (trainer.sim.state()[0][:, :2] - trainer.sim.env_origins[:, :2]).abs().max() <= 0.501
-        assert trainer.sim.sgs is not None
         trainer.sim.ep_len[:] = trainer.sim.max_episode_steps - 1
         # Step a few times and verify finite state and contact force tensor shapes
         tr = trainer.sim.step(torch.zeros(cfg.num_envs, 29))
-        assert trainer.sim.sgs.count.sum() == cfg.num_envs
+        if not flat:
+            assert trainer.sim.sgs.count.sum() == cfg.num_envs
         assert tr["s"].shape == (cfg.num_envs, 71)
         assert tr["f1"].shape == (cfg.num_envs, 2, 3)
         assert torch.isfinite(tr["s1"]).all()
@@ -78,9 +83,10 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
         if impulse:
             # A large loss relative to the historical EMA must not extend the frozen interval.
             trainer.wm_ema = 1e-12
-            assert trainer.amp_trainer.ramp(500) == 0
-            assert trainer.amp_trainer.ramp(501) == pytest.approx(1 / 1200)
-            assert trainer.amp_trainer.ramp(1700) == 1
+            if not flat:
+                assert trainer.amp_trainer.ramp(500) == 0
+                assert trainer.amp_trainer.ramp(501) == pytest.approx(1 / 1200)
+                assert trainer.amp_trainer.ramp(1700) == 1
             assert isinstance(trainer.opt_pi, MuonAdam) and len(trainer.opt_pi.matrices) == 3
             assert isinstance(trainer.opt_v, torch.optim.Adam)
             assert [m.out_features for m in trainer.critic.network if isinstance(m, torch.nn.Linear)] == [512, 256, 1]
@@ -116,12 +122,21 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
             assert trainer.sim_steps == (cfg.warmup_steps + 2) * cfg.num_envs
             assert trainer.collection_remainder == 0.5
             trainer.collection_remainder = 0.0
-            counts = trainer.sim.sgs.count.clone()
-            trainer.sim.sgs.count.zero_()
+            if flat:
+                assert metrics[1]["amp_ramp"] == 1 and metrics[1]["style_sim_r"] > 0
+                for row in metrics:
+                    assert row["gate/amp"] == 1
+                    for key in ("plank_share", "gate/cross", "gate/land", "gate/impact", "terrain_sim_r",
+                                "reward/cross", "reward/land", "reward/amp_transfer"):
+                        assert row[key] == 0
+            else:
+                counts = trainer.sim.sgs.count.clone()
+                trainer.sim.sgs.count.zero_()
             cfg.iterations = 3
             trainer.load(saved)
             assert [trainer.next_collection_steps() for _ in range(6)] == [1, 2, 1, 1, 1, 2]
-            torch.testing.assert_close(trainer.sim.sgs.count, counts)
+            if not flat:
+                torch.testing.assert_close(trainer.sim.sgs.count, counts)
             assert trainer.adapt_until == 0
     finally:
         gs.destroy()

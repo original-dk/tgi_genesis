@@ -1,0 +1,294 @@
+{
+  "device": "cuda:0",
+  "seed": 0,
+  "num_threads": 4,
+  "log_dir": "runs/v0.5.4.27-flat-plank-rewards",
+  "resume": null,
+  "iterations": 60000,
+  "max_hours": null,
+  "ckpt_every": 500,
+  "log_every": 50,
+  "profile_speed": true,
+  "allow_tf32": true,
+  "amp": "bf16",
+  "compile_world_model": true,
+  "compile_policy": true,
+  "num_envs": 8192,
+  "utd": 0.8,
+  "buffer_steps": 100,
+  "warmup_steps": 32,
+  "det_share": 0.5,
+  "action_noise": 0.3,
+  "episode_seconds": 20.0,
+  "simulation": {
+    "control_dt": 0.02,
+    "decimation": 4,
+    "iterations": 50,
+    "ls_iterations": 25,
+    "tolerance": 1e-06,
+    "nconmax": 128
+  },
+  "genesis": {
+    "enable_self_collision": false,
+    "enable_adjacent_collision": false,
+    "enable_mujoco_compatibility": true,
+    "use_hibernation": false
+  },
+  "terrain": {
+    "size": [
+      8.0,
+      8.0
+    ],
+    "border_width": 4.0,
+    "num_rows": 10,
+    "num_cols": 6,
+    "hm_res": 0.04,
+    "field_window": 0.5,
+    "field_hole": 0.25,
+    "thin_plank_only": false,
+    "phys_res": 0.02,
+    "hurdle_max_h": 0.1,
+    "plank_vx": 2.0,
+    "sgs_spawns": 4,
+    "sgs_dirs": 4,
+    "sgs_window": 16,
+    "sgs_target": 0.8,
+    "sgs_neighbor": 0.25,
+    "stall_seconds": 3.5,
+    "stall_dist": 0.15,
+    "stall_min_cmd": 0.25
+  },
+  "command": {
+    "lin_vel_x": [
+      -2.0,
+      2.0
+    ],
+    "lin_vel_y": [
+      -0.5,
+      0.5
+    ],
+    "ang_vel_z": [
+      -1.8,
+      1.8
+    ],
+    "heading_range": [
+      -1.5707963267948966,
+      1.5707963267948966
+    ],
+    "resample_time": [
+      3.0,
+      8.0
+    ],
+    "rel_standing": 0.05,
+    "rel_turning": 0.1,
+    "turn_min_wz": 0.2,
+    "rel_straight": 0.25,
+    "rel_heading": 0.25,
+    "heading_k": 1.0
+  },
+  "world_model": {
+    "type": "impulse",
+    "use_foot_column_contact": true,
+    "hidden": [
+      1024,
+      1024,
+      1024
+    ],
+    "window": 8,
+    "batches": 4,
+    "batch_size": 2048,
+    "contact_weight": 0.5,
+    "force_weight": 0.5,
+    "lr": 0.0002,
+    "muon_min_dim": 1,
+    "muon_lr_mult": 1.0,
+    "wm_gate": 0.0
+  },
+  "policy": {
+    "hidden": [
+      512,
+      256,
+      128
+    ],
+    "critic_hidden": [
+      512,
+      256
+    ],
+    "horizon": 32,
+    "pg_event": 0.3,
+    "batch_size": 2048,
+    "updates": 1,
+    "optimizer": "muon",
+    "lr": 0.0002,
+    "muon_min_dim": 128,
+    "muon_lr_mult": 4.0,
+    "mult_decay_iters": 1700,
+    "lr_decay_iters": 100000,
+    "grad_clip": 1.0,
+    "gn_gate": 10.0,
+    "ema": 0.995,
+    "gamma": 0.99,
+    "lam": 0.95,
+    "cmd_fresh": 0.25,
+    "sym_coef": 2.0,
+    "critic_epochs": 5,
+    "critic_minibatches": 4,
+    "wm_only_iters": 300
+  },
+  "fpm": {
+    "hidden": [
+      128,
+      128
+    ],
+    "bootstrap_iters": 1500,
+    "label_every": 25,
+    "steps": 8,
+    "batch_size": 4096,
+    "lr": 0.001,
+    "huber_delta": 0.01
+  },
+  "amp_prior": {
+    "dataset_path": "data/amp_g1_wgan_flat8_pure.npz",
+    "jog_lo": 1.1,
+    "jog_hi": 1.45,
+    "frames": 10,
+    "hidden": [
+      1024,
+      512
+    ],
+    "style_scale": 5.0,
+    "track_lo": 0.25,
+    "lr": 0.0001,
+    "gp_weight": 10.0,
+    "drift": 0.01,
+    "wrong_cond_frac": 0.15,
+    "batch_size": 4096,
+    "steps": 2,
+    "recent": 100,
+    "delay_iters": 500,
+    "ramp_iters": 1200
+  },
+  "reward": {
+    "base": {
+      "enabled": true,
+      "scale": 0.4,
+      "tracking": {
+        "enabled": true,
+        "w_lin": 1.0,
+        "std_lin": 0.5,
+        "w_ang": 1.0,
+        "std_ang": 0.75,
+        "turn_std_lin": 0.8,
+        "turn_std_ang": 1.2,
+        "w_turn_progress": 0.15,
+        "turn_progress_window": 30,
+        "turn_progress_scale": 0.2
+      },
+      "stability": {
+        "enabled": true,
+        "w_body_ang_vel_xy": 0.5,
+        "w_slip": -0.25,
+        "term_angle": 0.7,
+        "term_height": 0.3
+      },
+      "regularization": {
+        "enabled": true,
+        "w_joint_acc": -2.5e-07,
+        "w_limits": -10.0,
+        "w_action_rate": -0.01,
+        "w_self_collision": -0.1,
+        "w_wrist_pose": 0.0
+      }
+    },
+    "amp": {
+      "enabled": true,
+      "scale": 0.6
+    },
+    "cross": {
+      "enabled": true,
+      "scale": 1.0,
+      "approach": {
+        "enabled": false,
+        "margin": 0.06,
+        "weights": {
+          "stance_riser": 0.0
+        }
+      },
+      "swing": {
+        "enabled": true,
+        "distance": 0.16,
+        "distance_vel_gain": 0.14,
+        "full_distance": 0.05,
+        "full_distance_vel_gain": 0.05,
+        "margin": 0.04,
+        "weights": {
+          "swing_clearance": -8.0,
+          "gait_flight": 0.0,
+          "foot_collision": 0.0,
+          "obstacle_clearance": 0.0
+        }
+      },
+      "motion": {
+        "enabled": true,
+        "overspeed_margin": 0.1,
+        "weights": {
+          "lin_z": -0.5,
+          "overspeed": -4.0
+        }
+      },
+      "posture": {
+        "enabled": false,
+        "upright_std": 0.45,
+        "roll_tolerance_deg": 5.0,
+        "weights": {
+          "torso_upright": 0.12,
+          "torso_roll": -2.0,
+          "torso_roll_rate": -0.05
+        }
+      }
+    },
+    "land": {
+      "enabled": true,
+      "scale": 1.0,
+      "placement": {
+        "enabled": true,
+        "weights": {
+          "foothold": -1.5,
+          "edge": -0.35
+        }
+      },
+      "support": {
+        "enabled": false,
+        "weights": {
+          "foot_flatness": -40.0
+        }
+      },
+      "impact": {
+        "enabled": true,
+        "threshold_n": 360.0,
+        "weights": {
+          "impact": -1.0
+        }
+      },
+      "touchdown": {
+        "enabled": false,
+        "safe_vz": 0.75,
+        "weights": {
+          "touchdown_velocity": 0.0
+        }
+      }
+    },
+    "gates": {
+      "obstacle_height": 0.025,
+      "approach_start": 0.6,
+      "approach_end": 0.2,
+      "cross_start": 0.2,
+      "cross_end": 0.04,
+      "approach_amp": 0.7,
+      "cross_amp": 0.3,
+      "recovery_amp": 0.8,
+      "recovery_seconds": 0.3,
+      "transfer_mode": "track_lin"
+    }
+  }
+}
