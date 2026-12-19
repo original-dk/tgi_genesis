@@ -206,8 +206,20 @@ def test_impulse_config_matches_flat_milestone():
     cfg = load_config(REPO_ROOT / "config_amp_impulse.json")
     assert cfg.resume is None and cfg.log_dir != base.log_dir
     assert cfg.world_model == dict(base.world_model, type="impulse", hidden=[1024] * 3, force_weight=0.5)
-    for key in vars(base).keys() - {"log_dir", "world_model"}:
+    assert base.policy["horizon"] == 48
+    assert cfg.policy == dict(base.policy, horizon=32)
+    for key in vars(base).keys() - {"log_dir", "world_model", "policy"}:
         assert getattr(cfg, key) == getattr(base, key)
+
+
+def test_impulse_resume_uses_configured_horizon(tmp_path):
+    path = REPO_ROOT / "config_amp_impulse.json"
+    saved = load_config(path)
+    saved.policy.update(horizon=48, batch_size=256)
+    checkpoint = tmp_path / "old_impulse.pt"
+    torch.save({"config": vars(saved)}, checkpoint)
+    resumed = load_config(path, resume=str(checkpoint))
+    assert resumed.policy == dict(saved.policy, horizon=32)
 
 
 def test_impulse_wrench_and_direct_increment_integration():
