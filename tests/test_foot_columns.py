@@ -11,7 +11,7 @@ from tgi_genesis.config import load_config
 from tgi_genesis.foot_columns import FootColumnField
 from tgi_genesis.g1 import NUM_JOINTS
 from tgi_genesis.heightmap import HeightMap, TerrainFeatures
-from tgi_genesis.world_model import WorldModel
+from tgi_genesis.world_model import ImpulseWorldModel, WorldModel
 
 
 def test_flat_checkpoint_preserves_architecture_and_accepts_planks(tmp_path):
@@ -25,6 +25,8 @@ def test_flat_checkpoint_preserves_architecture_and_accepts_planks(tmp_path):
     # Recreate the legacy .22 column model experiment from the current plank template.
     legacy = json.loads(path.with_name("config_amp_plank.json").read_text(encoding="utf-8"))
     legacy["world_model"] = dict(load_config(path).world_model, use_foot_column_contact=True)
+    legacy["policy"].update(horizon=48, updates=2, pg_event=0.0)
+    legacy["terrain"]["adapt_iters"] = 300
     legacy["reward"]["land"].pop("impact")
     legacy["reward"]["cross"].pop("motion")
     legacy["log_dir"] = "runs/v0.5.4.22-amp-plank-gait-guard"
@@ -128,3 +130,28 @@ def test_planks_keep_flat_world_model_dimensions():
     assert feats.abs().max() <= 1.0 + 1e-6
     feats.sum().backward()
     assert center.grad is not None and center.grad[0, 0].abs().sum() > 0
+
+
+def test_impulse_checkpoint_expands_wall_wrench_and_preserves_old_rows():
+    field, dim = make_field()
+    mask = torch.ones(2, NUM_JOINTS)
+    source = ImpulseWorldModel(dim, [16], mask)
+    with torch.no_grad():
+        source.network[-1].weight.normal_(std=0.01)
+        source.network[-1].bias.normal_(std=0.01)
+    wm = ImpulseWorldModel(dim, [16], mask, column_dim=field.feature_dim)
+    assert wm.load_compatible_state_dict(source.state_dict())
+    assert wm.input_dim == 333 and wm.network[-1].out_features == 2542
+    assert not wm.network[0].weight[:, source.input_dim:].any()
+    torch.testing.assert_close(wm.network[0].weight[:, :source.input_dim], source.network[0].weight)
+    torch.testing.assert_close(wm.network[-1].weight[:-8], source.network[-1].weight)
+    torch.testing.assert_close(wm.network[-1].bias[:-8], source.network[-1].bias)
+    assert not wm.network[-1].weight[-8:].any()
+    torch.testing.assert_close(wm.network[-1].bias[-8:], torch.tensor([-4.0, 0, 0, 0] * 2))
+    assert not wm.load_compatible_state_dict(wm.state_dict())
+    center = torch.tensor([[[-0.13, 0., 0.002], [-0.5, 0., 0.002]]], requires_grad=True)
+    geo = field.geometry(center, torch.eye(3).expand(1, 2, 3, 3))
+    _, force = wm._wall_force(wm.network[-1].bias[None, -8:], geo)
+    assert force[0, 0, 0] < 0 and not force[0, 1].any()
+    force.sum().backward()
+    assert center.grad[0, 0, 0] != 0 and torch.isfinite(center.grad).all()

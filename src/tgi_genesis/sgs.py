@@ -11,6 +11,8 @@ within each terrain type, preserving the configured terrain-type group prior.
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -84,7 +86,10 @@ class SuccessGuidedSampler:
             0, ids, pos, "amin"
         )
         slot = (self.count[ids] + pos - first[ids]) % self.window
-        self.outcomes[ids, slot] = success[order].float()
+        # Many environments can finish the same configuration in a single step.
+        # Keep only the last window to avoid duplicate writes to a CUDA ring slot.
+        keep = (pos + self.window >= len(ids)) | (ids != ids.roll(-self.window))
+        self.outcomes[ids[keep], slot[keep]] = success[order[keep]].float()
         self.count.index_add_(0, ids, torch.ones_like(ids))
 
     def sample(self, num_samples: int) -> torch.Tensor:
@@ -100,3 +105,57 @@ class SuccessGuidedSampler:
             "sgs_visited": float(visited.float().mean()),
             "sgs_target_band": float(probs[(rates > 0.3) & (rates < 0.9)].sum()),
         }
+
+
+class TerrainSGS(SuccessGuidedSampler):
+    """Sample (cell, spawn patch, travel direction) and track each active episode."""
+
+    def __init__(self, grid, cfg, num_envs, device):
+        self.rows, self.cols = grid.terrain_origins.shape[:2]
+        self.spawns = int(cfg["sgs_spawns"])
+        self.dirs = int(cfg["sgs_dirs"])
+        self.side = math.isqrt(self.spawns)
+        if self.side**2 != self.spawns or self.spawns < 1 or self.dirs < 1:
+            raise ValueError("SGS requires a square spawn grid and at least one direction")
+        self.per_cell = self.spawns * self.dirs
+        ids = torch.arange(self.rows * self.cols * self.per_cell, device=device)
+        stride = self.cols * self.per_cell
+        col_type = torch.as_tensor(grid.col_type, device=device, dtype=torch.long)
+        super().__init__(
+            len(ids), device, window=int(cfg["sgs_window"]), target=float(cfg["sgs_target"]),
+            group=col_type[(ids // self.per_cell) % self.cols],
+            group_prior=torch.as_tensor(grid.proportions, device=device, dtype=torch.float32),
+            prev=torch.where(ids >= stride, ids - stride, -1), neighbor=float(cfg["sgs_neighbor"]),
+        )
+        self.cfg_id = torch.zeros(num_envs, dtype=torch.long, device=device)
+        self.start_xy = torch.zeros(num_envs, 2, device=device)
+        self.cmd_dist = torch.zeros(num_envs, device=device)
+        self.max_dist = grid.tile_size[0] / 2.0
+
+    def draw(self, env_ids):
+        ids = self.sample(len(env_ids))
+        self.cfg_id[env_ids] = ids
+        cells = ids // self.per_cell
+        patch = (ids % self.per_cell) // self.dirs
+        ij = torch.stack((patch // self.side, patch % self.side), dim=-1)
+        offset = (ij + torch.rand(ij.shape, device=ids.device)) / self.side - 0.5
+        return cells // self.cols, cells % self.cols, offset
+
+    def align_commands(self, commands, ids, plank):
+        """Map desired world travel to a body heading, preserving AMP stand and turn modes."""
+        if self.dirs > 1:
+            travel = ((ids % self.dirs) + torch.rand_like(commands[:, 0])) * (2 * math.pi / self.dirs) - math.pi
+            heading = travel - torch.atan2(commands[:, 1], commands[:, 0])
+            commands[:, 3] = torch.atan2(torch.sin(heading), torch.cos(heading))
+            # AMP needs constant-command windows on flat ground. Retain its direct yaw modes there.
+            moving = (commands[:, 5] == 0) & (commands[:, 6] == 0)
+            commands[:, 4] = (moving & (plank | (commands[:, 4] > 0.5))).float()
+        return commands
+
+    def finish(self, env_ids, xy, speed, steps, max_steps, dt):
+        distance = (xy - self.start_xy[env_ids]).norm(dim=-1)
+        remaining = (max_steps - steps).clamp(min=0).float() * dt
+        commanded = self.cmd_dist[env_ids] + speed * remaining
+        walked = distance > (0.8 * commanded).clamp(max=self.max_dist)
+        survived = steps >= max_steps - 1
+        self.record(self.cfg_id[env_ids], torch.where(commanded >= 1.0, walked, survived))

@@ -6,7 +6,7 @@ import torch
 
 from tgi_genesis.buffer import ReplayBuffer
 from tgi_genesis.heightmap import TerrainFeatures
-from tgi_genesis.sgs import SuccessGuidedSampler
+from tgi_genesis.sgs import SuccessGuidedSampler, TerrainSGS
 from tgi_genesis.terrain_gen import generate_terrain_grid
 
 
@@ -106,3 +106,44 @@ def test_mixed_replay_keeps_pre_reset_gate_state_and_clean_history():
     assert (start["plank"] == start["c0"][:, 0].bool()).all()
     assert (start["plank"] == (start["recovery"][:, 0] > 0)).all()
     assert (hist["amp_ok"] == ~start["plank"][:, None]).all()
+
+
+def test_sgs_plank_curriculum_and_command_alignment():
+    grid = generate_terrain_grid(size=(4, 4), num_rows=10, num_cols=6, thin_plank_only=True)
+    cfg = {"sgs_spawns": 4, "sgs_dirs": 4, "sgs_window": 16, "sgs_target": 0.8, "sgs_neighbor": 0.25}
+    sgs = TerrainSGS(grid, cfg, 128, "cpu")
+    probs = sgs.probs().view(10, 6, 16)
+    torch.testing.assert_close(probs.sum((1, 2)), torch.full((10,), 0.1))
+    torch.testing.assert_close(probs[:, :4].sum(), torch.tensor(2 / 3))
+    row, col, xy = sgs.draw(torch.arange(128))
+    patch = ((xy + 0.5) * 2).long()
+    cells = (row * 6 + col) * 16
+    assert torch.equal(sgs.cfg_id, cells + (patch[:, 0] * 2 + patch[:, 1]) * 4 + sgs.cfg_id % 4)
+    commands = torch.zeros(128, 8)
+    commands[:, :2] = torch.tensor([-1.0, 0.5])
+    commands[0, 5] = commands[1, 6] = 1.0
+    plank = torch.arange(128) < 64
+    commands[64, 4] = 1.0
+    sgs.align_commands(commands, sgs.cfg_id, plank)
+    assert not commands[:2, 4].any() and commands[2:65, 4].all()
+    assert not commands[65:, 4].any()
+    travel = commands[:, 3] + torch.atan2(commands[:, 1], commands[:, 0])
+    bins = ((travel + torch.pi) / (torch.pi / 2)).floor().long() % 4
+    assert torch.equal(bins, sgs.cfg_id % 4)
+
+    ids = torch.arange(4)
+    sgs.cfg_id[:4] = ids
+    sgs.cmd_dist[:4] = torch.tensor([1.0, 1.0, 0.0, 0.0])
+    sgs.finish(ids, torch.tensor([[2.1, 0], [1.5, 0], [0, 0], [0, 0]]),
+               torch.tensor([1.0, 1.0, 0, 0]), torch.tensor([10, 10, 99, 80]), 100, 0.02)
+    torch.testing.assert_close(sgs.success_rate()[:4], torch.tensor([1.0, 0, 1, 0]))
+    # The target is 80% success. A perfect score can receive as little weight as zero.
+    sgs.record(torch.zeros(4, dtype=torch.long), torch.tensor([1, 1, 1, 0]))
+    assert sgs.probs()[0] > sgs.probs()[1]
+    torch.testing.assert_close(sgs.probs().view(10, 6, 16)[:, :4].sum(), torch.tensor(2 / 3))
+
+
+def test_sgs_duplicate_outcomes_keep_last_window():
+    sgs = SuccessGuidedSampler(2, "cpu", window=3)
+    sgs.record(torch.tensor([0, 0, 0, 1, 0, 0, 0]), torch.tensor([1, 1, 1, 1, 0, 0, 1]))
+    torch.testing.assert_close(sgs.success_rate(), torch.tensor([1 / 3, 1.0]))

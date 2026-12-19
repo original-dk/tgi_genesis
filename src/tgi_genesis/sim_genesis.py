@@ -28,9 +28,17 @@ from .g1 import (
     joint_effort_limit,
     joint_stiffness,
 )
-from .mdp import CommandConfig, eval_command, sample_cmd_state, tick_cmd_state, unflatten_state
+from .mdp import (
+    CommandConfig,
+    eval_command,
+    sample_cmd_state,
+    tick_cmd_state,
+    tick_cmd_state_pre,
+    unflatten_state,
+)
 from .plank_rewards import PlankRewards
-from .rotations import mat_to_quat, quat_to_mat
+from .rotations import mat_to_quat, quat_to_mat, so3_exp
+from .sgs import TerrainSGS
 from .terrain_gen import TerrainGrid, generate_terrain_grid
 
 
@@ -83,8 +91,6 @@ class GenesisLocoSim:
         self.rsi_bank = rsi_bank
 
         mixed = terrain_cfg.get("thin_plank_only", False)
-        if mixed and terrain_cfg.get("num_cols", 2) != 2:
-            raise ValueError("Mixed training uses two columns, one thin plank and one flat.")
         self.terrain_grid = terrain_grid or generate_terrain_grid(
             size=tuple(terrain_cfg.get("size", (8.0, 8.0))),
             border_width=float(terrain_cfg.get("border_width", 4.0)),
@@ -107,6 +113,9 @@ class GenesisLocoSim:
         self.is_plank_col = torch.tensor(
             [grid.terrain_names[i] == "thin_hurdles" for i in grid.col_type], device=self.device
         )
+        self.sgs = None
+        if self.has_terrain and not evaluation and terrain_cfg.get("sgs_spawns"):
+            self.sgs = TerrainSGS(grid, terrain_cfg, num_envs, self.device)
         self.tile_half = torch.tensor(grid.tile_size, device=self.device) * 0.5
         self.plank_vx = float(terrain_cfg.get("plank_vx", 1.0))
         self.stall_seconds = float(terrain_cfg.get("stall_seconds", 0.0))
@@ -442,15 +451,39 @@ class GenesisLocoSim:
 
         if self.has_terrain:
             rows, cols = self.origins.shape[:2]
-            # Resample independently of the deterministic/noisy AMP environment partition.
-            col = env_ids % cols if self.evaluation else torch.randint(cols, (n,), device=dev)
-            row = (env_ids // cols) % rows if self.evaluation else torch.randint(rows, (n,), device=dev)
+            if self.sgs is not None:
+                row, col, offset = self.sgs.draw(env_ids)
+            elif self.evaluation:
+                col, row = env_ids % cols, (env_ids // cols) % rows
+            else:
+                col = torch.randint(cols, (n,), device=dev)
+                row = torch.randint(rows, (n,), device=dev)
+                offset = torch.empty(n, 2, device=dev).uniform_(-0.3, 0.3)
             self.level[env_ids] = row
             self.plank[env_ids] = self.is_plank_col[col]
             self.env_origins[env_ids] = self.origins[row, col]
             base_pos += self.env_origins[env_ids]
             if not self.evaluation:
-                base_pos[:, :2] += torch.empty(n, 2, device=dev).uniform_(-0.3, 0.3)
+                base_pos[:, :2] += offset
+            if self.sgs is not None:
+                self.sgs.start_xy[env_ids] = base_pos[:, :2]
+                self.sgs.cmd_dist[env_ids] = 0.0
+        commands = sample_cmd_state(n, dev, self.command_cfg)
+        if self.sgs is not None:
+            plank = self.plank[env_ids]
+            PlankRewards.clamp_command_state(commands, plank, self.plank_vx)
+            self.sgs.align_commands(commands, self.sgs.cfg_id[env_ids], plank)
+            # Direct yaw commands have no heading controller. Rotate the whole RSI frame,
+            # including world velocities, so their initial travel still matches the SGS bin.
+            direct = (~plank) & (commands[:, 4:7] == 0).all(-1)
+            yaw = torch.atan2(base_rot[:, 1, 0], base_rot[:, 0, 0])
+            axis_angle = torch.zeros_like(base_pos)
+            axis_angle[:, 2] = (commands[:, 3] - yaw) * direct
+            rotation = so3_exp(axis_angle)
+            base_rot = rotation @ base_rot
+            base_quat = mat_to_quat(base_rot)
+            lin_vel = (rotation @ lin_vel.unsqueeze(-1)).squeeze(-1)
+            ang_vel_w = (rotation @ ang_vel_w.unsqueeze(-1)).squeeze(-1)
         qpos = self.default_qpos[env_ids].clone()
         qpos[:, self.base_qpos_indices] = torch.cat((base_pos, base_quat), dim=-1)
         qpos[:, self.joint_qpos_indices] = joint_pos
@@ -468,7 +501,7 @@ class GenesisLocoSim:
         self.push_timer[env_ids] = 0.0
         self.post_push_timer[env_ids] = 0.0
         self.next_push[env_ids] = self._sample_push_time(n)
-        self._cmd_state[env_ids] = sample_cmd_state(n, dev, self.command_cfg)
+        self._cmd_state[env_ids] = commands
         self._update_observed_commands()
         self.stall_anchor_xy[env_ids] = base_pos[:, :2]
         self.stall_timer[env_ids] = 0.0
@@ -577,7 +610,14 @@ class GenesisLocoSim:
         amp_ok = (self.post_push_timer <= 0.0).float()
         self.push_timer += self.dt
         self.post_push_timer = (self.post_push_timer - self.dt).clamp(min=0.0)
-        self._cmd_state = tick_cmd_state(self._cmd_state, self.dt, self.command_cfg)
+        if self.sgs is not None:
+            self.sgs.cmd_dist += cmd[:, :2].norm(dim=-1) * self.dt
+            fresh = sample_cmd_state(self.N, self.device, self.command_cfg)
+            PlankRewards.clamp_command_state(fresh, self.plank, self.plank_vx)
+            self.sgs.align_commands(fresh, self.sgs.cfg_id, self.plank)
+            self._cmd_state = tick_cmd_state_pre(self._cmd_state, fresh, self.dt)
+        else:
+            self._cmd_state = tick_cmd_state(self._cmd_state, self.dt, self.command_cfg)
         self._update_observed_commands()
 
         out: dict[str, torch.Tensor] = {
@@ -605,6 +645,13 @@ class GenesisLocoSim:
             out["ep_len"] = self.ep_len[done_ids].float().clone()
             out["ep_ids"] = done_ids
             if not self.evaluation:
+                if self.sgs is not None:
+                    # Error recovery can reset a row mid-step. Do not score the replacement episode.
+                    ids = done_ids[~err_term[done_ids]]
+                    self.sgs.finish(
+                        ids, state_next[0][ids, :2], cmd[ids, :2].norm(dim=-1),
+                        self.ep_len[ids], self.max_episode_steps, self.dt,
+                    )
                 self.reset_envs(done_ids)
 
         self._apply_pushes()

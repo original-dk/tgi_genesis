@@ -208,12 +208,15 @@ class ImpulseWorldModel(_WorldModelBase):
         hidden_dims: tuple[int, ...] | list[int],
         joint_mask: torch.Tensor,
         sole_half: tuple[float, float] = SOLE_HALF,
+        *,
+        column_dim: int = 0,
     ):
         self.num_bodies = joint_mask.shape[0]
         self.num_gen = 6 + joint_mask.shape[1]
         self.params_per_sole = 7  # load logit, magnitude, tangential(2), moment(3)
-        output_dim = DYN_OUT_DIM + self.params_per_sole * self.num_bodies + DYN_OUT_DIM * self.num_gen
-        super().__init__(terrain_dim, hidden_dims, output_dim)
+        self.wall_dim = 4 * self.num_bodies if column_dim else 0
+        self.base_out = DYN_OUT_DIM + self.params_per_sole * self.num_bodies + DYN_OUT_DIM * self.num_gen
+        super().__init__(terrain_dim, hidden_dims, self.base_out + self.wall_dim, column_dim=column_dim)
         self.register_buffer("joint_mask", joint_mask.float())
         self.register_buffer("moment_arm", torch.tensor((sole_half[1], sole_half[0], self.MU_Z)))
 
@@ -235,6 +238,39 @@ class ImpulseWorldModel(_WorldModelBase):
             qd + dqd,
         )
 
+    def load_compatible_state_dict(self, saved: dict[str, torch.Tensor]) -> bool:
+        """Expand only a legacy WM. Preserve all old row offsets, including inverse inertia."""
+        first = "network.0.weight"
+        if not self.column_dim or saved[first].shape == self.network[0].weight.shape:
+            self.load_state_dict(saved)
+            return False
+        last = f"network.{len(self.network) - 1}"
+        weight, bias = last + ".weight", last + ".bias"
+        if saved[first].shape[1] != self.base_input_dim or saved[weight].shape[0] != self.base_out:
+            raise ValueError("Incompatible checkpoint for column contact WM")
+        expanded = dict(saved)
+        expanded[first] = F.pad(saved[first], (0, self.column_dim))
+        expanded[weight] = F.pad(saved[weight], (0, 0, 0, self.wall_dim))
+        expanded[bias] = F.pad(saved[bias], (0, self.wall_dim))
+        # Initially add little wall load to a trained model, but leave the gate trainable.
+        expanded[bias][self.base_out::4] = -4.0
+        self.load_state_dict(expanded)
+        return True
+
+    def _wall_force(self, raw, geo):
+        """Friction spans the horizontal wall tangent and the vertical axis."""
+        y = raw.unflatten(-1, (self.num_bodies, 4))
+        n = geo["wall_n"]
+        nx, ny, _ = n.unbind(-1)
+        gate = torch.sigmoid((self.GATE_EPS - geo["wall_phi"]) / self.GATE_TAU)
+        prob = gate * torch.sigmoid(y[..., 0]) * (nx.abs() + ny.abs())
+        load = prob * nn.functional.softplus(y[..., 1]) * self.F0
+        u, v = y[..., 2], y[..., 3]
+        tangent = torch.stack((-ny * u, nx * u, v), -1)
+        norm = torch.sqrt(u.square() + v.square() + 1e-8)
+        force = load[..., None] * (n + (self.MU * torch.tanh(norm) / norm)[..., None] * tangent)
+        return prob, force
+
     def step_full(
         self,
         state: tuple[torch.Tensor, ...],
@@ -246,24 +282,26 @@ class ImpulseWorldModel(_WorldModelBase):
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns (next_state, foot_contact_logits, world_contact_forces, load_probabilities)."""
         p, r_mat = state[0], state[1]
-        raw = run_mlp(
-            self.network,
-            self.input_normalizer(
-                self.inputs(state, terrain_features, joint_target, prev_joint_target, normalized_xi)
-            ),
+        heading_rot = yaw_mat(r_mat)
+        inputs = self.input_normalizer(
+            self.inputs(state, terrain_features, joint_target, prev_joint_target, normalized_xi)
         )
+        if self.column_dim:
+            # Already scaled to [-1, 1]. Keep legacy running statistics and critic inputs unchanged.
+            normals = geo["column_n"].flatten(-3, -2) @ heading_rot
+            inputs = torch.cat((inputs, geo["column_d"].flatten(-2), normals.flatten(-2)), -1)
+        raw = run_mlp(self.network, inputs)
         y_free = raw[..., :DYN_OUT_DIM]
         c_end = DYN_OUT_DIM + self.params_per_sole * self.num_bodies
         yc = raw[..., DYN_OUT_DIM:c_end].unflatten(-1, (self.num_bodies, self.params_per_sole))
-        inv_inertia = raw[..., c_end:].unflatten(-1, (DYN_OUT_DIM, self.num_gen))
+        inv_inertia = raw[..., c_end:self.base_out].unflatten(-1, (DYN_OUT_DIM, self.num_gen))
 
-        heading_rot = yaw_mat(r_mat)
         phi, normal, contact_pt = geo["phi"], geo["n"], geo["x"]
         gate = torch.sigmoid((self.GATE_EPS - phi) / self.GATE_TAU)
         p_load = gate * torch.sigmoid(yc[..., 0])
         lam = p_load * nn.functional.softplus(yc[..., 1]) * self.F0
 
-        tan_local = nn.functional.pad(yc[..., 2:4], (0, 1))
+        tan_local = F.pad(yc[..., 2:4], (0, 1))
         tan_world = (heading_rot.unsqueeze(-3) @ tan_local.unsqueeze(-1)).squeeze(-1)
         tan_perp = tan_world - (tan_world * normal).sum(-1, keepdim=True) * normal
         tan_norm = torch.sqrt((tan_perp**2).sum(-1, keepdim=True) + 1e-8)
@@ -271,6 +309,12 @@ class ImpulseWorldModel(_WorldModelBase):
 
         moments_local = lam.unsqueeze(-1) * self.moment_arm * torch.tanh(yc[..., 4:7])
         moments_w = (geo["foot_R"] @ moments_local.unsqueeze(-1)).squeeze(-1)
+        if self.column_dim:
+            wall_prob, wall_force = self._wall_force(raw[..., self.base_out:], geo)
+            p_load = p_load + (1 - p_load) * wall_prob
+            # Shift the wall wrench to the foot site before applying the existing Jacobian.
+            moments_w = moments_w + torch.cross(geo["wall_x"] - contact_pt, wall_force, dim=-1)
+            forces_w = forces_w + wall_force
 
         # Generalized contact wrench J^T W: base force & moment in base frame, joint torques
         base_force_w = forces_w.sum(-2)

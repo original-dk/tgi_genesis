@@ -74,11 +74,14 @@ def load_config(
         )
         runtime_config = {name: values[name] for name in runtime_fields}
         if values["terrain"].get("thin_plank_only"):
-            runtime_config["policy"] = {**saved_config["policy"], "horizon": values["policy"]["horizon"]}
-            if "use_foot_column_contact" in values["world_model"]:
-                runtime_config["world_model"] = {
-                    **saved_config["world_model"],
-                    "use_foot_column_contact": bool(values["world_model"]["use_foot_column_contact"]),
+            # Keep trained widths and optimizer settings, but use the terrain update schedule.
+            for section, keys in (
+                ("policy", ("horizon", "updates", "pg_event")),
+                ("world_model", ("batches", "use_foot_column_contact")),
+            ):
+                runtime_config[section] = {
+                    **saved_config[section],
+                    **{key: values[section][key] for key in keys if key in values[section]},
                 }
         values = {**values, **saved_config, **runtime_config}
 
@@ -96,8 +99,8 @@ def load_config(
         weight = config.world_model.get("force_weight", 0.0)
         if not math.isfinite(weight) or weight <= 0:
             raise ValueError("Impulse training requires positive world_model.force_weight")
-        if config.world_model.get("use_foot_column_contact"):
-            raise ValueError("ImpulseWorldModel does not consume foot column features")
+    if not 0 <= config.policy.get("pg_event", 0.0) <= 1:
+        raise ValueError("policy.pg_event must be between 0 and 1")
     assert config.amp in ("none", "bf16"), "amp must be 'none' or 'bf16'"
     assert config.env_steps >= 1
     assert 0.0 <= config.det_share < 1.0

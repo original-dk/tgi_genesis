@@ -415,8 +415,9 @@ def test_impulse_plank_resume_from_flat_h48(tmp_path):
     saved = tmp_path / "flat.pt"
     torch.save({"config": vars(flat)}, saved)
     cfg = load_config(ROOT / "config_amp_plank.json", resume=str(saved))
-    assert cfg.world_model == flat.world_model
-    assert cfg.policy == flat.policy and cfg.policy["horizon"] == 48
-    assert cfg.terrain["thin_plank_only"] and cfg.terrain["adapt_iters"] == 300
+    assert cfg.world_model == dict(flat.world_model, batches=4, use_foot_column_contact=True)
+    assert flat.policy["horizon"] == 48
+    assert cfg.policy == dict(flat.policy, updates=1, horizon=32, pg_event=0.3)
+    assert cfg.terrain["thin_plank_only"] and cfg.terrain["adapt_iters"] == 1000
     assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
-    assert Path(cfg.log_dir).name == "v0.5.4.24-impulse-plank"
+    assert Path(cfg.log_dir).name == "v0.5.4.25-impulse-sgs"

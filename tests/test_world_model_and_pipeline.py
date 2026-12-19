@@ -32,6 +32,7 @@ from tgi_genesis.mdp import (
 )
 from tgi_genesis.terrain_gen import generate_terrain_grid
 from tgi_genesis.trainer import Trainer
+from tgi_genesis.updates import touchdown_cut
 from tgi_genesis.world_model import ImpulseWorldModel, WorldModel
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -316,3 +317,31 @@ def test_trainer_full_loop_and_resume(tmp_path, impulse):
     assert resumed.iteration == 3
     resumed.run()
     assert resumed.iteration == 5
+
+
+def test_touchdown_bootstrap_matches_v544_return_and_gradients():
+    # Early, repeated, already in contact, supported, and no contact.
+    contact = torch.tensor([[1., 0., 1., 1., 0.], [0., 1., 1., 1., 0.], [1., 1., 1., 1., 0.]])
+    contact = torch.stack((contact, torch.zeros_like(contact)), dim=-1)
+    initial = torch.zeros_like(contact[0])
+    initial[2, 0] = 1
+    unsupported = torch.ones_like(contact)
+    unsupported[:, 3, 0] = 0.3
+    end, keep, share = touchdown_cut(contact, initial, unsupported, 0.3)
+    assert end.tolist() == [0, 1, 2, 2, 2]
+    assert share.item() == pytest.approx(3 / 15)
+    event = torch.zeros(3, 5, dtype=torch.bool)
+    event[0, 0] = event[2, 0] = event[1, 1] = True
+    r, v, survival = [torch.rand(3, 5, requires_grad=True) for _ in range(3)]
+    gamma = 0.99
+    ref = v[-1]
+    for t in reversed(range(3)):
+        ref = r[t] + gamma * survival[t] * torch.where(event[t], v[t], ref)
+    alive = survival.cumprod(0)
+    before = torch.cat((torch.ones_like(alive[:1]), alive[:-1]))
+    disc = gamma ** torch.arange(3)[:, None]
+    b = torch.arange(5)
+    result = (r * before * disc * keep).sum(0) + gamma * disc[end, 0] * alive[end, b] * v[end, b]
+    torch.testing.assert_close(result, ref)
+    args = (r, v, survival)
+    torch.testing.assert_close(torch.autograd.grad(result.sum(), args), torch.autograd.grad(ref.sum(), args))

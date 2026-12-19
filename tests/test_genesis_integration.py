@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -42,6 +43,10 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
         updates=1,
         wm_only_iters=0,
     )
+    if impulse:
+        # Keep the actual terrain cadence and unroll, shortening only the frozen interval.
+        cfg.world_model["batches"] = 4
+        cfg.policy.update(horizon=32, wm_only_iters=1)
     cfg.fpm.update(hidden=[32, 32], batch_size=8, steps=1, bootstrap_iters=1)
     cfg.amp_prior.update(hidden=[64, 32], steps=1, batch_size=16, delay_iters=0, ramp_iters=1)
     try:
@@ -50,23 +55,43 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
         assert trainer.sim.has_terrain and trainer.sim.terrain_grid.phys_res == 0.02
         assert trainer.mixed and not trainer.mdp.terrain.hm.is_flat
         if impulse:
-            assert trainer.mdp.columns is None and trainer.updates.collect_plank_forces
+            assert trainer.mdp.columns is not None and trainer.updates.collect_plank_forces
+            assert trainer.world_model.column_dim == 128 and trainer.world_model.wall_dim == 8
         else:
             assert trainer.mdp.columns is not None and trainer.world_model.column_dim == 130
-        assert (trainer.sim.state()[0][:, :2] - trainer.sim.env_origins[:, :2]).abs().max() <= 0.31
+        assert (trainer.sim.state()[0][:, :2] - trainer.sim.env_origins[:, :2]).abs().max() <= 0.501
+        assert trainer.sim.sgs is not None
+        trainer.sim.ep_len[:] = trainer.sim.max_episode_steps - 1
         # Step a few times and verify finite state and contact force tensor shapes
         tr = trainer.sim.step(torch.zeros(cfg.num_envs, 29))
+        assert trainer.sim.sgs.count.sum() == cfg.num_envs
         assert tr["s"].shape == (cfg.num_envs, 71)
         assert tr["f1"].shape == (cfg.num_envs, 2, 3)
         assert torch.isfinite(tr["s1"]).all()
         assert torch.isfinite(tr["f1"]).all()
 
-        trainer.run()
+        updates = trainer.updates
+        with (
+            patch.object(updates, "update_world_model", wraps=updates.update_world_model) as wm_step,
+            patch.object(updates, "update_policy", wraps=updates.update_policy) as pi_step,
+        ):
+            trainer.run()
+        assert wm_step.call_count == (8 if impulse else 2)
+        assert pi_step.call_count == (1 if impulse else 2)
         assert trainer.iteration == 2
         assert trainer.updates.nonfinite_pi == 0
+        assert 0.0 <= trainer.updates.last_event_share <= 1.0
         data = trainer.buffer.data
         assert not data["amp_ok"][data["plank"]].any()
         assert (data["cmd"][..., 0][data["plank"]].abs() <= cfg.terrain["plank_vx"] + 1e-6).all()
-        assert (tmp_path / "genesis_run" / "last.pt").exists()
+        saved = tmp_path / "genesis_run" / "last.pt"
+        assert saved.exists()
+        if impulse:
+            counts = trainer.sim.sgs.count.clone()
+            trainer.sim.sgs.count.zero_()
+            cfg.iterations = 3
+            trainer.load(saved)
+            torch.testing.assert_close(trainer.sim.sgs.count, counts)
+            assert trainer.adapt_until == 0
     finally:
         gs.destroy()

@@ -443,7 +443,7 @@ class MDP:
         base_pos_w, base_rot_mat_w, _, _, joint_pos, _ = state
         foot_pos_w, body_rot_w, body_pos_w = self.kin.forward_poses(base_pos_w, base_rot_mat_w, joint_pos)
         foot_rot_w = body_rot_w[..., 1:3, :, :]
-        tf, clear, _, _ = self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, foot_rot_w)
+        tf, clear, _, unsupported = self.terrain.wm_features(base_pos_w, base_rot_mat_w, foot_pos_w, foot_rot_w)
 
         g = self.terrain.foot_grid
         sole_z = foot_pos_w[..., 2:3] + foot_rot_w[..., 2, 0:1] * g[:, 0] + foot_rot_w[..., 2, 1:2] * g[:, 1]
@@ -457,8 +457,7 @@ class MDP:
             "torso_R": body_rot_w[..., 0, :, :],
             "sole_min_z": sole_z.gather(-1, sole_z.detach().argmin(-1, keepdim=True)).squeeze(-1),
         }
-        if self.columns is not None:
-            out["col"] = self.columns.wm_features(foot_pos_w, foot_rot_w, yaw_mat(base_rot_mat_w))
+        out["unsupported_sole"] = unsupported[..., 0].detach()
         return out
 
     def context(self, state: tuple[torch.Tensor, ...]) -> dict[str, torch.Tensor]:
@@ -482,7 +481,11 @@ class MDP:
         }
 
     def impulse_geometry(self, state, foot_pos_w, foot_rot_w) -> dict[str, torch.Tensor]:
-        geo = self.terrain.foot_contact_geometry(foot_pos_w, foot_rot_w)
+        geo = (
+            self.columns.geometry(foot_pos_w, foot_rot_w)
+            if self.columns is not None
+            else self.terrain.foot_contact_geometry(foot_pos_w, foot_rot_w)
+        )
         geo["ax"], geo["org"] = self.kin.joint_frames(state[0], state[1], state[4])
         return geo
 

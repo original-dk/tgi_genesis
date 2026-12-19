@@ -1,16 +1,20 @@
 # TGI Genesis
 
-## v0.5.4.24 薄板训练（Impulse H48）
+## v0.5.4.25 薄板训练（Impulse + FootColumn、SGS、H32）
 
-薄板训练沿用 [config_amp_plank.json](config_amp_plank.json)。当前配置使用与 .23 相同的 Impulse WM 和 H48 策略，从平地权重继续时先进行 300 轮地形适应，再恢复策略更新。默认目标为累计 60,000 轮，输出到 `runs/v0.5.4.24-impulse-plank`。
+薄板训练沿用 [config_amp_plank.json](config_amp_plank.json) 和 .24 的奖励。默认训练到累计 60,000 轮，输出到 `runs/v0.5.4.25-impulse-sgs`。首次加载 .23 平地权重时，地形配置覆盖 checkpoint 的更新频率和策略预测长度。每轮更新 WM 4 次，WM 训练窗口为 8 步。前 1,000 轮更新 WM 和落脚点预测器，暂停策略、Critic 和 AMP 判别器更新。适应期结束后，每轮尝试 1 次 H32 策略更新，仍启用 WM 和梯度保护。
 
 ```bash
 # 首次从 .23 平地权重转入薄板
 python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.23-impulse-flat-amp/last.pt
 
-# 中断后从 .24 继续
-python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.24-impulse-plank/last.pt
+# 中断后从 .25 继续，沿用已保存的适应截止轮次
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.25-impulse-sgs/last.pt
 ```
+
+- **FootColumn** 保留 .23 模型参数，新增 128 维足部几何输入和 8 维侧壁输出。输入权重补零，侧壁载荷门偏置初始化为 −4。首次扩展时重建 WM 优化器，保留策略和 Critic 的优化器状态。
+- **SGS** 按 10 行、6 列（4 列薄板、2 列平地）、4 个出生区域和 4 个行进方向采样。板高上限沿用 10 cm。从全等级均匀采样开始，按最近 16 次结果向目标成功率 0.8 调整，邻级系数 0.25。薄板移动指令使用方向分区设定航向。平地保留 AMP 的直接速度指令，重置时旋转动作帧及其世界系速度来对齐初始行进方向。站立和原地转向沿用 AMP 模式。相同地形配置续训时恢复成功记录。查看 `mean_level`、`sgs_mean_success`、`sgs_eff_configs` 和 `sgs_target_band`。
+- **pg_event** 当任一脚的新增接触概率与足底支撑不足程度的乘积超过 0.3，策略回报保留该步奖励，并在该步之后的状态用 Critic 估值。Critic 的 TD 目标仍使用完整轨迹。`pg_event_share` 记录触发条件的想象步占比。
 
 [plank_rewards.py](src/tgi_genesis/plank_rewards.py) 统一计算仿真与想象训练中的地形奖励。保留 `swing_clearance`、`foothold` 和 `edge`，关闭 `gait_flight` 和 `touchdown_velocity`。以下三项使用 m05 的初始系数，分别由 `reward.cross.motion` 和 `reward.land.impact` 控制。
 

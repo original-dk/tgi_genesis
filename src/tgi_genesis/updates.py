@@ -20,6 +20,7 @@ from .mdp import (
     turn_progress_reward,
     unflatten_state,
 )
+from .rotations import yaw_mat
 from .timing import TrainingTimer
 
 # Floor of the per-dimension state error scale: pos(3), rot(3), lin_vel(3), ang_vel(3), q(29), qd(29)
@@ -27,6 +28,17 @@ ERR_FLOOR = (3e-3,) * 3 + (5e-3,) * 3 + (2e-2,) * 3 + (5e-2,) * 3 + (3e-3,) * NU
 
 
 SYM_METRICS = ("sym_loss", "sym_loss_turn", "sym_loss_walk", "sym_loss_jog", "sym_loss_idle")
+
+
+@torch.no_grad()
+def touchdown_cut(contact, initial, unsupported, threshold):
+    """Match .4: detect a new contact on a poorly supported sole, independently per foot."""
+    previous = torch.cat((initial.unsqueeze(0), contact[:-1]), dim=0)
+    event = (contact * (1.0 - previous) * unsupported).amax(-1) > threshold
+    horizon = contact.shape[0]
+    steps = torch.arange(horizon, device=contact.device)[:, None]
+    end = torch.where(event, steps, horizon - 1).amin(0)
+    return end, steps <= end, event.float().mean()
 
 
 def policy_symmetry_loss(
@@ -107,6 +119,7 @@ class TrainingUpdates:
         self.timer = TrainingTimer(config.profile_speed, self.device)
         self.err_floor = torch.tensor(ERR_FLOOR, device=self.device)
         self.imag_unroll = math.gcd(int(config.policy["horizon"]), 4)
+        self.pg_event = float(config.policy.get("pg_event", 0.0))
         self.sym_coef = float(config.policy.get("sym_coef", 0.0))
         self.sym_stats = torch.zeros(2, len(SYM_METRICS), device=self.device)
         self.sym_loss_fn = policy_symmetry_loss
@@ -160,7 +173,9 @@ class TrainingUpdates:
     def _rollout_aux(self, state, ctx):
         if self.impulse:
             return self.mdp.impulse_geometry(state, ctx["fp"], ctx["rot"][..., 1:3, :, :])
-        return ctx.get("col")
+        if self.mdp.columns is not None:
+            return self.mdp.columns.wm_features(ctx["fp"], ctx["rot"][..., 1:3, :, :], yaw_mat(state[1]))
+        return None
 
     def compute_wm_loss(
         self,
@@ -294,7 +309,7 @@ class TrainingUpdates:
         """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
         s_list, tf_list, fp_list, hb_list = [], [], [], []
         c_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], []
-        turn_list, rot_list, force_list = [], [], []
+        turn_list, rot_list, force_list, unsupported_list = [], [], [], []
         sym_obs, sym_extra = [], []
         for step in range(self.imag_unroll):
             if sym_indices is not None:
@@ -312,6 +327,8 @@ class TrainingUpdates:
                 xi_n,
             )
             ctx = self.mdp.context_pose(state)
+            if self.pg_event:
+                unsupported_list.append(ctx["unsupported_sole"])
             if self.mdp.plank_rewards is not None:
                 rot_list.append(ctx["rot"])
             if self.collect_plank_forces:
@@ -362,6 +379,7 @@ class TrainingUpdates:
             torch.stack(turn_list) if turn_list else None,
             torch.stack(rot_list) if rot_list else None,
             torch.stack(force_list) if force_list else None,
+            torch.stack(unsupported_list) if unsupported_list else None,
             (torch.cat(sym_obs), torch.cat(sym_extra)) if sym_obs else None,
         )
 
@@ -422,7 +440,7 @@ class TrainingUpdates:
         s_chunks = [[] for _ in range(6)]
         tf_chunks, fp_chunks, hb_chunks = [], [], []
         c_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], []
-        turn_chunks, rot_chunks, force_chunks = [], [], []
+        turn_chunks, rot_chunks, force_chunks, unsupported_chunks = [], [], [], []
         self.timer.record("pi_setup")
 
         n_chunks = horizon // self.imag_unroll
@@ -455,6 +473,7 @@ class TrainingUpdates:
                 turn_st,
                 rot_st,
                 force_st,
+                unsupported_st,
                 sym_st,
             ) = self.imagine_chunk(
                 state, tf, aux, obs, extra, a_prev, cmd_state, cmd, fresh_cmd_state, xi, xi_n, xy_d, z_d, use_fpm,
@@ -475,6 +494,8 @@ class TrainingUpdates:
             cn_chunks.append(cn_st)
             if rot_st is not None:
                 rot_chunks.append(rot_st)
+            if unsupported_st is not None:
+                unsupported_chunks.append(unsupported_st)
             if force_st is not None:
                 force_chunks.append(force_st)
             if turn_st is not None:
@@ -562,16 +583,28 @@ class TrainingUpdates:
             turn_score, _ = turn_progress_reward(torch.cat([prefix, *turn_chunks]), self.mdp.cfg)
             rewards = rewards + self.dt * self.mdp.cfg.w_turn_progress * turn_score
 
-        # Pure InstantAMP H-step discounted return + differentiable terminal Critic bootstrap
+        # Keep full-horizon diagnostics and TD targets even when the policy bootstraps earlier.
         alive = torch.cumprod(1.0 - dones, dim=0)
         alive_before = torch.cat((torch.ones(1, batch_size, device=dev), alive[:-1]), dim=0)
         final_survival = alive[-1]
         mean_imagined_reward = (alive_before * rewards).detach().sum(0) / horizon / self.dt
         disc = gamma ** torch.arange(horizon, device=dev, dtype=torch.float32).unsqueeze(-1)
-        G = (disc * alive_before * rewards).sum(dim=0)
-        ctx_end = {"tf": tf_h[-1], "fp": fp_h[-1]}
-        v_end = self.critic_fn(self.critic_features(state, c_h[-1], cn_h[-1], xi_n, ctx_end))
-        G = G + (gamma**horizon) * final_survival * v_end
+        if self.pg_event:
+            # Equivalent to .4's return recursion. Gather just the first event (or final
+            # step) per trajectory, keeping the event reward and the differentiable V(s_next).
+            end, keep, self.last_event_share = touchdown_cut(c_h, c0, torch.cat(unsupported_chunks), self.pg_event)
+            batch = torch.arange(batch_size, device=dev)
+            state_end = tuple(x[end, batch] for x in s_h)
+            ctx_end = {"tf": tf_h[end, batch], "fp": fp_h[end, batch]}
+            c_end, cmd_end = c_h[end, batch], cn_h[end, batch]
+            discount_end = disc[end, 0] * gamma * alive[end, batch]
+            disc = disc * keep
+        else:
+            state_end, c_end, cmd_end = state, c_h[-1], cn_h[-1]
+            ctx_end = {"tf": tf_h[-1], "fp": fp_h[-1]}
+            discount_end = (gamma**horizon) * final_survival
+        v_end = self.critic_fn(self.critic_features(state_end, c_end, cmd_end, xi_n, ctx_end))
+        G = (disc * alive_before * rewards).sum(dim=0) + discount_end * v_end
         loss = -G.mean()
 
         self.timer.record("pi_return")

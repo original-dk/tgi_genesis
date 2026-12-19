@@ -1,7 +1,6 @@
 """Flat and thin-plank InstantAMP training loop on Genesis with deployable perception.
 
-Each iteration follows InstantAMP's exact cadence:
-  collect(1) -> amp(2, noise-free envs) -> wm(3, Muon + wm_gate) -> fpm -> pi(2, Adam + BPTT + Critic)
+Each iteration collects transitions, then updates AMP, WM, FPM and policy/critic at configured rates.
 """
 
 from __future__ import annotations
@@ -95,7 +94,8 @@ class Trainer:
         self.impulse = wm_cfg.get("type") == "impulse"
         if self.impulse:
             self.world_model = ImpulseWorldModel(
-                self.mdp.terrain.wm_dim, tuple(wm_cfg["hidden"]), kin.joint_mask(CONTACT_BODIES)
+                self.mdp.terrain.wm_dim, tuple(wm_cfg["hidden"]), kin.joint_mask(CONTACT_BODIES),
+                column_dim=self.mdp.columns.feature_dim if self.mdp.columns is not None else 0,
             ).to(self.device)
         else:
             self.world_model = WorldModel(
@@ -479,6 +479,12 @@ class Trainer:
                 now = time.monotonic()
                 denom = max(self.sim_reward_count, 1) * self.sim.dt
                 if self.mixed:
+                    metrics["adapt_remaining"] = max(0, self.adapt_until - self.iteration)
+                    if self.updates.pg_event and "pi_loss" in metrics:
+                        metrics["pg_event_share"] = float(self.updates.last_event_share)
+                    if getattr(self.sim, "sgs", None) is not None:
+                        metrics.update(self.sim.sgs.stats())
+                        metrics["mean_level"] = float(self.sim.level.float().mean())
                     metrics.update(self.plank_monitor.report())
                     metrics["nonfinite_pi"] = self.updates.nonfinite_pi
                     self.plank_monitor = PlankMonitor()
@@ -532,6 +538,7 @@ class Trainer:
                 if config.profile_speed:
                     metrics.setdefault("pi_sym_ms", 0.0)
                 formatted = ", ".join(
+                    f'"{k}": {v:.6f}' if k == "pg_event_share" else
                     f'"{k}": {v:.{4 if ("loss" in k or "rate" in k) else 3}f}' if isinstance(v, float) else f'"{k}": {v}'
                     for k, v in metrics.items()
                 )
@@ -575,6 +582,9 @@ class Trainer:
             "nonfinite_pi": self.updates.nonfinite_pi,
             "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        sgs = getattr(self.sim, "sgs", None)
+        if sgs is not None:
+            state["sgs"] = {"outcomes": sgs.outcomes, "count": sgs.count}
         tmp = Path(str(path) + ".tmp")
         torch.save(state, tmp)
         tmp.replace(path)
@@ -610,6 +620,10 @@ class Trainer:
         self.updates.gn_ema = float(state.get("gn_ema", 0.0))
         self.updates.nonfinite_pi = int(state.get("nonfinite_pi", 0))
         if self.mixed:
+            sgs = getattr(self.sim, "sgs", None)
+            if sgs is not None and "sgs" in state and state["config"]["terrain"] == self.config.terrain:
+                sgs.outcomes.copy_(state["sgs"]["outcomes"])
+                sgs.count.copy_(state["sgs"]["count"])
             self.adapt_until = int(state.get("adapt_until", 0))
             if not state["config"]["terrain"].get("thin_plank_only"):
                 self.adapt_until = self.iteration + int(self.config.terrain["adapt_iters"])
