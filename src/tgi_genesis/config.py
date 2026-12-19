@@ -52,6 +52,8 @@ def load_config(
         saved_config = checkpoint["config"]
         if values["world_model"].get("type", "semi_implicit") != saved_config["world_model"].get("type", "semi_implicit"):
             raise ValueError("Cannot resume across world model types. Use the matching training config.")
+        if values["policy"].get("optimizer", "adam") != saved_config["policy"].get("optimizer", "adam"):
+            raise ValueError("Policy optimizer mismatch. Start a fresh run or resume with the matching config.")
         runtime_fields = (
             "device",
             "num_threads",
@@ -77,7 +79,7 @@ def load_config(
             # Keep trained widths and optimizer settings, but use the terrain update schedule.
             for section, keys in (
                 ("policy", ("horizon", "updates", "pg_event")),
-                ("world_model", ("batches", "use_foot_column_contact")),
+                ("world_model", ("batches", "use_foot_column_contact", "wm_gate")),
             ):
                 runtime_config[section] = {
                     **saved_config[section],
@@ -102,7 +104,13 @@ def load_config(
     if not 0 <= config.policy.get("pg_event", 0.0) <= 1:
         raise ValueError("policy.pg_event must be between 0 and 1")
     assert config.amp in ("none", "bf16"), "amp must be 'none' or 'bf16'"
-    assert config.env_steps >= 1
+    if hasattr(config, "utd"):
+        if hasattr(config, "env_steps") or not 0 < config.utd <= 1:
+            raise ValueError("Use either 0 < utd <= 1 or a fixed env_steps count")
+    else:
+        assert config.env_steps >= 1
+    if config.policy.get("optimizer", "adam") not in ("adam", "muon"):
+        raise ValueError("policy.optimizer must be adam or muon")
     assert 0.0 <= config.det_share < 1.0
     assert config.warmup_steps >= max(config.world_model["window"] + 1, config.amp_prior["frames"] + 1)
     assert config.buffer_steps >= config.warmup_steps

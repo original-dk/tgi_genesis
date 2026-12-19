@@ -32,7 +32,7 @@ from .mdp import (
     turn_progress_reward,
     unflatten_state,
 )
-from .optimizers import make_optimizer
+from .optimizers import MuonAdam, cosine_lr, make_optimizer, set_lr
 from .plank_monitor import PlankMonitor
 from .policy import Critic, Policy
 from .sim_genesis import GenesisLocoSim
@@ -112,7 +112,6 @@ class Trainer:
         self.fpm = FootholdPredictor(hidden_dims=tuple(fpm_cfg["hidden"])).to(self.device)
         self.fpm_trainer = FPMTrainer(self.fpm, lr=float(fpm_cfg["lr"]), huber_delta=float(fpm_cfg["huber_delta"]))
 
-        # InstantAMP optimizers: Muon on World Model, pure Adam on Policy & Critic (constant LR)
         self.opt_wm = make_optimizer(
             "muon",
             self.world_model,
@@ -120,8 +119,16 @@ class Trainer:
             muon_lr_mult=float(wm_cfg["muon_lr_mult"]),
             muon_min_dim=int(wm_cfg["muon_min_dim"]),
         )
-        self.opt_pi = make_optimizer("adam", self.policy, float(pi_cfg["lr"]), betas=(0.9, 0.95))
-        self.opt_v = make_optimizer("adam", self.critic, float(pi_cfg["critic_lr"]))
+        self.opt_pi = make_optimizer(
+            pi_cfg.get("optimizer", "adam"),
+            self.policy,
+            float(pi_cfg["lr"]),
+            betas=(0.9, 0.95),
+            muon_lr_mult=float(pi_cfg.get("muon_lr_mult", 1.0)),
+            muon_min_dim=int(pi_cfg.get("muon_min_dim", 128)),
+        )
+        # The corridor schedule shares the WM rate with the critic. Flat AMP sets its own rate.
+        self.opt_v = make_optimizer("adam", self.critic, float(pi_cfg.get("critic_lr", wm_cfg["lr"])))
 
         # InstantAMP det_share: noise-free envs feed the AMP discriminator; noisy envs explore
         det_share = float(config.det_share)
@@ -174,6 +181,7 @@ class Trainer:
 
         self.iteration = 0
         self.sim_steps = 0
+        self.collection_remainder = 0.0
         self.wall_offset = 0.0
         self.wm_ema = 0.0
         self.sim_reward_sum = torch.zeros((), device=self.device)
@@ -354,6 +362,35 @@ class Trainer:
                 self.sim.ep_ret[done_ids] = 0.0
             self.updates.timer.record("collect_buffer")
 
+    def next_collection_steps(self) -> int:
+        """Accumulate fractional simulator steps, e.g. 1, 1, 1, 2 at UTD 0.8."""
+        if not hasattr(self.config, "utd"):
+            return int(self.config.env_steps)
+        self.collection_remainder += 1.0 / self.config.utd
+        steps = int(self.collection_remainder)
+        self.collection_remainder -= steps
+        return steps
+
+    def set_learning_rates(self, iteration: int) -> dict[str, float]:
+        """Schedule from the absolute iteration, including the initial WM-only phase."""
+        pi_cfg = self.config.policy
+        decay_iters = int(pi_cfg.get("lr_decay_iters", 0))
+        if not decay_iters:
+            return {}
+        wm_lr = cosine_lr(float(self.config.world_model["lr"]), iteration, decay_iters)
+        pi_lr = cosine_lr(float(pi_cfg["lr"]), iteration, decay_iters)
+        mult_decay = int(pi_cfg.get("mult_decay_iters", 0))
+        if mult_decay > 0 and isinstance(self.opt_pi, MuonAdam):
+            start = float(pi_cfg["muon_lr_mult"])
+            self.opt_pi.muon_lr_mult = start + (1.0 - start) * min(1.0, iteration / mult_decay)
+        set_lr(self.opt_wm, wm_lr)
+        set_lr(self.opt_pi, pi_lr)
+        set_lr(self.opt_v, wm_lr)
+        rates = {"wm_lr": wm_lr, "pi_lr": pi_lr, "critic_lr": wm_lr}
+        if isinstance(self.opt_pi, MuonAdam):
+            rates["pi_muon_lr"] = pi_lr * self.opt_pi.muon_lr_mult
+        return rates
+
     def run(self) -> None:
         config = self.config
         output_dir = Path(config.log_dir)
@@ -384,7 +421,6 @@ class Trainer:
         wm_cfg = config.world_model
         pi_cfg = config.policy
         fpm_cfg = config.fpm
-        env_steps = int(config.env_steps)
         wm_batches = int(wm_cfg["batches"])
         wm_gate = float(wm_cfg["wm_gate"])
         pi_updates = int(pi_cfg["updates"])
@@ -394,11 +430,14 @@ class Trainer:
             self.updates.timer.start_iteration()
 
             # 1. Collect simulator steps
+            rates = self.set_learning_rates(it)
+            env_steps = self.next_collection_steps()
             self.collect(env_steps, self.fpm_active(it))
 
-            # 2. AMP discriminator updates on fresh noise-free windows (after WM-only warmup)
+            # 2. Mixed terrain trains the discriminator from iteration zero. The ramp controls style rewards.
             amp_ramp = self.amp_trainer.ramp(it)
-            amp_metrics = self.updates.update_amp() if it >= wm_only_iters and self.amp_trainer.cfg.lerp else {}
+            train_amp = self.amp_trainer.cfg.lerp and (self.mixed or it >= wm_only_iters)
+            amp_metrics = self.updates.update_amp() if train_amp else {}
 
             # 3. World model updates + InstantAMP wm_gate health check
             wm_losses: list[float] = []
@@ -427,6 +466,7 @@ class Trainer:
 
             metrics: dict[str, float | int] = {
                 "iteration": it + 1,
+                **rates,
                 "sim_steps": self.sim_steps,
                 "wm_loss": wm_now,
                 "wm_last_err": float(wm_last_err),
@@ -479,7 +519,7 @@ class Trainer:
                 now = time.monotonic()
                 denom = max(self.sim_reward_count, 1) * self.sim.dt
                 if self.mixed:
-                    metrics["adapt_remaining"] = max(0, self.adapt_until - self.iteration)
+                    metrics["adapt_remaining"] = max(0, wm_only_iters - self.iteration)
                     if self.updates.pg_event and "pi_loss" in metrics:
                         metrics["pg_event_share"] = float(self.updates.last_event_share)
                     if getattr(self.sim, "sgs", None) is not None:
@@ -538,6 +578,7 @@ class Trainer:
                 if config.profile_speed:
                     metrics.setdefault("pi_sym_ms", 0.0)
                 formatted = ", ".join(
+                    f'"{k}": {v:.8f}' if k.endswith("_lr") else
                     f'"{k}": {v:.6f}' if k == "pg_event_share" else
                     f'"{k}": {v:.{4 if ("loss" in k or "rate" in k) else 3}f}' if isinstance(v, float) else f'"{k}": {v}'
                     for k, v in metrics.items()
@@ -574,6 +615,7 @@ class Trainer:
             "opt_v": self.opt_v.state_dict(),
             "config": vars(self.config),
             "iteration": self.iteration,
+            "collection_remainder": self.collection_remainder,
             "sim_steps": self.sim_steps,
             "wall_time": wall_time,
             "wm_ema": self.wm_ema,
@@ -614,6 +656,7 @@ class Trainer:
         self.opt_pi.load_state_dict(state["opt_pi"])
         self.opt_v.load_state_dict(state["opt_v"])
         self.iteration = int(state["iteration"])
+        self.collection_remainder = float(state.get("collection_remainder", 0.0))
         self.sim_steps = int(state.get("sim_steps", 0))
         self.wall_offset = float(state.get("wall_time", 0.0))
         self.wm_ema = float(state.get("wm_ema", 0.0))

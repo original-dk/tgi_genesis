@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ import torch
 gs = pytest.importorskip("genesis")
 
 from tgi_genesis.config import load_config
+from tgi_genesis.optimizers import MuonAdam, cosine_lr
 from tgi_genesis.sim_genesis import GenesisLocoSim
 from tgi_genesis.trainer import Trainer
 
@@ -20,7 +22,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
     cfg = load_config(Path(__file__).resolve().parents[1] / "config_amp_plank.json")
     if not impulse:
         cfg.world_model = load_config(Path(__file__).resolve().parents[1] / "config_amp.json").world_model
-        cfg.world_model["use_foot_column_contact"] = True
+        cfg.world_model.update(use_foot_column_contact=True, wm_gate=0.0)
         cfg.reward["land"].pop("impact")
         cfg.reward["cross"].pop("motion")
     cfg.device = "cpu"
@@ -32,7 +34,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
     cfg.num_envs = 4
     cfg.buffer_steps, cfg.warmup_steps = 24, 16
     cfg.terrain.update(size=[4.0, 4.0], border_width=1.0, num_rows=2)
-    cfg.world_model.update(hidden=[64, 64], window=3, batches=1, batch_size=8, wm_gate=0)
+    cfg.world_model.update(hidden=[64, 64], window=3, batches=1, batch_size=8)
     cfg.policy.update(
         hidden=[64, 32],
         critic_hidden=[64, 32],
@@ -46,9 +48,11 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
     if impulse:
         # Keep the actual terrain cadence and unroll, shortening only the frozen interval.
         cfg.world_model["batches"] = 4
-        cfg.policy.update(horizon=32, wm_only_iters=1)
+        cfg.policy.update(hidden=[512, 256, 128], critic_hidden=[512, 256], horizon=32, wm_only_iters=1)
     cfg.fpm.update(hidden=[32, 32], batch_size=8, steps=1, bootstrap_iters=1)
-    cfg.amp_prior.update(hidden=[64, 32], steps=1, batch_size=16, delay_iters=0, ramp_iters=1)
+    cfg.amp_prior.update(hidden=[64, 32], steps=1, batch_size=16)
+    if not impulse:
+        cfg.amp_prior.update(delay_iters=0, ramp_iters=1)
     try:
         trainer = Trainer(cfg)
         assert isinstance(trainer.sim, GenesisLocoSim)
@@ -71,11 +75,28 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
         assert torch.isfinite(tr["f1"]).all()
 
         updates = trainer.updates
+        if impulse:
+            # A large loss relative to the historical EMA must not extend the frozen interval.
+            trainer.wm_ema = 1e-12
+            assert trainer.amp_trainer.ramp(500) == 0
+            assert trainer.amp_trainer.ramp(501) == pytest.approx(1 / 1200)
+            assert trainer.amp_trainer.ramp(1700) == 1
+            assert isinstance(trainer.opt_pi, MuonAdam) and len(trainer.opt_pi.matrices) == 3
+            assert isinstance(trainer.opt_v, torch.optim.Adam)
+            assert [m.out_features for m in trainer.critic.network if isinstance(m, torch.nn.Linear)] == [512, 256, 1]
+            for it, mult in ((0, 4), (850, 2.5), (1700, 1), (50000, 1), (100000, 1)):
+                trainer.set_learning_rates(it)
+                lr = cosine_lr(2e-4, it, 100000)
+                assert trainer.opt_pi.muon.param_groups[0]["lr"] == pytest.approx(mult * lr)
+                for opt in (trainer.opt_pi.adam, trainer.opt_v, trainer.opt_wm.muon, trainer.opt_wm.adam):
+                    assert opt.param_groups[0]["lr"] == pytest.approx(lr)
         with (
             patch.object(updates, "update_world_model", wraps=updates.update_world_model) as wm_step,
+            patch.object(updates, "update_amp", wraps=updates.update_amp) as amp_step,
             patch.object(updates, "update_policy", wraps=updates.update_policy) as pi_step,
         ):
             trainer.run()
+        assert amp_step.call_count == 2
         assert wm_step.call_count == (8 if impulse else 2)
         assert pi_step.call_count == (1 if impulse else 2)
         assert trainer.iteration == 2
@@ -87,10 +108,19 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse):
         saved = tmp_path / "genesis_run" / "last.pt"
         assert saved.exists()
         if impulse:
+            metrics = [json.loads(line) for line in saved.with_name("metrics.jsonl").read_text().splitlines()]
+            assert metrics[0]["amp_ramp"] == 0 and "amp_loss" in metrics[0]
+            assert metrics[0]["pi_muon_lr"] == 8e-4 and "pi_loss" not in metrics[0]
+            assert metrics[1]["pi_updates_window"] == 1
+            assert trainer.opt_pi.muon.state and trainer.opt_pi.adam.state
+            assert trainer.sim_steps == (cfg.warmup_steps + 2) * cfg.num_envs
+            assert trainer.collection_remainder == 0.5
+            trainer.collection_remainder = 0.0
             counts = trainer.sim.sgs.count.clone()
             trainer.sim.sgs.count.zero_()
             cfg.iterations = 3
             trainer.load(saved)
+            assert [trainer.next_collection_steps() for _ in range(6)] == [1, 2, 1, 1, 1, 2]
             torch.testing.assert_close(trainer.sim.sgs.count, counts)
             assert trainer.adapt_until == 0
     finally:

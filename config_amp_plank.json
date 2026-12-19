@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.25-impulse-sgs",
+  "log_dir": "runs/v0.5.4.26-impulse-muon",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -13,9 +13,9 @@
   "amp": "bf16",
   "compile_world_model": true,
   "compile_policy": true,
-  "num_envs": 4096,
-  "env_steps": 1,
-  "buffer_steps": 200,
+  "num_envs": 8192,
+  "utd": 0.8,
+  "buffer_steps": 100,
   "warmup_steps": 32,
   "det_share": 0.5,
   "action_noise": 0.3,
@@ -49,7 +49,6 @@
     "phys_res": 0.02,
     "hurdle_max_h": 0.1,
     "plank_vx": 2.0,
-    "adapt_iters": 1000,
     "sgs_spawns": 4,
     "sgs_dirs": 4,
     "sgs_window": 16,
@@ -100,10 +99,10 @@
     "batch_size": 2048,
     "contact_weight": 0.5,
     "force_weight": 0.5,
-    "lr": 0.0004,
+    "lr": 0.0002,
     "muon_min_dim": 1,
     "muon_lr_mult": 1.0,
-    "wm_gate": 2.0
+    "wm_gate": 0.0
   },
   "policy": {
     "hidden": [
@@ -113,15 +112,18 @@
     ],
     "critic_hidden": [
       512,
-      512,
       256
     ],
     "horizon": 32,
     "pg_event": 0.3,
     "batch_size": 2048,
     "updates": 1,
-    "lr": 0.0003,
-    "critic_lr": 0.0003,
+    "optimizer": "muon",
+    "lr": 0.0002,
+    "muon_min_dim": 128,
+    "muon_lr_mult": 4.0,
+    "mult_decay_iters": 1700,
+    "lr_decay_iters": 100000,
     "grad_clip": 1.0,
     "gn_gate": 10.0,
     "ema": 0.995,
@@ -131,7 +133,7 @@
     "sym_coef": 2.0,
     "critic_epochs": 5,
     "critic_minibatches": 4,
-    "wm_only_iters": 200
+    "wm_only_iters": 300
   },
   "fpm": {
     "hidden": [
@@ -163,7 +165,7 @@
     "batch_size": 4096,
     "steps": 2,
     "recent": 100,
-    "delay_iters": 400,
+    "delay_iters": 500,
     "ramp_iters": 1200
   },
   "reward": {

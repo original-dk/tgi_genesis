@@ -1,18 +1,28 @@
 # TGI Genesis
 
-## v0.5.4.25 薄板训练（Impulse + FootColumn、SGS、H32）
+## v0.5.4.26 薄板从零训练（Impulse + Muon、SGS、H32）
 
-薄板训练沿用 [config_amp_plank.json](config_amp_plank.json) 和 .24 的奖励。默认训练到累计 60,000 轮，输出到 `runs/v0.5.4.25-impulse-sgs`。首次加载 .23 平地权重时，地形配置覆盖 checkpoint 的更新频率和策略预测长度。每轮更新 WM 4 次，WM 训练窗口为 8 步。前 1,000 轮更新 WM 和落脚点预测器，暂停策略、Critic 和 AMP 判别器更新。适应期结束后，每轮尝试 1 次 H32 策略更新，仍启用 WM 和梯度保护。
+沿用 [config_amp_plank.json](config_amp_plank.json) 和 .25 的地形奖励，默认从零训练 60,000 轮，输出到 `runs/v0.5.4.26-impulse-muon`。首次启动请省略 `--resume`，旧版 Adam 策略的 checkpoint 与本版优化器不兼容。平地配置保持不变。
 
 ```bash
-# 首次从 .23 平地权重转入薄板
-python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.23-impulse-flat-amp/last.pt
+# 从零训练
+python -m tgi_genesis.train --config config_amp_plank.json
 
-# 中断后从 .25 继续，沿用已保存的适应截止轮次
-python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.25-impulse-sgs/last.pt
+# 仅在本次 .26 训练中断后使用
+python -m tgi_genesis.train --config config_amp_plank.json --resume runs/v0.5.4.26-impulse-muon/last.pt
 ```
 
-- **FootColumn** 保留 .23 模型参数，新增 128 维足部几何输入和 8 维侧壁输出。输入权重补零，侧壁载荷门偏置初始化为 −4。首次扩展时重建 WM 优化器，保留策略和 Critic 的优化器状态。
+下表按从 0 开始的训练循环索引 `it` 计数。日志的 `iteration` 记录已完成的轮数，等于 `it + 1`。
+
+| 训练阶段 | 更新安排 |
+|---|---|
+| 0–299 | 每轮更新 WM 4 次，正常训练落脚点预测器和 AMP 判别器。暂停 Policy 和 Critic。 |
+| 300–500 | 每轮开始尝试 1 次 H32 策略更新并训练 Critic。AMP 风格奖励系数仍为 0。 |
+| 501–1,700 | 风格奖励系数按 `(it - 500) / 1200` 增长，第 1,700 轮达到 1 并保持。 |
+
+- **采样** 使用 8,192 个环境，`utd=0.8`。每 4 轮依次采集 1、1、1、2 步，平均每轮新增 10,240 条转移。缓冲区长 100 步，WM 窗口 8 步，批量 2,048。
+- **优化器** WM 和 Policy 使用 MuonAdam，Policy 的两个维度都至少为 128 的权重矩阵使用 Muon。Critic 使用 Adam，隐藏层为 `[512, 256]`，学习率跟随 WM。三者基础学习率从 2e-4 按 100,000 轮余弦计划衰减至 2e-5。Policy 的 Muon 倍率从第 0 轮的 4 线性降到第 1,700 轮的 1，预热期也计入。关闭 WM 损失门控（`wm_gate=0`），保留策略梯度保护（`gn_gate=10`）。
+- **FootColumn** 为 Impulse WM 提供 128 维足部几何输入和 8 维侧壁输出。
 - **SGS** 按 10 行、6 列（4 列薄板、2 列平地）、4 个出生区域和 4 个行进方向采样。板高上限沿用 10 cm。从全等级均匀采样开始，按最近 16 次结果向目标成功率 0.8 调整，邻级系数 0.25。薄板移动指令使用方向分区设定航向。平地保留 AMP 的直接速度指令，重置时旋转动作帧及其世界系速度来对齐初始行进方向。站立和原地转向沿用 AMP 模式。相同地形配置续训时恢复成功记录。查看 `mean_level`、`sgs_mean_success`、`sgs_eff_configs` 和 `sgs_target_band`。
 - **pg_event** 当任一脚的新增接触概率与足底支撑不足程度的乘积超过 0.3，策略回报保留该步奖励，并在该步之后的状态用 Critic 估值。Critic 的 TD 目标仍使用完整轨迹。`pg_event_share` 记录触发条件的想象步占比。
 

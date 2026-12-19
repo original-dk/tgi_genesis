@@ -25,7 +25,9 @@ def test_flat_checkpoint_preserves_architecture_and_accepts_planks(tmp_path):
     # Recreate the legacy .22 column model experiment from the current plank template.
     legacy = json.loads(path.with_name("config_amp_plank.json").read_text(encoding="utf-8"))
     legacy["world_model"] = dict(load_config(path).world_model, use_foot_column_contact=True)
-    legacy["policy"].update(horizon=48, updates=2, pg_event=0.0)
+    legacy["policy"] = dict(load_config(path).policy, horizon=48, updates=2, pg_event=0.0)
+    legacy.pop("utd")
+    legacy["env_steps"] = 1
     legacy["terrain"]["adapt_iters"] = 300
     legacy["reward"]["land"].pop("impact")
     legacy["reward"]["cross"].pop("motion")

@@ -1,4 +1,4 @@
-"""Cross/land reward timing and flat-checkpoint compatibility."""
+"""Cross/land reward timing and terrain training configuration."""
 
 from pathlib import Path
 
@@ -405,19 +405,30 @@ def test_grouped_base_matches_milestone_coefficients():
     mixed = load_config(ROOT / "config_amp_plank.json")
     for key, value in flat.reward.items():
         assert mixed.reward[key] == value
-    assert mixed.amp_prior == flat.amp_prior
+    # Both runs start the style ramp 200 iterations after policy updates begin.
+    delay = mixed.policy["wm_only_iters"] + flat.amp_prior["delay_iters"] - flat.policy["wm_only_iters"]
+    assert mixed.amp_prior == dict(flat.amp_prior, delay_iters=delay)
     assert mixed.reward["base_scale"] == 1 - flat.amp_prior["lerp"]
     assert mixed.log_dir != flat.log_dir
 
 
-def test_impulse_plank_resume_from_flat_h48(tmp_path):
-    flat = load_config(ROOT / "config_amp_impulse.json")
-    saved = tmp_path / "flat.pt"
-    torch.save({"config": vars(flat)}, saved)
-    cfg = load_config(ROOT / "config_amp_plank.json", resume=str(saved))
-    assert cfg.world_model == dict(flat.world_model, batches=4, use_foot_column_contact=True)
-    assert flat.policy["horizon"] == 48
-    assert cfg.policy == dict(flat.policy, updates=1, horizon=32, pg_event=0.3)
-    assert cfg.terrain["thin_plank_only"] and cfg.terrain["adapt_iters"] == 1000
+def test_impulse_plank_cold_start_schedule():
+    cfg = load_config(ROOT / "config_amp_plank.json")
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.26-impulse-muon"
+    assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
+    assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
+    assert (cfg.world_model["batches"], cfg.world_model["window"], cfg.world_model["batch_size"]) == (4, 8, 2048)
+    pi = cfg.policy
+    assert pi["optimizer"] == "muon" and pi["critic_hidden"] == [512, 256]
+    assert pi["lr"] == cfg.world_model["lr"] == 2e-4 and pi["lr_decay_iters"] == 100000
+    assert (pi["horizon"], pi["updates"], pi["wm_only_iters"]) == (32, 1, 300)
+    assert (pi["gn_gate"], pi["pg_event"]) == (10.0, 0.3)
+    assert cfg.terrain["thin_plank_only"] and cfg.amp_prior["delay_iters"] == 500
     assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
-    assert Path(cfg.log_dir).name == "v0.5.4.25-impulse-sgs"
+
+
+def test_plank_config_rejects_old_adam_checkpoint(tmp_path):
+    saved = tmp_path / "old.pt"
+    torch.save({"config": vars(load_config(ROOT / "config_amp_impulse.json"))}, saved)
+    with pytest.raises(ValueError, match="Policy optimizer mismatch"):
+        load_config(ROOT / "config_amp_plank.json", resume=str(saved))
