@@ -114,7 +114,7 @@
       512,
       256
     ],
-    "horizon": 32,
+    "horizon": 48,
     "pg_event": 0.3,
     "batch_size": 2048,
     "updates": 1,

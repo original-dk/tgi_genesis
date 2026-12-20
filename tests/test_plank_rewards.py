@@ -421,7 +421,7 @@ def test_impulse_plank_cold_start_schedule():
     pi = cfg.policy
     assert pi["optimizer"] == "muon" and pi["critic_hidden"] == [512, 256]
     assert pi["lr"] == cfg.world_model["lr"] == 2e-4 and pi["lr_decay_iters"] == 100000
-    assert (pi["horizon"], pi["updates"], pi["wm_only_iters"]) == (32, 1, 300)
+    assert (pi["horizon"], pi["updates"], pi["wm_only_iters"]) == (48, 1, 300)
     assert (pi["gn_gate"], pi["pg_event"]) == (10.0, 0.3)
     assert cfg.terrain["thin_plank_only"] and cfg.amp_prior["delay_iters"] == 500 and cfg.amp_prior["steps"] == 1
     assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
@@ -430,7 +430,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.28-amp-policy-balance"
+    assert Path(flat.log_dir).name == "v0.5.4.29-amp-balance-h48"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )
