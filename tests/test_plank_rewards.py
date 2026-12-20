@@ -237,7 +237,7 @@ def test_swing_clearance_zero_when_above_envelope_or_stance():
         mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
     )
     assert metrics["reward/swing_clearance"].abs().max() == 0
-    assert metrics["reward/foothold"][2] < 0
+    assert metrics["term/foothold"][2] > 0.2 and metrics["term/foothold"][0] == 0
     assert reward[2] < 0
 
 
@@ -294,8 +294,9 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
     # 1-row rim step receives full span penalty matching dead-center step (no 9x dilution).
     torch.testing.assert_close(metrics["raw/foothold"][1], metrics["raw/foothold"][2], atol=1e-4, rtol=1e-4)
     assert metrics["raw/foothold"][1].item() > 0.9
-    assert metrics["reward/foothold"][1].item() < -0.5
-    reward.sum().backward()
+    assert metrics["term/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
+    assert metrics["term/foothold"][1].item() == pytest.approx(0.25, abs=0.02)
+    metrics["term/foothold"].sum().backward()
     assert ctx["fp"].grad[1, 0, 0] != 0.0
 
     # Uniform wide raised plateau (z=0.15 everywhere): span == 0 -> strictly zero foothold penalty.
@@ -342,8 +343,10 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
         drop_mdp, st_d, cx_d, ct_d, ct_d, torch.zeros_like(ct_d), cmd_d, torch.zeros(1, 2), 0.02
     )
     assert d_metrics["gate/land"][0].item() == 0.0
+    assert d_metrics["gate/cross"][0].item() == 0.0
     assert d_metrics["raw/foothold"][0].item() > 0.9
-    assert d_metrics["reward/foothold"][0].item() < -1.0 * drop_mdp.plank_rewards.land_scale
+    # Cross gate keeps foothold soft termination strictly zero outside obstacle crossings.
+    assert d_metrics["term/foothold"][0].item() == 0.0
 
 
 def test_gait_flight_penalizes_double_flight_up_to_2mps_and_is_zero_on_single_support():
@@ -415,7 +418,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "milestone-amp-plank-only-reward-h48"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.31-foothold-soft-term"
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
     assert (cfg.world_model["batches"], cfg.world_model["window"], cfg.world_model["batch_size"]) == (4, 8, 2048)

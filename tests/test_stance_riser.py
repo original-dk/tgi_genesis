@@ -117,7 +117,7 @@ def test_stance_cost_cross_only_and_no_contact_gradient():
     _, _, _, metrics = on.plank_rewards.compute(
         on, state, ctx, contact, contact, torch.zeros_like(contact), cmd_fwd, torch.zeros_like(contact), 0.02
     )
-    torch.testing.assert_close(metrics["reward/stance_riser"], -0.5 * cost.sum(-1))
+    torch.testing.assert_close(metrics["reward/stance_riser"], -0.5 * on.plank_rewards.cross_scale * cost.sum(-1))
 
 
 def test_riser_clearance_approach_only_along_travel_dir():

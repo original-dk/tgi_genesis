@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/milestone-amp-plank-only-reward-h48",
+  "log_dir": "runs/v0.5.4.31-foothold-soft-term",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -252,8 +252,9 @@
       "scale": 0.4,
       "placement": {
         "enabled": true,
+        "soft_term_alpha": 0.25,
         "weights": {
-          "foothold": -1.5,
+          "foothold": 0.0,
           "edge": -0.35
         }
       },

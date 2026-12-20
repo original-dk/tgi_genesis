@@ -533,10 +533,13 @@ class TrainingUpdates:
             ctx_all["rot"] = torch.cat(rot_chunks).flatten(0, 1)
             if force_chunks:
                 ctx_all["foot_forces"] = torch.cat(force_chunks).flatten(0, 1)
-            terrain_r, terrain_gate, _, _ = self.mdp.plank_rewards.compute(
+            terrain_r, terrain_gate, _, terrain_metrics = self.mdp.plank_rewards.compute(
                 self.mdp, s_all, ctx_all, c_h.flatten(0, 1), previous, pre_vz, cmd_all, start["recovery"], self.dt
             )
             rewards = rewards + terrain_r.view(horizon, batch_size)
+            if self.mdp.plank_rewards.foothold_term_alpha > 0.0:
+                fh_term = terrain_metrics["term/foothold"].view(horizon, batch_size)
+                dones = 1.0 - (1.0 - dones) * (1.0 - fh_term)
         if amp_ramp > 0.0 and lerp > 0.0:
             imag_frames = self.amp_frame_fn(s_all).view(horizon, batch_size, -1).transpose(0, 1)  # (B, H, 76)
             seq = torch.cat((win0, imag_frames), dim=1)  # (B, F + H, 76)

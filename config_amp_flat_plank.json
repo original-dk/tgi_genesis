@@ -252,8 +252,9 @@
       "scale": 0.4,
       "placement": {
         "enabled": true,
+        "soft_term_alpha": 0.25,
         "weights": {
-          "foothold": -1.5,
+          "foothold": 0.0,
           "edge": -0.35
         }
       },
