@@ -133,9 +133,10 @@ def test_motion_and_impact_gates_and_gradients():
     assert cross[4] == impact[4] and impact[4].item() == pytest.approx(14 / 15)
     for key in ("lin_z", "overspeed", "impact"):
         assert m[f"reward/{key}"][0] == m[f"reward/{key}"][-1] == 0
-    torch.testing.assert_close(m["reward/lin_z"], -0.125 * cross)
-    torch.testing.assert_close(m["reward/overspeed"], -0.16 * cross)
-    torch.testing.assert_close(m["reward/impact"], -2.4 * impact)
+    cs, ls = mdp.plank_rewards.cross_scale, mdp.plank_rewards.land_scale
+    torch.testing.assert_close(m["reward/lin_z"], -0.125 * cs * cross)
+    torch.testing.assert_close(m["reward/overspeed"], -0.16 * cs * cross)
+    torch.testing.assert_close(m["reward/impact"], -2.4 * ls * impact)
     (m["reward/lin_z"] + m["reward/overspeed"] + m["reward/impact"]).sum().backward()
     assert not vel.grad[0].any() and not forces.grad[:2].any()
     assert vel.grad[1, 0] < 0 and vel.grad[1, 2] > 0
@@ -342,7 +343,7 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
     )
     assert d_metrics["gate/land"][0].item() == 0.0
     assert d_metrics["raw/foothold"][0].item() > 0.9
-    assert d_metrics["reward/foothold"][0].item() < -1.0
+    assert d_metrics["reward/foothold"][0].item() < -1.0 * drop_mdp.plank_rewards.land_scale
 
 
 def test_gait_flight_penalizes_double_flight_up_to_2mps_and_is_zero_on_single_support():

@@ -206,7 +206,7 @@
     },
     "cross": {
       "enabled": true,
-      "scale": 1.0,
+      "scale": 0.4,
       "approach": {
         "enabled": false,
         "margin": 0.06,
@@ -249,7 +249,7 @@
     },
     "land": {
       "enabled": true,
-      "scale": 1.0,
+      "scale": 0.4,
       "placement": {
         "enabled": true,
         "weights": {
