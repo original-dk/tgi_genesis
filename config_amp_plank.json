@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.26-impulse-muon",
+  "log_dir": "runs/milestone-amp-plank-only-reward-h48",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,

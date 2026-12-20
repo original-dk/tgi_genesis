@@ -473,12 +473,13 @@ class GenesisLocoSim:
             plank = self.plank[env_ids]
             PlankRewards.clamp_command_state(commands, plank, self.plank_vx)
             self.sgs.align_commands(commands, self.sgs.cfg_id[env_ids], plank)
-            # Direct yaw commands have no heading controller. Rotate the whole RSI frame,
-            # including world velocities, so their initial travel still matches the SGS bin.
-            direct = (~plank) & (commands[:, 4:7] == 0).all(-1)
+            # Rotate the whole RSI frame (including world velocities) to match the SGS heading on
+            # moving plank spawns and flat direct-yaw spawns so travel starts aligned with the SGS bin.
+            moving = (commands[:, 5] == 0) & (commands[:, 6] == 0)
+            align_rsi = (plank & moving) | ((~plank) & (commands[:, 4:7] == 0).all(-1))
             yaw = torch.atan2(base_rot[:, 1, 0], base_rot[:, 0, 0])
             axis_angle = torch.zeros_like(base_pos)
-            axis_angle[:, 2] = (commands[:, 3] - yaw) * direct
+            axis_angle[:, 2] = (commands[:, 3] - yaw) * align_rsi
             rotation = so3_exp(axis_angle)
             base_rot = rotation @ base_rot
             base_quat = mat_to_quat(base_rot)
