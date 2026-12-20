@@ -590,10 +590,12 @@ class GenesisLocoSim:
         self.ep_len += 1
         timeout = self.ep_len >= self.max_episode_steps
         stalled = torch.zeros(self.N, dtype=torch.bool, device=self.device)
+        exited = torch.zeros(self.N, dtype=torch.bool, device=self.device)
         if self.has_terrain:
             # A tile exit ends the replay sequence without counting it as a fall.
             delta = state_next[0][:, :2] - self.env_origins[:, :2]
-            timeout |= (delta.abs() >= self.tile_half).any(-1)
+            exited = (delta.abs() >= self.tile_half).any(-1)
+            timeout |= exited
             if not self.evaluation and self.stall_seconds > 0.0:
                 cmd_xy = cmd[:, :2]
                 moving_plank = self.plank & (cmd_xy.norm(dim=-1) >= self.stall_min_cmd)
@@ -652,6 +654,7 @@ class GenesisLocoSim:
                     self.sgs.finish(
                         ids, state_next[0][ids, :2], cmd[ids, :2].norm(dim=-1),
                         self.ep_len[ids], self.max_episode_steps, self.dt,
+                        exited=(exited[ids] & ~term[ids] & ~stalled[ids]),
                     )
                 self.reset_envs(done_ids)
 

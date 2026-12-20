@@ -130,7 +130,7 @@ class TerrainSGS(SuccessGuidedSampler):
         self.cfg_id = torch.zeros(num_envs, dtype=torch.long, device=device)
         self.start_xy = torch.zeros(num_envs, 2, device=device)
         self.cmd_dist = torch.zeros(num_envs, device=device)
-        self.max_dist = grid.tile_size[0] / 2.0
+        self.max_dist = max(grid.tile_size[0] / 2.0 - 0.5, 1.0)
 
     def draw(self, env_ids):
         ids = self.sample(len(env_ids))
@@ -152,10 +152,12 @@ class TerrainSGS(SuccessGuidedSampler):
             commands[:, 4] = (moving & (plank | (commands[:, 4] > 0.5))).float()
         return commands
 
-    def finish(self, env_ids, xy, speed, steps, max_steps, dt):
+    def finish(self, env_ids, xy, speed, steps, max_steps, dt, exited=None):
         distance = (xy - self.start_xy[env_ids]).norm(dim=-1)
         remaining = (max_steps - steps).clamp(min=0).float() * dt
         commanded = self.cmd_dist[env_ids] + speed * remaining
         walked = distance > (0.8 * commanded).clamp(max=self.max_dist)
+        if exited is not None:
+            walked = walked | exited
         survived = steps >= max_steps - 1
         self.record(self.cfg_id[env_ids], torch.where(commanded >= 1.0, walked, survived))

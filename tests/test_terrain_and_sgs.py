@@ -134,9 +134,16 @@ def test_sgs_plank_curriculum_and_command_alignment():
     ids = torch.arange(4)
     sgs.cfg_id[:4] = ids
     sgs.cmd_dist[:4] = torch.tensor([1.0, 1.0, 0.0, 0.0])
-    sgs.finish(ids, torch.tensor([[2.1, 0], [1.5, 0], [0, 0], [0, 0]]),
+    sgs.finish(ids, torch.tensor([[2.1, 0], [1.4, 0], [0, 0], [0, 0]]),
                torch.tensor([1.0, 1.0, 0, 0]), torch.tensor([10, 10, 99, 80]), 100, 0.02)
     torch.testing.assert_close(sgs.success_rate()[:4], torch.tensor([1.0, 0, 1, 0]))
+    # Clean tile exit counts as walking success even when front-half spawn shortens distance below max_dist.
+    sgs.cfg_id[4:6] = torch.tensor([4, 5])
+    sgs.cmd_dist[4:6] = torch.tensor([1.0, 0.0])
+    sgs.finish(torch.tensor([4, 5]), torch.tensor([[1.4, 0], [1.4, 0]]),
+               torch.tensor([1.0, 0.0]), torch.tensor([10, 10]), 100, 0.02,
+               exited=torch.tensor([True, True]))
+    torch.testing.assert_close(sgs.success_rate()[4:6], torch.tensor([1.0, 0.0]))
     # The target is 80% success. A perfect score can receive as little weight as zero.
     sgs.record(torch.zeros(4, dtype=torch.long), torch.tensor([1, 1, 1, 0]))
     assert sgs.probs()[0] > sgs.probs()[1]
