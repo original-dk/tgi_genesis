@@ -253,7 +253,7 @@
       "placement": {
         "enabled": true,
         "weights": {
-          "foothold": -1.5,
+          "foothold": -3.0,
           "edge": -0.35
         }
       },
