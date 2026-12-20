@@ -96,13 +96,14 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
                 assert trainer.opt_pi.muon.param_groups[0]["lr"] == pytest.approx(mult * lr)
                 for opt in (trainer.opt_pi.adam, trainer.opt_v, trainer.opt_wm.muon, trainer.opt_wm.adam):
                     assert opt.param_groups[0]["lr"] == pytest.approx(lr)
+                assert trainer.amp_trainer.opt.param_groups[0]["lr"] == pytest.approx(cosine_lr(1e-4, it, 100000))
         with (
             patch.object(updates, "update_world_model", wraps=updates.update_world_model) as wm_step,
             patch.object(updates, "update_amp", wraps=updates.update_amp) as amp_step,
             patch.object(updates, "update_policy", wraps=updates.update_policy) as pi_step,
         ):
             trainer.run()
-        assert amp_step.call_count == 2
+        assert amp_step.call_count == (1 if impulse else 2)
         assert wm_step.call_count == (8 if impulse else 2)
         assert pi_step.call_count == (1 if impulse else 2)
         assert trainer.iteration == 2
@@ -115,7 +116,8 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
         assert saved.exists()
         if impulse:
             metrics = [json.loads(line) for line in saved.with_name("metrics.jsonl").read_text().splitlines()]
-            assert metrics[0]["amp_ramp"] == 0 and "amp_loss" in metrics[0]
+            assert metrics[0]["amp_ramp"] == 0 and "amp_loss" not in metrics[0] and "amp_loss" in metrics[1]
+            assert metrics[0]["amp_lr"] == pytest.approx(1e-4)
             assert metrics[0]["pi_muon_lr"] == 8e-4 and "pi_loss" not in metrics[0]
             assert metrics[1]["pi_updates_window"] == 1
             assert trainer.opt_pi.muon.state and trainer.opt_pi.adam.state

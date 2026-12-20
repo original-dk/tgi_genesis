@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.27-flat-plank-rewards",
+  "log_dir": "runs/v0.5.4.28-amp-policy-balance",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -163,7 +163,7 @@
     "drift": 0.01,
     "wrong_cond_frac": 0.15,
     "batch_size": 4096,
-    "steps": 2,
+    "steps": 1,
     "recent": 100,
     "delay_iters": 500,
     "ramp_iters": 1200

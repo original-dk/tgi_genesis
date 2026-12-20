@@ -380,6 +380,7 @@ class Trainer:
             return {}
         wm_lr = cosine_lr(float(self.config.world_model["lr"]), iteration, decay_iters)
         pi_lr = cosine_lr(float(pi_cfg["lr"]), iteration, decay_iters)
+        amp_lr = cosine_lr(float(self.amp_trainer.cfg.lr), iteration, decay_iters)
         mult_decay = int(pi_cfg.get("mult_decay_iters", 0))
         if mult_decay > 0 and isinstance(self.opt_pi, MuonAdam):
             start = float(pi_cfg["muon_lr_mult"])
@@ -387,7 +388,8 @@ class Trainer:
         set_lr(self.opt_wm, wm_lr)
         set_lr(self.opt_pi, pi_lr)
         set_lr(self.opt_v, wm_lr)
-        rates = {"wm_lr": wm_lr, "pi_lr": pi_lr, "critic_lr": wm_lr}
+        set_lr(self.amp_trainer.opt, amp_lr)
+        rates = {"wm_lr": wm_lr, "pi_lr": pi_lr, "critic_lr": wm_lr, "amp_lr": amp_lr}
         if isinstance(self.opt_pi, MuonAdam):
             rates["pi_muon_lr"] = pi_lr * self.opt_pi.muon_lr_mult
         return rates
@@ -435,9 +437,9 @@ class Trainer:
             env_steps = self.next_collection_steps()
             self.collect(env_steps, self.fpm_active(it))
 
-            # 2. Mixed terrain trains the discriminator from iteration zero. The ramp controls style rewards.
+            # 2. AMP discriminator updates start together with the policy after WM-only warmup.
             amp_ramp = self.amp_trainer.ramp(it)
-            train_amp = self.amp_trainer.cfg.lerp and (self.mixed or it >= wm_only_iters)
+            train_amp = bool(self.amp_trainer.cfg.lerp) and it >= wm_only_iters
             amp_metrics = self.updates.update_amp() if train_amp else {}
 
             # 3. World model updates + InstantAMP wm_gate health check

@@ -163,7 +163,7 @@
     "drift": 0.01,
     "wrong_cond_frac": 0.15,
     "batch_size": 4096,
-    "steps": 2,
+    "steps": 1,
     "recent": 100,
     "delay_iters": 500,
     "ramp_iters": 1200
