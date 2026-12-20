@@ -92,9 +92,10 @@ class PlankRewards:
 
         self.foothold_step_dz = float(self.land["placement"].get("step_dz", 0.03))
         self.foothold_step_temp = float(self.land["placement"].get("step_temp", 0.01))
-        self.foothold_term_alpha = float(self.land["placement"].get("soft_term_alpha", 0.0))
-        if not math.isfinite(self.foothold_term_alpha) or not 0.0 <= self.foothold_term_alpha <= 1.0:
+        raw_alpha = float(self.land["placement"].get("soft_term_alpha", 0.0))
+        if not math.isfinite(raw_alpha) or not 0.0 <= raw_alpha <= 1.0:
             raise ValueError("land.placement.soft_term_alpha must be finite and in [0, 1]")
+        self.foothold_term_alpha = raw_alpha if (self.land["enabled"] and self.land["placement"]["enabled"]) else 0.0
         self.flatness_clip = float(self.land["support"].get("clip", 0.05))
         self.overspeed_margin = float(self.cross.get("motion", {}).get("overspeed_margin", 0.1))
         self.impact_n = float(self.land.get("impact", {}).get("threshold_n", 360.0))

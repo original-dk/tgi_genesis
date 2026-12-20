@@ -348,6 +348,30 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
     # Cross gate keeps foothold soft termination strictly zero outside obstacle crossings.
     assert d_metrics["term/foothold"][0].item() == 0.0
 
+    # Disabling land or land.placement must disable foothold soft termination.
+    for disable in ("land", "placement"):
+        cfg_off = load_config(ROOT / "config_amp_plank.json")
+        if disable == "land":
+            cfg_off.reward["land"]["enabled"] = False
+        else:
+            cfg_off.reward["land"]["placement"]["enabled"] = False
+        off_mdp = MDP(
+            kin,
+            mdp.terrain,
+            torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
+            G1_JOINT_NAMES,
+            *kin.soft_joint_limits(0.9),
+            torch.full((NUM_JOINTS,), ACTION_SCALE),
+            RewardConfig(**cfg_off.reward),
+        )
+        assert off_mdp.plank_rewards.foothold_term_alpha == 0.0
+        st_o, cx_o, ct_o, cmd_o = trajectory(off_mdp, [1.49])
+        ct_o[:, 0] = 1.0
+        _, _, _, m_o = off_mdp.plank_rewards.compute(
+            off_mdp, st_o, cx_o, ct_o, ct_o, torch.zeros_like(ct_o), cmd_o, torch.zeros(1, 2), 0.02
+        )
+        assert m_o["term/foothold"][0].item() == 0.0
+
 
 def test_gait_flight_penalizes_double_flight_up_to_2mps_and_is_zero_on_single_support():
     mdp = make_mdp(legacy=True)
