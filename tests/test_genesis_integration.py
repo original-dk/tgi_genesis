@@ -128,7 +128,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
                 assert metrics[1]["amp_ramp"] == 1 and metrics[1]["style_sim_r"] > 0
                 for row in metrics:
                     assert row["gate/amp"] == 1
-                    for key in ("plank_share", "gate/cross", "gate/land", "gate/impact", "terrain_sim_r",
+                    for key in ("plank_share", "gate/cross", "gate/land", "gate/impact", "gate/lin_z", "terrain_sim_r",
                                 "reward/cross", "reward/land", "reward/amp_transfer"):
                         assert row[key] == 0
             else:

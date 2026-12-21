@@ -154,3 +154,25 @@ def test_sgs_duplicate_outcomes_keep_last_window():
     sgs = SuccessGuidedSampler(2, "cpu", window=3)
     sgs.record(torch.tensor([0, 0, 0, 1, 0, 0, 0]), torch.tensor([1, 1, 1, 1, 0, 0, 1]))
     torch.testing.assert_close(sgs.success_rate(), torch.tensor([1 / 3, 1.0]))
+
+
+def test_thin_plank_random_hurdle_spacing():
+    import numpy as np
+
+    grid = generate_terrain_grid(
+        size=(8, 8), border_width=4.0, num_rows=6, num_cols=3, thin_plank_only=True,
+        hurdle_spacing=(0.55, 2.0), seed=42, track_hurdles=True,
+    )
+    res = grid.res
+    tile_nx = round(8.0 / res)
+    border_n = round(4.0 / res)
+    ring_counts = []
+    for row in range(6):
+        x0 = border_n + row * tile_nx
+        y0 = border_n
+        mid_y = y0 + tile_nx // 2
+        profile = grid.hurdle_kind[x0 + tile_nx // 2 : x0 + tile_nx, mid_y] > 0
+        starts = np.flatnonzero(profile & ~np.r_[False, profile[:-1]])
+        ring_counts.append(len(starts))
+        assert 1 <= len(starts) <= 5
+    assert min(ring_counts) < max(ring_counts)

@@ -2,9 +2,9 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.32-foothold-w3",
+  "log_dir": "runs/v0.5.4.34-v32-amp-polish",
   "resume": null,
-  "iterations": 60000,
+  "iterations": 80000,
   "max_hours": null,
   "ckpt_every": 500,
   "log_every": 50,
@@ -48,6 +48,10 @@
     "thin_plank_only": true,
     "phys_res": 0.02,
     "hurdle_max_h": 0.1,
+    "hurdle_spacing": [
+      0.55,
+      2.0
+    ],
     "plank_vx": 2.0,
     "sgs_spawns": 4,
     "sgs_dirs": 4,
@@ -222,7 +226,7 @@
         "full_distance_vel_gain": 0.05,
         "margin": 0.04,
         "weights": {
-          "swing_clearance": -8.0,
+          "swing_clearance": -10.0,
           "gait_flight": 0.0,
           "foot_collision": 0.0,
           "obstacle_clearance": 0.0
@@ -231,6 +235,7 @@
       "motion": {
         "enabled": true,
         "overspeed_margin": 0.1,
+        "lin_z_recovery_seconds": 0.15,
         "weights": {
           "lin_z": -0.5,
           "overspeed": -4.0
@@ -266,6 +271,7 @@
       "impact": {
         "enabled": true,
         "threshold_n": 360.0,
+        "recovery_seconds": 0.15,
         "weights": {
           "impact": -1.0
         }
@@ -288,7 +294,7 @@
       "cross_amp": 0.3,
       "recovery_amp": 0.8,
       "recovery_seconds": 0.3,
-      "transfer_mode": "track_lin"
+      "transfer_mode": "track_lin_xy"
     }
   }
 }
