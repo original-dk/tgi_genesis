@@ -425,7 +425,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.34-v32-amp-polish"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.35-edge-w15"
     assert cfg.iterations == 80000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -442,6 +442,7 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.15
     assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -10.0
     assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -3.0
+    assert cfg.reward["land"]["placement"]["weights"]["edge"] == -1.5
     assert cfg.reward["gates"]["recovery_seconds"] == 0.3
     assert cfg.reward["gates"]["transfer_mode"] == "track_lin_xy"
 

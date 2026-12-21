@@ -259,7 +259,7 @@
         "enabled": true,
         "weights": {
           "foothold": -3.0,
-          "edge": -0.35
+          "edge": -1.5
         }
       },
       "support": {

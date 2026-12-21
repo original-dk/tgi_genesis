@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.34-v32-amp-polish",
+  "log_dir": "runs/v0.5.4.35-edge-w15",
   "resume": null,
   "iterations": 80000,
   "max_hours": null,
@@ -259,7 +259,7 @@
         "enabled": true,
         "weights": {
           "foothold": -3.0,
-          "edge": -0.35
+          "edge": -1.5
         }
       },
       "support": {
