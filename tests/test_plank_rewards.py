@@ -12,7 +12,7 @@ from tgi_genesis.heightmap import TerrainFeatures
 from tgi_genesis.kinematics import G1Kinematics
 from tgi_genesis.mdp import MDP, RewardConfig
 from tgi_genesis.plank_monitor import PlankMonitor
-from tgi_genesis.plank_rewards import recovery_trace, touchdown_velocity
+from tgi_genesis.plank_rewards import recovery_trace, shorten_recovery, touchdown_velocity
 from tgi_genesis.play import Board
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,6 +103,8 @@ def test_recovery_is_causal_per_foot_and_chunk_independent():
     for signal, target in zip(overlap, expected, strict=True):
         initial = recovery_trace(signal[None], initial, 0.02, 0.30)[0]
         torch.testing.assert_close(initial, target)
+    expected_short = recovery_trace(overlap, torch.zeros(2, 2), 0.02, 0.15)
+    torch.testing.assert_close(shorten_recovery(expected, 0.30, 0.15), expected_short)
 
 
 def test_touchdown_penalizes_fast_descent_only_at_contact_onset():
@@ -117,30 +119,34 @@ def test_touchdown_penalizes_fast_descent_only_at_contact_onset():
 
 def test_motion_and_impact_gates_and_gradients():
     mdp = make_mdp()
-    # Flat, approach, close, overlap, recovery, then flat again.
+    # Flat, approach, close, overlap, post-board recovery (dt=0.02: i=4..10 within 0.15s, i=11..17 only in 0.30s), flat.
     state, ctx, c, cmd = trajectory(mdp, [0.0, 1.08, 1.36, 1.60] + [2.0] * 16)
     vel = torch.tensor([[0.9, 0.0, -0.5]] * len(c), requires_grad=True)
     state = (*state[:2], vel, *state[3:])
-    # Both feet contribute, including the opposite foot during the leading foot's recovery.
+    # Only foot 0 crosses the board; foot 1 stays at x=0 and must not receive impact penalty.
     forces = torch.tensor([[[300.0, 0, 400.0], [0, 0, 460.0]]] * len(c), requires_grad=True)
     ctx["foot_forces"] = forces
     _, _, _, m = mdp.plank_rewards.compute(mdp, state, ctx, c, c, c, cmd, torch.zeros(1, 2), 0.02)
-    cross, impact = m["gate/cross"], m["gate/impact"]
-    assert not cross.requires_grad and not impact.requires_grad
-    assert 0 < cross[1] < 1 and impact[1] == 0
-    assert cross[2] == 1 and 0 < impact[2] < 1
-    assert cross[3] == impact[3] == 1
-    assert cross[4] == impact[4] and impact[4].item() == pytest.approx(14 / 15)
+    cross, impact, lin_z_gate, land = m["gate/cross"], m["gate/impact"], m["gate/lin_z"], m["gate/land"]
+    assert not cross.requires_grad and not impact.requires_grad and not lin_z_gate.requires_grad
+    assert 0 < cross[1] < 1 and impact[1] == 0 and lin_z_gate[1] == 0
+    assert cross[2] == 1 and impact[2] == 0 and lin_z_gate[2] == 0
+    assert cross[3] == impact[3] == lin_z_gate[3] == land[3] == 1
+    assert cross[4] == land[4] and land[4].item() == pytest.approx(14 / 15)
+    assert impact[4].item() == pytest.approx(13 / 15) and lin_z_gate[4].item() == pytest.approx(13 / 15)
+    assert impact[10].item() == pytest.approx(1 / 15) and lin_z_gate[10].item() == pytest.approx(1 / 15)
+    assert impact[11].item() == 0.0 and lin_z_gate[11].item() == 0.0 and land[11].item() == pytest.approx(7 / 15)
     for key in ("lin_z", "overspeed", "impact"):
         assert m[f"reward/{key}"][0] == m[f"reward/{key}"][-1] == 0
     cs, ls = mdp.plank_rewards.cross_scale, mdp.plank_rewards.land_scale
-    torch.testing.assert_close(m["reward/lin_z"], -0.125 * cs * cross)
+    torch.testing.assert_close(m["reward/lin_z"], -0.125 * cs * lin_z_gate)
     torch.testing.assert_close(m["reward/overspeed"], -0.16 * cs * cross)
-    torch.testing.assert_close(m["reward/impact"], -2.4 * ls * impact)
+    torch.testing.assert_close(m["reward/impact"], -1.4 * ls * impact)
     (m["reward/lin_z"] + m["reward/overspeed"] + m["reward/impact"]).sum().backward()
-    assert not vel.grad[0].any() and not forces.grad[:2].any()
-    assert vel.grad[1, 0] < 0 and vel.grad[1, 2] > 0
-    assert forces.grad[3, 0, 0] < 0 and forces.grad[4, 1, 2] < 0
+    assert not vel.grad[0].any() and not forces.grad[:3].any() and not forces.grad[:, 1].any()
+    assert vel.grad[1, 0] < 0 and vel.grad[1, 2] == 0
+    assert vel.grad[3, 2] > 0 and vel.grad[4, 2] > 0 and vel.grad[11, 2] == 0
+    assert forces.grad[3, 0, 0] < 0 and forces.grad[4, 0, 2] < 0 and not forces.grad[11:].any()
     assert ctx["fp"].grad is None
 
 
@@ -442,17 +448,22 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.31-foothold-soft-term"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.33-foothold-soft-opt-amp"
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
     assert (cfg.world_model["batches"], cfg.world_model["window"], cfg.world_model["batch_size"]) == (4, 8, 2048)
     pi = cfg.policy
-    assert pi["optimizer"] == "muon" and pi["critic_hidden"] == [512, 256]
-    assert pi["lr"] == cfg.world_model["lr"] == 2e-4 and pi["lr_decay_iters"] == 100000
+    assert pi["optimizer"] == "adam" and pi["critic_hidden"] == [512, 256]
+    assert pi["lr"] == 4e-4 and cfg.world_model["lr"] == 2e-4 and pi["lr_decay_iters"] == 100000
     assert (pi["horizon"], pi["updates"], pi["wm_only_iters"]) == (48, 1, 300)
     assert (pi["gn_gate"], pi["pg_event"]) == (10.0, 0.3)
-    assert cfg.terrain["thin_plank_only"] and cfg.amp_prior["delay_iters"] == 500 and cfg.amp_prior["steps"] == 1
+    assert cfg.terrain["thin_plank_only"] and cfg.terrain["flat_share"] == 0.5
+    assert cfg.amp_prior["delay_iters"] == 500 and cfg.amp_prior["steps"] == 1
     assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
+    assert cfg.reward["land"]["impact"]["recovery_seconds"] == 0.15
+    assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.15
+    assert cfg.reward["gates"]["recovery_seconds"] == 0.3
+    assert cfg.reward["land"]["placement"]["soft_term_alpha"] == 0.25
 
 
 def test_flat_control_only_changes_physics_and_log_dir():
@@ -464,8 +475,10 @@ def test_flat_control_only_changes_physics_and_log_dir():
     )
 
 
-def test_plank_config_rejects_old_adam_checkpoint(tmp_path):
+def test_plank_config_rejects_mismatched_optimizer_checkpoint(tmp_path):
     saved = tmp_path / "old.pt"
-    torch.save({"config": vars(load_config(ROOT / "config_amp_impulse.json"))}, saved)
+    saved_cfg = vars(load_config(ROOT / "config_amp_plank.json"))
+    saved_cfg["policy"] = dict(saved_cfg["policy"], optimizer="muon")
+    torch.save({"config": saved_cfg}, saved)
     with pytest.raises(ValueError, match="Policy optimizer mismatch"):
         load_config(ROOT / "config_amp_plank.json", resume=str(saved))

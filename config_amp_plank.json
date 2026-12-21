@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.31-foothold-soft-term",
+  "log_dir": "runs/v0.5.4.33-foothold-soft-opt-amp",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -46,6 +46,7 @@
     "field_window": 0.5,
     "field_hole": 0.25,
     "thin_plank_only": true,
+    "flat_share": 0.5,
     "phys_res": 0.02,
     "hurdle_max_h": 0.1,
     "plank_vx": 2.0,
@@ -118,8 +119,8 @@
     "pg_event": 0.3,
     "batch_size": 2048,
     "updates": 1,
-    "optimizer": "muon",
-    "lr": 0.0002,
+    "optimizer": "adam",
+    "lr": 0.0004,
     "muon_min_dim": 128,
     "muon_lr_mult": 4.0,
     "mult_decay_iters": 1700,
@@ -231,6 +232,7 @@
       "motion": {
         "enabled": true,
         "overspeed_margin": 0.1,
+        "lin_z_recovery_seconds": 0.15,
         "weights": {
           "lin_z": -0.5,
           "overspeed": -4.0
@@ -267,6 +269,7 @@
       "impact": {
         "enabled": true,
         "threshold_n": 360.0,
+        "recovery_seconds": 0.15,
         "weights": {
           "impact": -1.0
         }

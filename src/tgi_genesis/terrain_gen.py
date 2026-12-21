@@ -466,6 +466,7 @@ def generate_terrain_grid(
     stairs_only: bool = False,
     hurdle_only: bool = False,
     thin_plank_only: bool = False,
+    flat_share: float = 0.3,
     hurdle_cols: int = 0,
     hurdle_max_h: float = 0.12,
     phys_res: float | None = None,
@@ -490,8 +491,10 @@ def generate_terrain_grid(
         col_type = np.array([0] * n_dn + [1] * n_up + [2] * n_flat, dtype=np.int64)
         proportions = np.array([n_dn, n_up, n_flat], dtype=np.float32) / float(num_cols)
     elif thin_plank_only:
+        if not 0.0 < flat_share < 1.0:
+            raise ValueError(f"flat_share must be in (0, 1), got {flat_share}")
         terrain_names = ["thin_hurdles", "flat"]
-        n_flat = max(1, round(0.3 * num_cols))
+        n_flat = max(1, round(flat_share * num_cols))
         n_thin = max(1, num_cols - n_flat)
         col_type = np.array([0] * n_thin + [1] * n_flat, dtype=np.int64)
         proportions = np.array([n_thin, n_flat], dtype=np.float32) / float(len(col_type))

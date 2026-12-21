@@ -100,6 +100,7 @@ class GenesisLocoSim:
             seed=seed,
             flat_only=not mixed,
             thin_plank_only=mixed,
+            flat_share=float(terrain_cfg.get("flat_share", 0.3)),
             hurdle_max_h=float(terrain_cfg.get("hurdle_max_h", 0.08)),
             phys_res=terrain_cfg.get("phys_res") if mixed else None,
         )

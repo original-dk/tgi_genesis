@@ -63,6 +63,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
             assert trainer.sim.sgs is None and not trainer.sim.plank.any()
         else:
             assert trainer.sim.terrain_grid.phys_res == 0.02 and trainer.sim.sgs is not None
+            assert trainer.sim.terrain_grid.proportions.tolist() == pytest.approx([0.5, 0.5])
         if impulse:
             assert trainer.mdp.columns is not None and trainer.updates.collect_plank_forces
             assert trainer.world_model.column_dim == 128 and trainer.world_model.wall_dim == 8
@@ -87,15 +88,16 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
                 assert trainer.amp_trainer.ramp(500) == 0
                 assert trainer.amp_trainer.ramp(501) == pytest.approx(1 / 1200)
                 assert trainer.amp_trainer.ramp(1700) == 1
-            assert isinstance(trainer.opt_pi, MuonAdam) and len(trainer.opt_pi.matrices) == 3
+            assert isinstance(trainer.opt_pi, torch.optim.Adam)
             assert isinstance(trainer.opt_v, torch.optim.Adam)
             assert [m.out_features for m in trainer.critic.network if isinstance(m, torch.nn.Linear)] == [512, 256, 1]
-            for it, mult in ((0, 4), (850, 2.5), (1700, 1), (50000, 1), (100000, 1)):
+            for it in (0, 850, 1700, 50000, 100000):
                 trainer.set_learning_rates(it)
-                lr = cosine_lr(2e-4, it, 100000)
-                assert trainer.opt_pi.muon.param_groups[0]["lr"] == pytest.approx(mult * lr)
-                for opt in (trainer.opt_pi.adam, trainer.opt_v, trainer.opt_wm.muon, trainer.opt_wm.adam):
-                    assert opt.param_groups[0]["lr"] == pytest.approx(lr)
+                wm_lr = cosine_lr(2e-4, it, 100000)
+                pi_lr = cosine_lr(4e-4, it, 100000)
+                assert trainer.opt_pi.param_groups[0]["lr"] == pytest.approx(pi_lr)
+                for opt in (trainer.opt_v, trainer.opt_wm.muon, trainer.opt_wm.adam):
+                    assert opt.param_groups[0]["lr"] == pytest.approx(wm_lr)
                 assert trainer.amp_trainer.opt.param_groups[0]["lr"] == pytest.approx(cosine_lr(1e-4, it, 100000))
         with (
             patch.object(updates, "update_world_model", wraps=updates.update_world_model) as wm_step,
@@ -118,9 +120,9 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
             metrics = [json.loads(line) for line in saved.with_name("metrics.jsonl").read_text().splitlines()]
             assert metrics[0]["amp_ramp"] == 0 and "amp_loss" not in metrics[0] and "amp_loss" in metrics[1]
             assert metrics[0]["amp_lr"] == pytest.approx(1e-4)
-            assert metrics[0]["pi_muon_lr"] == 8e-4 and "pi_loss" not in metrics[0]
+            assert metrics[0]["pi_lr"] == pytest.approx(4e-4) and "pi_muon_lr" not in metrics[0] and "pi_loss" not in metrics[0]
             assert metrics[1]["pi_updates_window"] == 1
-            assert trainer.opt_pi.muon.state and trainer.opt_pi.adam.state
+            assert trainer.opt_pi.state
             assert trainer.sim_steps == (cfg.warmup_steps + 2) * cfg.num_envs
             assert trainer.collection_remainder == 0.5
             trainer.collection_remainder = 0.0
@@ -128,7 +130,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
                 assert metrics[1]["amp_ramp"] == 1 and metrics[1]["style_sim_r"] > 0
                 for row in metrics:
                     assert row["gate/amp"] == 1
-                    for key in ("plank_share", "gate/cross", "gate/land", "gate/impact", "terrain_sim_r",
+                    for key in ("plank_share", "gate/cross", "gate/land", "gate/impact", "gate/lin_z", "terrain_sim_r",
                                 "reward/cross", "reward/land", "reward/amp_transfer"):
                         assert row[key] == 0
             else:

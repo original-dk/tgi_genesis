@@ -154,3 +154,14 @@ def test_sgs_duplicate_outcomes_keep_last_window():
     sgs = SuccessGuidedSampler(2, "cpu", window=3)
     sgs.record(torch.tensor([0, 0, 0, 1, 0, 0, 0]), torch.tensor([1, 1, 1, 1, 0, 0, 1]))
     torch.testing.assert_close(sgs.success_rate(), torch.tensor([1 / 3, 1.0]))
+
+
+def test_thin_plank_flat_share_splits_columns_and_sgs_prior():
+    grid = generate_terrain_grid(size=(4, 4), num_rows=4, num_cols=6, thin_plank_only=True, flat_share=0.5)
+    assert grid.col_type.tolist() == [0, 0, 0, 1, 1, 1]
+    torch.testing.assert_close(torch.from_numpy(grid.proportions), torch.tensor([0.5, 0.5]))
+    cfg = {"sgs_spawns": 4, "sgs_dirs": 4, "sgs_window": 16, "sgs_target": 0.8, "sgs_neighbor": 0.25}
+    sgs = TerrainSGS(grid, cfg, 64, "cpu")
+    probs = sgs.probs().view(4, 6, 16)
+    torch.testing.assert_close(probs[:, :3].sum(), torch.tensor(0.5))
+    torch.testing.assert_close(probs[:, 3:].sum(), torch.tensor(0.5))
