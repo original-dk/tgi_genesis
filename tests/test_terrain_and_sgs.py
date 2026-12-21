@@ -165,3 +165,25 @@ def test_thin_plank_flat_share_splits_columns_and_sgs_prior():
     probs = sgs.probs().view(4, 6, 16)
     torch.testing.assert_close(probs[:, :3].sum(), torch.tensor(0.5))
     torch.testing.assert_close(probs[:, 3:].sum(), torch.tensor(0.5))
+
+
+def test_thin_plank_random_hurdle_spacing():
+    import numpy as np
+
+    grid = generate_terrain_grid(
+        size=(8, 8), border_width=4.0, num_rows=6, num_cols=2, thin_plank_only=True, flat_share=0.5,
+        hurdle_spacing=(0.55, 2.0), seed=42, track_hurdles=True,
+    )
+    res = grid.res
+    tile_nx = round(8.0 / res)
+    border_n = round(4.0 / res)
+    ring_counts = []
+    for row in range(6):
+        x0 = border_n + row * tile_nx
+        y0 = border_n
+        mid_y = y0 + tile_nx // 2
+        profile = grid.hurdle_kind[x0 + tile_nx // 2 : x0 + tile_nx, mid_y] > 0
+        starts = np.flatnonzero(profile & ~np.r_[False, profile[:-1]])
+        ring_counts.append(len(starts))
+        assert 1 <= len(starts) <= 5
+    assert min(ring_counts) < max(ring_counts)

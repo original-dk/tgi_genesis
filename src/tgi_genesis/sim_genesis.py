@@ -102,6 +102,7 @@ class GenesisLocoSim:
             thin_plank_only=mixed,
             flat_share=float(terrain_cfg.get("flat_share", 0.3)),
             hurdle_max_h=float(terrain_cfg.get("hurdle_max_h", 0.08)),
+            hurdle_spacing=tuple(terrain_cfg["hurdle_spacing"]) if terrain_cfg.get("hurdle_spacing") is not None else None,
             phys_res=terrain_cfg.get("phys_res") if mixed else None,
         )
 

@@ -49,6 +49,10 @@
     "flat_share": 0.5,
     "phys_res": 0.02,
     "hurdle_max_h": 0.1,
+    "hurdle_spacing": [
+      0.55,
+      2.0
+    ],
     "plank_vx": 2.0,
     "sgs_spawns": 4,
     "sgs_dirs": 4,

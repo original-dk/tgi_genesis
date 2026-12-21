@@ -187,6 +187,7 @@ def _hurdles_tile(
     hurdle_kind: np.ndarray | None = None,
     thin_only: bool = False,
     max_h: float = 0.12,
+    hurdle_spacing: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, float]:
     """Concentric vertical hurdles (4cm thin planks & optional 12cm ridges) around a 2m x 2m flat spawn platform."""
     xx, yy = _tile_coords(nx, ny, res)
@@ -197,7 +198,18 @@ def _hurdles_tile(
     z = np.zeros((nx, ny), dtype=np.float32)
     max_r = min(cx, cy) - 0.30
     thin_first = bool(rng.integers(2))
-    for k, base_r in enumerate((1.15, 1.70, 2.25, 2.80, 3.35)):
+    if hurdle_spacing is not None:
+        lo, hi = float(hurdle_spacing[0]), float(hurdle_spacing[1])
+        if not (0.0 < lo <= hi):
+            raise ValueError(f"hurdle_spacing must satisfy 0 < lo <= hi, got {hurdle_spacing}")
+        base_radii: list[float] = []
+        r = 1.15
+        while r <= max_r:
+            base_radii.append(r)
+            r += float(rng.uniform(lo, hi))
+    else:
+        base_radii = [1.15, 1.70, 2.25, 2.80, 3.35]
+    for k, base_r in enumerate(base_radii):
         r0 = base_r + float(rng.uniform(-0.06, 0.06))
         thin = True if thin_only else ((k % 2 == 0) == thin_first)
         w = 0.04 if thin else 0.12
@@ -368,6 +380,7 @@ def _build_tile(
     rng: np.random.Generator,
     hurdle_kind: np.ndarray | None = None,
     hurdle_max_h: float = 0.12,
+    hurdle_spacing: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, float, np.ndarray | None]:
     lava: np.ndarray | None = None
     if terrain_name == "flat":
@@ -384,7 +397,10 @@ def _build_tile(
     elif terrain_name == "hurdles":
         tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind, max_h=hurdle_max_h)
     elif terrain_name == "thin_hurdles":
-        tile, center_z = _hurdles_tile(nx, ny, res, difficulty, rng, hurdle_kind, thin_only=True, max_h=hurdle_max_h)
+        tile, center_z = _hurdles_tile(
+            nx, ny, res, difficulty, rng, hurdle_kind, thin_only=True,
+            max_h=hurdle_max_h, hurdle_spacing=hurdle_spacing,
+        )
     elif terrain_name == "hf_pyramid_slope":
         tile, center_z = _pyramid_slope_tile(nx, ny, res, difficulty, inverted=False)
     elif terrain_name == "hf_pyramid_slope_inv":
@@ -410,6 +426,7 @@ def generate_single_terrain(
     hm_res: float = 0.04,
     seed: int = 0,
     hurdle_max_h: float = 0.12,
+    hurdle_spacing: tuple[float, float] | None = None,
     phys_res: float | None = None,
 ) -> TerrainGrid:
     """Generate a lightweight single-tile TerrainGrid for fast visualization or focused evaluation."""
@@ -469,6 +486,7 @@ def generate_terrain_grid(
     flat_share: float = 0.3,
     hurdle_cols: int = 0,
     hurdle_max_h: float = 0.12,
+    hurdle_spacing: tuple[float, float] | None = None,
     phys_res: float | None = None,
     track_hurdles: bool = False,
 ) -> TerrainGrid:
@@ -531,6 +549,7 @@ def generate_terrain_grid(
                 t_name, tile_nx + 1, tile_ny + 1, hm_res, difficulty, rng,
                 hurdle_kind[region] if hurdle_kind is not None else None,
                 hurdle_max_h=hurdle_max_h,
+                hurdle_spacing=hurdle_spacing,
             )
             heights[region] = tile
             if lava is not None:
