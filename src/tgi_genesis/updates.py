@@ -523,6 +523,7 @@ class TrainingUpdates:
         )
         rewards = rewards.view(horizon, batch_size)
         dones = dones.view(horizon, batch_size)
+        dones_pi = dones
 
         lerp = float(acfg.lerp)
         rewards = self.mdp.base_scale(lerp) * rewards
@@ -539,7 +540,8 @@ class TrainingUpdates:
             rewards = rewards + terrain_r.view(horizon, batch_size)
             if self.mdp.plank_rewards.foothold_term_alpha > 0.0:
                 fh_term = terrain_metrics["term/foothold"].view(horizon, batch_size)
-                dones = 1.0 - (1.0 - dones) * (1.0 - fh_term)
+                # Keep Critic TD targets on true physical dones; apply foothold soft-termination to policy alive only.
+                dones_pi = 1.0 - (1.0 - dones) * (1.0 - fh_term)
         if amp_ramp > 0.0 and lerp > 0.0:
             imag_frames = self.amp_frame_fn(s_all).view(horizon, batch_size, -1).transpose(0, 1)  # (B, H, 76)
             seq = torch.cat((win0, imag_frames), dim=1)  # (B, F + H, 76)
@@ -587,7 +589,7 @@ class TrainingUpdates:
             rewards = rewards + self.dt * self.mdp.cfg.w_turn_progress * turn_score
 
         # Keep full-horizon diagnostics and TD targets even when the policy bootstraps earlier.
-        alive = torch.cumprod(1.0 - dones, dim=0)
+        alive = torch.cumprod(1.0 - dones_pi, dim=0)
         alive_before = torch.cat((torch.ones(1, batch_size, device=dev), alive[:-1]), dim=0)
         final_survival = alive[-1]
         mean_imagined_reward = (alive_before * rewards).detach().sum(0) / horizon / self.dt
