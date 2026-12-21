@@ -469,7 +469,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.29-amp-balance-h48"
+    assert Path(flat.log_dir).name == "v0.5.4.33-foothold-soft-opt-amp_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )

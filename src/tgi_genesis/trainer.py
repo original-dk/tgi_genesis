@@ -671,8 +671,12 @@ class Trainer:
                 sgs.outcomes.copy_(state["sgs"]["outcomes"])
                 sgs.count.copy_(state["sgs"]["count"])
             self.adapt_until = int(state.get("adapt_until", 0))
-            if not state["config"]["reward"].get("cross"):
-                self.adapt_until = self.iteration + int(self.config.terrain["adapt_iters"])
+            flat_to_plank = (
+                not state["config"]["terrain"].get("thin_plank_only", False)
+                and bool(self.config.terrain.get("thin_plank_only", False))
+            )
+            if not state["config"]["reward"].get("cross") or flat_to_plank:
+                self.adapt_until = self.iteration + int(self.config.terrain.get("adapt_iters", 300))
                 self.wm_ema = 0.0
                 self.mdp.plank_rewards.adapt_normalizers(self.mdp, self.world_model, self.critic)
             elif wm_expanded:

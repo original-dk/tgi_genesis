@@ -61,7 +61,8 @@
     "sgs_neighbor": 0.25,
     "stall_seconds": 3.5,
     "stall_dist": 0.15,
-    "stall_min_cmd": 0.25
+    "stall_min_cmd": 0.25,
+    "adapt_iters": 300
   },
   "command": {
     "lin_vel_x": [

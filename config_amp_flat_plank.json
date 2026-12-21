@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.29-amp-balance-h48",
+  "log_dir": "runs/v0.5.4.33-foothold-soft-opt-amp_pure_gait",
   "resume": null,
   "iterations": 60000,
   "max_hours": null,
@@ -61,7 +61,8 @@
     "sgs_neighbor": 0.25,
     "stall_seconds": 3.5,
     "stall_dist": 0.15,
-    "stall_min_cmd": 0.25
+    "stall_min_cmd": 0.25,
+    "adapt_iters": 300
   },
   "command": {
     "lin_vel_x": [
