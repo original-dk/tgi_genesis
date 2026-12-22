@@ -300,7 +300,9 @@ class Trainer:
                     self.terrain_metrics[name] = self.terrain_metrics.get(name, 0) + values.sum()
             if ramp > 0.0 and lerp > 0.0:
                 cmd_t = transition["cmd"]
-                cond = command_to_amp_cond(cmd_t, float(acfg.jog_lo), float(acfg.jog_hi))
+                cond = command_to_amp_cond(
+                    cmd_t, float(acfg.jog_lo), float(acfg.jog_hi), float(acfg.walk_lo), float(acfg.walk_hi)
+                )
                 style = self.amp_trainer.style_reward(self.amp_frame_hist, cond)
                 gate = self.mdp.amp_style_gate(s1, cmd_t, float(acfg.track_lo))
                 if self.mixed:

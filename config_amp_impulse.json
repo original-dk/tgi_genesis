@@ -106,7 +106,9 @@
   },
 
   "amp_prior": {
-    "dataset_path": "data/amp_g1_wgan_flat8_pure.npz",
+    "dataset_path": "data/amp_g1_wgan_flat9_pure.npz",
+    "walk_lo": 0.45,
+    "walk_hi": 0.75,
     "jog_lo": 1.10,
     "jog_hi": 1.45,
     "frames": 10,

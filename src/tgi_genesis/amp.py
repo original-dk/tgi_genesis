@@ -1,9 +1,9 @@
-"""Pure 8-Head Matching-Aware Conditional WGAN-GP motion prior for differentiable world-model BPTT.
+"""Pure 9-Head Matching-Aware Conditional WGAN-GP motion prior for differentiable world-model BPTT.
 
 Key properties:
 - 10-frame window of 76-dim features: ``[q(29), qd(29), w_b(3), g_b(3), key_pos_rel_heading(12)]``
-- 8-dim command condition ``c = [idle, turn_l, turn_r, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side]``
-- Shared ELU trunk ``[frames * 76, 1024, 512]`` with 8 independent output heads (no ``W_cond`` input blowup)
+- 9-dim command condition ``c = [idle, turn_l, turn_r, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side, slow_walk_fwd]``
+- Shared ELU trunk ``[frames * 76, 1024, 512]`` with 9 independent output heads (no ``W_cond`` input blowup)
 - Mode-balanced WGAN-GP loss with 15% matching-aware wrong-condition demo negatives and per-mode drift anchoring
 - Non-saturating algebraic style reward ``0.5 * (1 + z / sqrt(1 + z^2))`` centered at clean steady-state
   per-mode imagined ``(mu_imag, sigma_imag)`` so BPTT gradients never die on any mode or speed.
@@ -25,8 +25,16 @@ SCORE_FLOOR = 0.5
 NORM_CLIP = 10.0
 
 
-def command_to_amp_cond(command: torch.Tensor, jog_lo: float = 0.95, jog_hi: float = 1.25) -> torch.Tensor:
-    """Map ``command = [vx, vy, wz]`` to 8-dim weights ``[idle, turn_l, turn_r, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side]``."""
+def command_to_amp_cond(
+    command: torch.Tensor,
+    jog_lo: float = 0.95,
+    jog_hi: float = 1.25,
+    walk_lo: float = 0.45,
+    walk_hi: float = 0.75,
+) -> torch.Tensor:
+    """Map ``command = [vx, vy, wz]`` to 9-dim weights
+    ``[idle, turn_l, turn_r, walk_fwd, jog_fwd, walk_bwd, jog_bwd, side, slow_walk_fwd]``.
+    """
     cmd = command.detach().float()
     vx, vy, wz = cmd[..., 0], cmd[..., 1], cmd[..., 2]
     v2 = vx * vx + vy * vy
@@ -39,22 +47,29 @@ def command_to_amp_cond(command: torch.Tensor, jog_lo: float = 0.95, jog_hi: flo
     w_bwd = (-vx).clamp(min=0.0).square() / denom
     w_side = (vy * vy) / denom
 
+    walk_alpha = ((vx.clamp(min=0.0) - walk_lo) / max(walk_hi - walk_lo, 1e-4)).clamp(0.0, 1.0)
     jog_alpha = ((vx.abs() - jog_lo) / max(jog_hi - jog_lo, 1e-4)).clamp(0.0, 1.0)
     c_idle = 1.0 - moving
     c_turn = moving * (1.0 - translating)
     c_turn_l = c_turn * (wz > 0.0).float()
     c_turn_r = c_turn * (wz <= 0.0).float()
-    c_walk_fwd = translating * w_fwd * (1.0 - jog_alpha)
-    c_jog_fwd = translating * w_fwd * jog_alpha
+    c_slow_walk_fwd = translating * w_fwd * (1.0 - walk_alpha)
+    c_walk_fwd = translating * w_fwd * walk_alpha * (1.0 - jog_alpha)
+    c_jog_fwd = translating * w_fwd * walk_alpha * jog_alpha
     c_walk_bwd = translating * w_bwd * (1.0 - jog_alpha)
     c_jog_bwd = translating * w_bwd * jog_alpha
     c_side = translating * w_side
-    return torch.stack((c_idle, c_turn_l, c_turn_r, c_walk_fwd, c_jog_fwd, c_walk_bwd, c_jog_bwd, c_side), dim=-1)
+    return torch.stack(
+        (c_idle, c_turn_l, c_turn_r, c_walk_fwd, c_jog_fwd, c_walk_bwd, c_jog_bwd, c_side, c_slow_walk_fwd),
+        dim=-1,
+    )
 
 
 @dataclass
 class AMPConfig:
-    dataset_path: str = "data/amp_g1_wgan_flat8_pure.npz"
+    dataset_path: str = "data/amp_g1_wgan_flat9_pure.npz"
+    walk_lo: float = 0.45
+    walk_hi: float = 0.75
     jog_lo: float = 0.95
     jog_hi: float = 1.25
     frames: int = 10
@@ -113,7 +128,7 @@ class RunningObsNorm(nn.Module):
 
 
 class WGANCritic(nn.Module):
-    """8-Head Conditional ELU MLP WGAN-GP critic on flattened ``(frames, 76)`` windows."""
+    """9-Head Conditional ELU MLP WGAN-GP critic on flattened ``(frames, 76)`` windows."""
 
     def __init__(
         self,
@@ -151,7 +166,7 @@ class WGANCritic(nn.Module):
         return (scores * cond.to(dtype=scores.dtype)).sum(dim=-1)
 
     def forward(self, windows: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        """windows: (..., frames, 76), cond: (..., 8) -> scalar critic scores (...,)."""
+        """windows: (..., frames, 76), cond: (..., 9) -> scalar critic scores (...,)."""
         x = self.norm(windows).reshape(*windows.shape[:-2], -1)
         return self.forward_normalized(x, cond)
 
@@ -169,7 +184,7 @@ def _freeze_params(module: nn.Module):
 
 
 class AMPTrainer:
-    """8-Head Matching-Aware Conditional WGAN-GP critic trainer and differentiable style reward."""
+    """9-Head Matching-Aware Conditional WGAN-GP critic trainer and differentiable style reward."""
 
     def __init__(self, cfg: AMPConfig, device: torch.device):
         self.cfg = cfg
@@ -282,6 +297,7 @@ class AMPTrainer:
                 "amp_d_robot": 0.0,
                 "amp_usable": 0.0,
                 "amp_gap_turn": 0.0,
+                "amp_gap_slow_walk": 0.0,
                 "amp_gap_walk": 0.0,
                 "amp_gap_jog": 0.0,
             }
@@ -379,6 +395,7 @@ class AMPTrainer:
                     self.disc.mu_mode[upd_m] = self.disc.mu_mode[upd_m] * EMA + now_m[upd_m] * (1.0 - EMA)
             gaps = self.disc.mu_mode[:, 0] - self.disc.mu_mode[:, 1]
             gap_turn = float(0.5 * (gaps[1] + gaps[2]))
+            gap_slow_walk = float(gaps[8])
             gap_walk = float(gaps[3])
             gap_jog = float(gaps[4])
 
@@ -389,6 +406,7 @@ class AMPTrainer:
             "amp_d_robot": float(d_robot_log.detach()),
             "amp_usable": float(wt.mean()),
             "amp_gap_turn": gap_turn,
+            "amp_gap_slow_walk": gap_slow_walk,
             "amp_gap_walk": gap_walk,
             "amp_gap_jog": gap_jog,
         }

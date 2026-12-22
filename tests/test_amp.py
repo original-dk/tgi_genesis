@@ -1,4 +1,4 @@
-"""Unit tests for pure flat-ground 8-mode Conditional InstantAMP, 9-term rewards, RSI dataset, and BPTT loop."""
+"""Unit tests for pure flat-ground 9-mode Conditional InstantAMP, 9-term rewards, RSI dataset, and BPTT loop."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from tgi_genesis.mdp import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DATASET_PATH = REPO_ROOT / "data" / "amp_g1_wgan_flat8_pure.npz"
+DATASET_PATH = REPO_ROOT / "data" / "amp_g1_wgan_flat9_pure.npz"
 
 
 def _random_state(batch: int = 8, requires_grad: bool = False):
@@ -66,11 +66,11 @@ def _make_flat_mdp(dev: torch.device | str = "cpu", rcfg: RewardConfig | None = 
     )
 
 
-def test_flat8_dataset_and_rsi_bank():
-    assert DATASET_PATH.exists(), f"Missing packed 8-mode RSI dataset: {DATASET_PATH}"
+def test_flat9_dataset_and_rsi_bank():
+    assert DATASET_PATH.exists(), f"Missing packed 9-mode RSI dataset: {DATASET_PATH}"
     ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"))
     assert ds.frame_dim == AMP_FRAME_DIM == 76
-    assert ds.num_modes == AMP_COND_DIM == len(AMP_MODES) == 8
+    assert ds.num_modes == AMP_COND_DIM == len(AMP_MODES) == 9
 
     wins = ds.sample(64)
     assert wins.shape == (64, 10, 76) and torch.isfinite(wins).all()
@@ -79,7 +79,7 @@ def test_flat8_dataset_and_rsi_bank():
 
     mode_ids = torch.arange(AMP_COND_DIM).repeat(4)
     by_mode = ds.sample_by_mode(mode_ids)
-    assert by_mode.shape == (32, 10, 76) and torch.isfinite(by_mode).all()
+    assert by_mode.shape == (4 * AMP_COND_DIM, 10, 76) and torch.isfinite(by_mode).all()
 
     rsi = ds.rsi_bank()
     n = rsi["z"].shape[0]
@@ -139,19 +139,25 @@ def test_slow_walk_a446_clips_and_dead_tail_trim():
         "230905/walk_ff_loop_180_R_slow_001__A446.csv",
     ):
         for name in (rel, rel.replace(".csv", "_M.csv")):
-            assert modes[name] == 3 and lengths[name] >= 350
+            assert modes[name] == infer_amp_mode(name) == 8 and lengths[name] >= 350
 
     # Dead stationary tail of walk_forward_loop_001__A021 must be trimmed (< 12 s at 50 Hz).
+    assert modes["220713/walk_forward_loop_001__A021.csv"] == 3
     assert lengths["220713/walk_forward_loop_001__A021.csv"] < 600
     assert lengths["220713/walk_forward_loop_001__A021_M.csv"] < 600
 
     ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"))
-    starts = ds.mode_starts_pad[3, : ds.mode_lens[3]].numpy()
-    idx = starts[:, None] + np.arange(ds.window)
-    vx = v_yaw[idx, 0].mean(axis=1)
-    assert (vx >= 0.35).all()
-    assert ((vx >= 0.35) & (vx < 0.70)).mean() > 0.50
-    assert (vx >= 0.90).mean() > 0.20
+    slow_starts = ds.mode_starts_pad[8, : ds.mode_lens[8]].numpy()
+    slow_vx = v_yaw[slow_starts[:, None] + np.arange(ds.window), 0].mean(axis=1)
+    assert len(slow_starts) >= 1400
+    assert (slow_vx >= 0.25).all() and (slow_vx <= 0.75).all()
+    assert ((slow_vx >= 0.35) & (slow_vx <= 0.60)).mean() > 0.70
+
+    walk_starts = ds.mode_starts_pad[3, : ds.mode_lens[3]].numpy()
+    walk_vx = v_yaw[walk_starts[:, None] + np.arange(ds.window), 0].mean(axis=1)
+    assert len(walk_starts) >= 1000
+    assert (walk_vx >= 0.65).all() and (walk_vx <= 1.35).all()
+    assert (walk_vx >= 0.90).mean() > 0.50
 
 
 def test_amp_frame_differentiable_and_translation_invariant():
@@ -166,37 +172,51 @@ def test_amp_frame_differentiable_and_translation_invariant():
     assert s[5].grad.abs().sum() > 0
 
 
-def test_8mode_cond_running_norm_and_wgan_step():
+def test_9mode_cond_running_norm_and_wgan_step():
     cmds = torch.tensor(
         [
-            [0.0, 0.0, 0.0],    # idle
-            [0.0, 0.0, 0.04],   # idle (<= 0.05)
-            [0.0, 0.0, 0.8],    # turn_l
-            [0.0, 0.0, -0.8],   # turn_r
-            [0.6, 0.0, 0.0],    # walk_fwd
-            [1.1, 0.0, 0.0],    # 50/50 walk_fwd / jog_fwd
-            [1.8, 0.0, 0.0],    # jog_fwd
-            [-0.6, 0.0, 0.0],   # walk_bwd
-            [-1.8, 0.0, 0.0],   # jog_bwd
-            [0.0, 0.5, 0.0],    # side
-            [0.5, 0.5, 0.0],    # 50/50 walk_fwd / side
+            [0.0, 0.0, 0.0],     # idle
+            [0.0, 0.0, 0.04],    # idle (<= 0.05)
+            [0.0, 0.0, 0.8],     # turn_l
+            [0.0, 0.0, -0.8],    # turn_r
+            [0.30, 0.0, 0.0],    # slow_walk_fwd
+            [0.45, 0.0, 0.0],    # slow_walk_fwd upper boundary
+            [0.60, 0.0, 0.0],    # 50/50 slow_walk_fwd / walk_fwd
+            [0.75, 0.0, 0.0],    # walk_fwd lower boundary
+            [1.10, 0.0, 0.0],    # walk_fwd upper boundary
+            [1.275, 0.0, 0.0],   # 50/50 walk_fwd / jog_fwd
+            [1.45, 0.0, 0.0],    # jog_fwd lower boundary
+            [1.80, 0.0, 0.0],    # jog_fwd
+            [-0.30, 0.0, 0.0],   # walk_bwd
+            [-1.80, 0.0, 0.0],   # jog_bwd
+            [0.0, 0.5, 0.0],     # side
+            [0.30, 0.30, 0.0],   # 50/50 slow_walk_fwd / side
+            [0.60, 0.60, 0.0],   # 25/25/50 slow_walk_fwd / walk_fwd / side
+            [0.80, 0.80, 0.0],   # 50/50 walk_fwd / side
         ],
         dtype=torch.float32,
     )
-    conds = command_to_amp_cond(cmds, jog_lo=0.95, jog_hi=1.25)
+    conds = command_to_amp_cond(cmds, jog_lo=1.10, jog_hi=1.45, walk_lo=0.45, walk_hi=0.75)
     expected = torch.tensor(
         [
-            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-            [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5],
+            [0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.5, 0.25],
+            [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0],
         ],
         dtype=torch.float32,
     )
@@ -226,20 +246,21 @@ def test_8mode_cond_running_norm_and_wgan_step():
         steps=1,
     )
     trainer = AMPTrainer(cfg, torch.device("cpu"))
-    assert trainer.disc.cond_dim == 8
+    assert trainer.disc.cond_dim == 9
     assert trainer.disc.net[0].in_features == 4 * AMP_FRAME_DIM
-    assert trainer.disc.net[-1].out_features == 8
+    assert trainer.disc.net[-1].out_features == 9
     rob = torch.randn(32, 4, AMP_FRAME_DIM)
     wt = torch.ones(32)
     c_batch = torch.zeros(32, AMP_COND_DIM)
-    c_batch[:16, 0] = 1.0  # idle
-    c_batch[16:, 3] = 1.0  # walk_fwd
+    c_batch[:10, 0] = 1.0   # idle
+    c_batch[10:21, 3] = 1.0  # walk_fwd
+    c_batch[21:, 8] = 1.0   # slow_walk_fwd
     m = trainer.update_step(rob, wt, c_batch)
     assert all(torch.isfinite(torch.tensor(v)) for v in m.values())
     assert m["amp_gp"] >= 0.0 and m["amp_usable"] == 1.0
-    for k in ("amp_gap_turn", "amp_gap_walk", "amp_gap_jog"):
+    for k in ("amp_gap_turn", "amp_gap_slow_walk", "amp_gap_walk", "amp_gap_jog"):
         assert k in m
-    assert bool(trainer.disc.mu_mode_init[0]) and bool(trainer.disc.mu_mode_init[3])
+    assert bool(trainer.disc.mu_mode_init[0]) and bool(trainer.disc.mu_mode_init[3]) and bool(trainer.disc.mu_mode_init[8])
     assert not bool(trainer.disc.mu_mode_init[1])
 
     with torch.no_grad():
@@ -502,6 +523,7 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
         "amp_d_robot",
         "amp_usable",
         "amp_gap_turn",
+        "amp_gap_slow_walk",
         "amp_gap_walk",
         "amp_gap_jog",
         "amp_r_style",

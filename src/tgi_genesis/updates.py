@@ -1,4 +1,4 @@
-"""Pure InstantAMP world-model, 8-mode conditional AMP, BPTT policy, and Critic update equations."""
+"""Pure InstantAMP world-model, 9-mode conditional AMP, BPTT policy, and Critic update equations."""
 
 from __future__ import annotations
 
@@ -42,7 +42,13 @@ def touchdown_cut(contact, initial, unsupported, threshold):
 
 
 def policy_symmetry_loss(
-    policy: nn.Module, obs: torch.Tensor, extra: torch.Tensor, jog_lo: float, jog_hi: float
+    policy: nn.Module,
+    obs: torch.Tensor,
+    extra: torch.Tensor,
+    jog_lo: float,
+    jog_hi: float,
+    walk_lo: float = 0.45,
+    walk_hi: float = 0.75,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Train both mirror branches in Isaac order, with no gradients into the imagined trajectory."""
     obs, extra = obs.detach(), extra.detach()
@@ -51,13 +57,13 @@ def policy_symmetry_loss(
     original, mirrored = policy(obs_pair.unsqueeze(1), extra_pair).float().chunk(2)
     error = (mirrored - mirror_joints(original)).square().mean(-1)
 
-    # Keep sums and effective sample counts, including fractional walk/jog and diagonal commands.
-    cond = command_to_amp_cond(obs[:, 9:12], jog_lo, jog_hi)
+    # Keep sums and effective sample counts, including fractional slow/walk/jog and diagonal commands.
+    cond = command_to_amp_cond(obs[:, 9:12], jog_lo, jog_hi, walk_lo, walk_hi)
     weights = torch.stack(
         (
             torch.ones_like(error),
             cond[:, 1] + cond[:, 2],
-            cond[:, 3] + cond[:, 5],
+            cond[:, 3] + cond[:, 5] + cond[:, 8],
             cond[:, 4] + cond[:, 6],
             cond[:, 0],
         ),
@@ -283,7 +289,9 @@ class TrainingUpdates:
             wt = (windows["mask"][:, -1] > 0.5).float() * windows["amp_ok"].amin(dim=1) * cmd_const
             with torch.no_grad():
                 feats = self.amp_frame_fn(unflatten_state(windows["s"]))
-            cond = command_to_amp_cond(windows["cmd"][:, -1], float(cfg.jog_lo), float(cfg.jog_hi))
+            cond = command_to_amp_cond(
+                windows["cmd"][:, -1], float(cfg.jog_lo), float(cfg.jog_hi), float(cfg.walk_lo), float(cfg.walk_hi)
+            )
             out = self.amp_trainer.update_step(feats, wt, cond)
         self.timer.record("amp")
         return out
@@ -543,7 +551,9 @@ class TrainingUpdates:
             idx = torch.arange(1, horizon + 1, device=dev)[:, None] + torch.arange(F, device=dev)[None, :]
             wins = seq[:, idx]  # (B, H, F, 76)
             cond = (
-                command_to_amp_cond(cmd_all, float(acfg.jog_lo), float(acfg.jog_hi))
+                command_to_amp_cond(
+                    cmd_all, float(acfg.jog_lo), float(acfg.jog_hi), float(acfg.walk_lo), float(acfg.walk_hi)
+                )
                 .view(horizon, batch_size, -1)
                 .transpose(0, 1)
             )
@@ -610,7 +620,13 @@ class TrainingUpdates:
         self.timer.record("pi_return")
         if self.sym_coef:
             sym_loss, stats = self.sym_loss_fn(
-                self.pi, torch.cat(sym_obs), torch.cat(sym_extra), float(acfg.jog_lo), float(acfg.jog_hi)
+                self.pi,
+                torch.cat(sym_obs),
+                torch.cat(sym_extra),
+                float(acfg.jog_lo),
+                float(acfg.jog_hi),
+                float(acfg.walk_lo),
+                float(acfg.walk_hi),
             )
             loss = loss + self.sym_coef * sym_loss
             self.sym_stats.add_(stats)
