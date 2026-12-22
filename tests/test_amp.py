@@ -565,3 +565,96 @@ def test_pure_flat_trainer_end_to_end(tmp_path):
     assert "turn_frame" not in resumed.buffer.data
     last = json.loads((ckpt.parent / "metrics.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     assert all(last[k] == 0 for k in sym_keys)
+
+
+def test_imag_stats_mask_excludes_cmd_fresh_and_prefix_windows(tmp_path):
+    from tests.test_world_model_and_pipeline import FakeLocoSim
+    from tgi_genesis.trainer import Trainer
+
+    cfg = load_config(REPO_ROOT / "config_amp_flat_plank.json", restore_training_config=False)
+    cfg.device = "cpu"
+    cfg.log_dir = str(tmp_path / "run_clean_imag_stats")
+    cfg.num_envs = 8
+    cfg.buffer_steps = 30
+    cfg.warmup_steps = 12
+    cfg.iterations = 2
+    cfg.ckpt_every = 10
+    cfg.log_every = 10
+    cfg.compile_world_model = False
+    cfg.compile_policy = False
+    cfg.world_model["type"] = "semi_implicit"
+    cfg.world_model["use_foot_column_contact"] = False
+    cfg.world_model["hidden"] = [64, 64]
+    cfg.world_model["window"] = 3
+    cfg.world_model["batches"] = 1
+    cfg.world_model["batch_size"] = 8
+    cfg.policy["hidden"] = [64, 32]
+    cfg.policy["critic_hidden"] = [64, 32]
+    cfg.policy["horizon"] = 8
+    cfg.policy["batch_size"] = 16
+    cfg.policy["updates"] = 1
+    cfg.policy["wm_only_iters"] = 0
+    cfg.policy["cmd_fresh"] = 0.5
+    cfg.policy["pg_event"] = 0.0
+    cfg.policy["sym_coef"] = 0.0
+    cfg.policy["critic_epochs"] = 1
+    cfg.policy["critic_minibatches"] = 2
+    cfg.fpm["hidden"] = [32, 32]
+    cfg.fpm["batch_size"] = 16
+    cfg.fpm["steps"] = 1
+    cfg.amp_prior["frames"] = 4
+    cfg.amp_prior["hidden"] = [64, 32]
+    cfg.amp_prior["batch_size"] = 16
+    cfg.amp_prior["steps"] = 1
+    cfg.amp_prior["delay_iters"] = 0
+    cfg.amp_prior["ramp_iters"] = 0
+    cfg.reward["land"]["impact"]["enabled"] = False
+    cfg.reward["w_turn_progress"] = 0.0
+
+    class _FakeFlatPlankSim(FakeLocoSim):
+        def __init__(self, num_envs: int, device: str = "cpu"):
+            super().__init__(num_envs, device)
+            self.plank = torch.zeros(num_envs, dtype=torch.bool, device=self.device)
+
+        def step(self, action_mj: torch.Tensor):
+            tr = super().step(action_mj)
+            tr["plank"] = self.plank.clone()
+            return tr
+
+    trainer = Trainer(cfg, sim=_FakeFlatPlankSim(cfg.num_envs, "cpu"))
+    assert trainer.mdp.plank_rewards is not None
+    trainer.collect(cfg.warmup_steps, use_fpm=False)
+
+    seen: dict[str, torch.Tensor] = {}
+    orig_style = trainer.amp_trainer.style_reward
+    orig_blend = trainer.mdp.plank_rewards.blend_amp
+
+    def spy_style(windows, cond, *, valid_mask=None, update_imag_mu=False):
+        seen["stats_valid"] = valid_mask.detach().clone()
+        return orig_style(windows, cond, valid_mask=valid_mask, update_imag_mu=update_imag_mu)
+
+    def spy_blend(*args, amp_valid=None, **kwargs):
+        seen["amp_valid"] = amp_valid.detach().transpose(0, 1).clone()
+        return orig_blend(*args, amp_valid=amp_valid, **kwargs)
+
+    trainer.amp_trainer.style_reward = spy_style
+    trainer.mdp.plank_rewards.blend_amp = spy_blend
+
+    torch.manual_seed(0)
+    trainer.updates.update_policy(use_fpm=False, amp_ramp=1.0, first_pi=True)
+
+    stats_valid = seen["stats_valid"]
+    amp_valid = seen["amp_valid"]
+    F = cfg.amp_prior["frames"]
+    # Infer which trajectories got cmd_fresh=True from amp_valid[:, 0] == 0.
+    fresh_rows = amp_valid[:, 0] == 0.0
+    assert fresh_rows.any() and (~fresh_rows).any()
+    # Reward mask amp_valid still rewards cmd_fresh trajectories at t >= F and non-fresh trajectories at all t.
+    assert (amp_valid[fresh_rows, :F] == 0.0).all()
+    assert (amp_valid[fresh_rows, F:] == 1.0).all()
+    assert (amp_valid[~fresh_rows] == 1.0).all()
+    # Stats mask stats_valid excludes all cmd_fresh rows AND all t < F prefix steps (even with plank_rewards active).
+    assert (stats_valid[fresh_rows] == 0.0).all()
+    assert (stats_valid[:, :F] == 0.0).all()
+    assert (stats_valid[~fresh_rows, F:] == 1.0).any()
+

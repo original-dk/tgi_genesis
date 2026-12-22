@@ -559,10 +559,10 @@ class TrainingUpdates:
             )
             t_idx = torch.arange(horizon, device=dev).unsqueeze(0)
             amp_valid = ((~fresh_mask) | (t_idx >= F)).float()  # (B, H): exclude old-history transient on fresh jumps
-            stats_valid = amp_valid
+            stats_valid = ((~fresh_mask) & (t_idx >= F)).float()  # (B, H): steady-state pure-imagined windows for mu/sigma_imag
             if self.mdp.plank_rewards is not None:
                 stats_valid = self.mdp.plank_rewards.clean_imag_mask(
-                    amp_valid, start["plank"], terrain_gate.view(horizon, batch_size), hist["amp_ok"], F
+                    stats_valid, start["plank"], terrain_gate.view(horizon, batch_size), hist["amp_ok"], F
                 )
             style = self.amp_trainer.style_reward(
                 wins, cond, valid_mask=stats_valid, update_imag_mu=True
