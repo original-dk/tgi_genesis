@@ -10,7 +10,7 @@ import mujoco
 import numpy as np
 import torch
 
-from tgi_genesis.amp import AMPConfig, AMPTrainer, RunningObsNorm, command_to_amp_cond
+from tgi_genesis.amp import AMPConfig, AMPTrainer, RunningObsNorm, command_to_amp_cond, sample_wrong_modes
 from tgi_genesis.amp_data import (
     AMP_COND_DIM,
     AMP_FRAME_DIM,
@@ -286,6 +286,21 @@ def test_9mode_cond_running_norm_and_wgan_step():
     assert abs(trainer.ramp(1000) - 0.5) < 1e-6
     assert trainer.ramp(1600) == 1.0
     trainer.load_state_dict(trainer.state_dict())
+
+
+def test_wrong_condition_negatives_exclude_all_active_blended_modes():
+    cases = [
+        ([0.30, 0.0, 0.0], {8}),         # pure slow_walk_fwd -> 8 inactive
+        ([0.60, 0.0, 0.0], {3, 8}),      # slow <-> walk blend -> 7 inactive
+        ([1.275, 0.0, 0.0], {3, 4}),     # walk <-> jog blend -> 7 inactive
+        ([0.60, 0.60, 0.0], {3, 7, 8}),  # diagonal slow + walk + side -> 6 inactive
+    ]
+    all_modes = set(range(AMP_COND_DIM))
+    for cmd_vals, active in cases:
+        cmd = torch.tensor([cmd_vals], dtype=torch.float32).repeat(1024, 1)
+        cond = command_to_amp_cond(cmd, jog_lo=1.10, jog_hi=1.45, walk_lo=0.45, walk_hi=0.75)
+        wrong = set(sample_wrong_modes(cond).tolist())
+        assert wrong == all_modes - active
 
 
 def test_amp_style_gate_only_decouples_in_place_turns_from_tracking():

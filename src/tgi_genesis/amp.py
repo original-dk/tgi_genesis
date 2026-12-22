@@ -65,6 +65,15 @@ def command_to_amp_cond(
     )
 
 
+def sample_wrong_modes(cond: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
+    """Sample one inactive mode id per row, excluding all active modes with ``cond > eps``."""
+    inactive = (cond <= eps).float()
+    has_inactive = inactive.sum(dim=-1, keepdim=True) > 0.0
+    fallback = (cond == cond.amin(dim=-1, keepdim=True)).float()
+    probs = torch.where(has_inactive, inactive, fallback)
+    return torch.multinomial(probs, 1).squeeze(-1)
+
+
 @dataclass
 class AMPConfig:
     dataset_path: str = "data/amp_g1_wgan_flat9_pure.npz"
@@ -324,15 +333,14 @@ class AMPTrainer:
         d_demo_all = self.disc.forward_normalized(xd.reshape(bs, -1), c)
         d_robot_all = self.disc.forward_normalized(xr.reshape(bs, -1), c)
 
-        # Matching-aware wrong-condition negatives: 15% of fake side uses real demos from a different mode
+        # Matching-aware wrong-condition negatives: 15% of fake side uses real demos from inactive modes only
         wrong_frac = float(self.cfg.wrong_cond_frac)
         if wrong_frac > 0.0:
             wrong_mask = torch.rand(bs, device=self.device) < wrong_frac
             if wrong_mask.any():
-                shift = torch.randint(1, self.disc.cond_dim, (bs,), device=self.device)
-                wrong_modes = (mode_ids + shift) % self.disc.cond_dim
                 w_idx = wrong_mask.nonzero(as_tuple=False).squeeze(-1)
-                demo_wrong = self.dataset.sample_by_mode(wrong_modes[w_idx])
+                wrong_modes = sample_wrong_modes(c[w_idx])
+                demo_wrong = self.dataset.sample_by_mode(wrong_modes)
                 xw = self.disc.norm(demo_wrong).detach()
                 d_wrong = self.disc.forward_normalized(xw.reshape(w_idx.shape[0], -1), c[w_idx])
                 d_fake_all = d_robot_all.clone()
