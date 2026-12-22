@@ -425,14 +425,14 @@ def test_grouped_base_matches_milestone_coefficients():
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
     assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.39-amp-wz1s-lr"
-    assert cfg.iterations == 80000
+    assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
     assert (cfg.world_model["batches"], cfg.world_model["window"], cfg.world_model["batch_size"]) == (4, 8, 2048)
     pi = cfg.policy
     assert pi["optimizer"] == "muon" and pi["critic_hidden"] == [512, 256]
     assert pi["lr"] == 3.5e-4 and pi["muon_lr_mult"] == 2.0 and cfg.world_model["lr"] == 2e-4
-    assert pi["lr_decay_iters"] == 100000
+    assert pi["lr_decay_iters"] == 50000
     assert (pi["horizon"], pi["updates"], pi["wm_only_iters"]) == (48, 1, 300)
     assert (pi["gn_gate"], pi["pg_event"]) == (10.0, 0.3)
     assert cfg.terrain["thin_plank_only"] and cfg.terrain["hurdle_spacing"] == [0.55, 2.0]
