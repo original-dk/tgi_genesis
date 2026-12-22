@@ -281,6 +281,10 @@ def _filter_mode_windows(
     v_yaw: np.ndarray,
     wz: np.ndarray,
     window: int,
+    *,
+    clip_start: int = 0,
+    clip_len: int | None = None,
+    turn_window: int = 50,
 ) -> np.ndarray:
     """Zero-splice physical activity filter: keep only contiguous ``window``-frame starts matching ``mode``."""
     if len(st) == 0:
@@ -292,6 +296,18 @@ def _filter_mode_windows(
     wz_m = wz[idx].mean(axis=1)
     abs_wz_m = np.abs(wz[idx]).mean(axis=1)
 
+    # 1-second (~50 frames at 50 Hz) net yaw-rate filter inside the current clip so natural
+    # step-by-step pelvic yaw oscillation cancels out while sustained turns are still rejected.
+    n = len(wz) - clip_start if clip_len is None else int(clip_len)
+    wz_clip = wz[clip_start : clip_start + n]
+    cs = np.concatenate(([0.0], np.cumsum(wz_clip, dtype=np.float64)))
+    tw = max(int(turn_window), int(window))
+    center = (st - clip_start) + (window // 2)
+    lo = np.maximum(0, center - (tw // 2))
+    hi = np.minimum(n, lo + tw)
+    lo = np.maximum(0, hi - tw)
+    wz_net = (cs[hi] - cs[lo]) / np.maximum(hi - lo, 1)
+
     if mode == 0:  # idle
         keep = (vxy_m < 0.08) & (abs_wz_m < 0.08)
     elif mode == 1:  # turn_l
@@ -299,17 +315,17 @@ def _filter_mode_windows(
     elif mode == 2:  # turn_r
         keep = (wz_m <= -0.30) & (vxy_m < 0.45)
     elif mode == 3:  # walk_fwd
-        keep = (vx_m >= 0.65) & (vx_m <= 1.35) & (np.abs(wz_m) < 0.50)
+        keep = (vx_m >= 0.65) & (vx_m <= 1.35) & (np.abs(wz_net) < 0.50)
     elif mode == 4:  # jog_fwd
-        keep = (vx_m >= 1.15) & (np.abs(wz_m) < 0.50)
+        keep = (vx_m >= 1.15) & (np.abs(wz_net) < 0.50)
     elif mode == 5:  # walk_bwd
-        keep = (vx_m <= -0.35) & (vx_m >= -1.35) & (np.abs(wz_m) < 0.50)
+        keep = (vx_m <= -0.35) & (vx_m >= -1.35) & (np.abs(wz_net) < 0.50)
     elif mode == 6:  # jog_bwd
-        keep = (vx_m <= -1.05) & (np.abs(wz_m) < 0.50)
+        keep = (vx_m <= -1.05) & (np.abs(wz_net) < 0.50)
     elif mode == 7:  # side
-        keep = (np.abs(vy_m) >= 0.30) & (np.abs(wz_m) < 0.50)
+        keep = (np.abs(vy_m) >= 0.30) & (np.abs(wz_net) < 0.50)
     elif mode == 8:  # slow_walk_fwd
-        keep = (vx_m >= 0.25) & (vx_m <= 0.75) & (np.abs(wz_m) < 0.50)
+        keep = (vx_m >= 0.25) & (vx_m <= 0.75) & (np.abs(wz_net) < 0.50)
     else:
         keep = np.ones(len(st), dtype=bool)
     return st[keep]
@@ -342,12 +358,15 @@ class AMPMotionDataset:
         starts: list[np.ndarray] = []
         per_mode: list[list[np.ndarray]] = [[] for _ in range(num_modes)]
         cursor = 0
+        turn_window = max(self.window, round(float(data["fps"]))) if "fps" in data else max(self.window, 50)
         for ci, length in enumerate(data["clip_lengths"]):
             n = int(length)
             if n >= self.window:
                 raw_st = np.arange(cursor, cursor + n - self.window + 1, dtype=np.int64)
                 mode = int(clip_modes[ci])
-                st = _filter_mode_windows(mode, raw_st, v_yaw, wz, self.window)
+                st = _filter_mode_windows(
+                    mode, raw_st, v_yaw, wz, self.window, clip_start=cursor, clip_len=n, turn_window=turn_window
+                )
                 if len(st) > 0:
                     starts.append(st)
                     per_mode[mode].append(st)

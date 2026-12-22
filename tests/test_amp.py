@@ -658,3 +658,33 @@ def test_imag_stats_mask_excludes_cmd_fresh_and_prefix_windows(tmp_path):
     assert (stats_valid[:, :F] == 0.0).all()
     assert (stats_valid[~fresh_rows, F:] == 1.0).any()
 
+
+def test_1s_net_yaw_filter_preserves_full_gait_cycles_and_rejects_sustained_turns():
+    from tgi_genesis.amp_data import _filter_mode_windows
+
+    # Real dataset: walk_fwd, jog_bwd, and side must keep full gait cycles without knee-velocity phase bias.
+    ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"))
+    walk_n = int(ds.mode_lens[3])
+    walk_st = ds.mode_starts_pad[3, :walk_n]
+    walk_f = ds.frames[walk_st[:, None] + torch.arange(10)[None, :]]
+    assert walk_n >= 1800
+    assert abs(float(walk_f[:, :, 32].mean())) < 0.25
+    assert abs(float(walk_f[:, :, 38].mean())) < 0.25
+    assert int(ds.mode_lens[6]) >= 1000  # jog_bwd recovered from 588
+    assert int(ds.mode_lens[7]) >= 1800  # side recovered from 1170
+
+    # Synthetic check: 1 Hz pelvic yaw oscillation (±0.8 rad/s) passes, while sustained 0.9 rad/s turn is rejected.
+    n = 150
+    t = np.arange(n, dtype=np.float64) / 50.0
+    v_yaw = np.zeros((n, 3), dtype=np.float64)
+    v_yaw[:, 0] = 0.9
+    st = np.arange(0, n - 9, dtype=np.int64)
+    wz_osc = 0.8 * np.sin(2.0 * np.pi * t)
+    kept_osc = _filter_mode_windows(3, st, v_yaw, wz_osc, 10, clip_start=0, clip_len=n, turn_window=50)
+    assert len(kept_osc) == len(st)
+
+    wz_turn = np.full(n, 0.9, dtype=np.float64)
+    kept_turn = _filter_mode_windows(3, st, v_yaw, wz_turn, 10, clip_start=0, clip_len=n, turn_window=50)
+    assert len(kept_turn) == 0
+
+
