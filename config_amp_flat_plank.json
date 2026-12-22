@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.29-amp-balance-h48",
+  "log_dir": "runs/v0.5.4.37-amp-slow-walk_pure_gait",
   "resume": null,
   "iterations": 80000,
   "max_hours": null,
