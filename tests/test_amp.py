@@ -123,6 +123,37 @@ def test_slow_turn_clips_and_mirrors_are_in_the_correct_buckets():
         assert (speed > 1.5).any()
 
 
+def test_slow_walk_a446_clips_and_dead_tail_trim():
+    from tgi_genesis.rotations import mv3, quat_to_mat, yaw_mat
+
+    with np.load(DATASET_PATH, allow_pickle=False) as data:
+        names = list(data["clip_names"])
+        lengths = dict(zip(names, data["clip_lengths"], strict=True))
+        modes = dict(zip(names, data["clip_modes"], strict=True))
+        q_wxyz = torch.from_numpy(data["root_quat"]).float()
+        lin_w = torch.from_numpy(data["root_lin_vel"]).float()
+        v_yaw = mv3(yaw_mat(quat_to_mat(q_wxyz)).transpose(-1, -2), lin_w).numpy()
+
+    for rel in (
+        "230905/walk_ff_loop_180_R_very_slow_001__A446.csv",
+        "230905/walk_ff_loop_180_R_slow_001__A446.csv",
+    ):
+        for name in (rel, rel.replace(".csv", "_M.csv")):
+            assert modes[name] == 3 and lengths[name] >= 350
+
+    # Dead stationary tail of walk_forward_loop_001__A021 must be trimmed (< 12 s at 50 Hz).
+    assert lengths["220713/walk_forward_loop_001__A021.csv"] < 600
+    assert lengths["220713/walk_forward_loop_001__A021_M.csv"] < 600
+
+    ds = AMPMotionDataset(DATASET_PATH, window=10, device=torch.device("cpu"))
+    starts = ds.mode_starts_pad[3, : ds.mode_lens[3]].numpy()
+    idx = starts[:, None] + np.arange(ds.window)
+    vx = v_yaw[idx, 0].mean(axis=1)
+    assert (vx >= 0.35).all()
+    assert ((vx >= 0.35) & (vx < 0.70)).mean() > 0.50
+    assert (vx >= 0.90).mean() > 0.20
+
+
 def test_amp_frame_differentiable_and_translation_invariant():
     mdp = _make_flat_mdp()
     s = _random_state(8, requires_grad=True)

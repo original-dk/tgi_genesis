@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.36-land-rec03",
+  "log_dir": "runs/v0.5.4.37-amp-slow-walk",
   "resume": null,
   "iterations": 80000,
   "max_hours": null,

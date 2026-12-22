@@ -34,6 +34,8 @@ LOCOMOTION_CLIPS: tuple[str, ...] = (
     "220713/walk_forward_loop_001__A021.csv",
     "220713/walk_forward_loop_002__A021.csv",
     "220713/walk_forward_stop_001__A021.csv",
+    "230905/walk_ff_loop_180_R_very_slow_001__A446.csv",
+    "230905/walk_ff_loop_180_R_slow_001__A446.csv",
     "220713/walk_backward_loop_001__A021.csv",
     "220713/walk_backward_loop_002__A021.csv",
     "220713/walk_sideway_left_loop_001__A021.csv",
@@ -91,21 +93,29 @@ def _trim_active_window(
     *,
     src_fps: float,
     margin_s: float = 0.20,
+    max_gap_s: float = 1.0,
 ) -> tuple[int, int]:
-    """Trim dead stationary lead-in / lead-out from locomotion clips."""
+    """Trim dead stationary lead-in / lead-out from locomotion clips, ignoring isolated tail fidgets."""
     n = len(pos_m)
     if n < 20:
         return 0, n
     v_xy = np.linalg.norm(np.diff(pos_m[:, :2], axis=0), axis=1) * src_fps
     yaw = np.unwrap(np.deg2rad(eul_deg[:, 2]))
     wz = np.abs(np.diff(yaw)) * src_fps
-    active = (v_xy > 0.15) | (wz > 0.25)
+    win = max(1, round(0.20 * src_fps))
+    ker = np.ones(win, dtype=np.float64) / win
+    vs = np.convolve(v_xy, ker, mode="same")
+    ws = np.convolve(wz, ker, mode="same")
+    active = (vs > 0.15) | (ws > 0.25)
     idx = np.flatnonzero(active)
     if len(idx) < 10:
         return 0, n
+    max_gap = round(max_gap_s * src_fps)
+    splits = np.flatnonzero(np.diff(idx) > max_gap) + 1
+    best = max(np.split(idx, splits), key=lambda g: int(g[-1] - g[0]))
     margin = round(margin_s * src_fps)
-    lo = max(0, int(idx[0]) - margin)
-    hi = min(n, int(idx[-1]) + 2 + margin)
+    lo = max(0, int(best[0]) - margin)
+    hi = min(n, int(best[-1]) + 2 + margin)
     return lo, hi
 
 
