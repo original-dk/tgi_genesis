@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.35-edge-w15",
+  "log_dir": "runs/v0.5.4.36-land-rec03",
   "resume": null,
   "iterations": 80000,
   "max_hours": null,
@@ -235,7 +235,7 @@
       "motion": {
         "enabled": true,
         "overspeed_margin": 0.1,
-        "lin_z_recovery_seconds": 0.15,
+        "lin_z_recovery_seconds": 0.3,
         "weights": {
           "lin_z": -0.5,
           "overspeed": -4.0
@@ -271,7 +271,7 @@
       "impact": {
         "enabled": true,
         "threshold_n": 360.0,
-        "recovery_seconds": 0.15,
+        "recovery_seconds": 0.3,
         "weights": {
           "impact": -1.0
         }

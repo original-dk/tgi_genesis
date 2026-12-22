@@ -119,7 +119,7 @@ def test_touchdown_penalizes_fast_descent_only_at_contact_onset():
 
 def test_motion_and_impact_gates_and_gradients():
     mdp = make_mdp()
-    # Flat, approach, close, overlap, post-board recovery (dt=0.02: i=4..10 within 0.15s, i=11..17 only in 0.30s), flat.
+    # Flat, approach, close, overlap, post-board 0.30s recovery (dt=0.02: i=4..17 nonzero, i=18..19 flat).
     state, ctx, c, cmd = trajectory(mdp, [0.0, 1.08, 1.36, 1.60] + [2.0] * 16)
     vel = torch.tensor([[0.9, 0.0, -0.5]] * len(c), requires_grad=True)
     state = (*state[:2], vel, *state[3:])
@@ -132,10 +132,9 @@ def test_motion_and_impact_gates_and_gradients():
     assert 0 < cross[1] < 1 and impact[1] == 0 and lin_z_gate[1] == 0
     assert cross[2] == 1 and impact[2] == 0 and lin_z_gate[2] == 0
     assert cross[3] == impact[3] == lin_z_gate[3] == land[3] == 1
-    assert cross[4] == land[4] and land[4].item() == pytest.approx(14 / 15)
-    assert impact[4].item() == pytest.approx(13 / 15) and lin_z_gate[4].item() == pytest.approx(13 / 15)
-    assert impact[10].item() == pytest.approx(1 / 15) and lin_z_gate[10].item() == pytest.approx(1 / 15)
-    assert impact[11].item() == 0.0 and lin_z_gate[11].item() == 0.0 and land[11].item() == pytest.approx(7 / 15)
+    assert cross[4] == land[4] == impact[4] == lin_z_gate[4] and land[4].item() == pytest.approx(14 / 15)
+    assert impact[11].item() == pytest.approx(7 / 15) and lin_z_gate[11].item() == pytest.approx(7 / 15)
+    assert impact[17].item() == pytest.approx(1 / 15) and impact[18].item() == 0.0 and lin_z_gate[18].item() == 0.0
     for key in ("lin_z", "overspeed", "impact"):
         assert m[f"reward/{key}"][0] == m[f"reward/{key}"][-1] == 0
     cs, ls = mdp.plank_rewards.cross_scale, mdp.plank_rewards.land_scale
@@ -145,8 +144,8 @@ def test_motion_and_impact_gates_and_gradients():
     (m["reward/lin_z"] + m["reward/overspeed"] + m["reward/impact"]).sum().backward()
     assert not vel.grad[0].any() and not forces.grad[:3].any() and not forces.grad[:, 1].any()
     assert vel.grad[1, 0] < 0 and vel.grad[1, 2] == 0
-    assert vel.grad[3, 2] > 0 and vel.grad[4, 2] > 0 and vel.grad[11, 2] == 0
-    assert forces.grad[3, 0, 0] < 0 and forces.grad[4, 0, 2] < 0 and not forces.grad[11:].any()
+    assert vel.grad[3, 2] > 0 and vel.grad[11, 2] > 0 and vel.grad[18, 2] == 0
+    assert forces.grad[3, 0, 0] < 0 and forces.grad[11, 0, 2] < 0 and not forces.grad[18:].any()
     assert ctx["fp"].grad is None
 
 
@@ -425,7 +424,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.35-edge-w15"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.36-land-rec03"
     assert cfg.iterations == 80000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -438,8 +437,8 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.terrain["thin_plank_only"] and cfg.terrain["hurdle_spacing"] == [0.55, 2.0]
     assert cfg.amp_prior["delay_iters"] == 500 and cfg.amp_prior["steps"] == 1
     assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
-    assert cfg.reward["land"]["impact"]["recovery_seconds"] == 0.15
-    assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.15
+    assert cfg.reward["land"]["impact"]["recovery_seconds"] == 0.3
+    assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -10.0
     assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -3.0
     assert cfg.reward["land"]["placement"]["weights"]["edge"] == -1.5
