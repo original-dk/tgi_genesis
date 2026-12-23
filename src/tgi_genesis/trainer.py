@@ -259,8 +259,9 @@ class Trainer:
             s1 = unflatten_state(transition["s1"])
 
             ctx1 = self.mdp.context(s1)
+            g1 = transition.get("g1", transition["c1"])
             task_r, reg_r = self.mdp.reward_components(
-                s1, s0, ctx1, transition["c1"], transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
+                s1, s0, ctx1, g1, transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
             )
             f1 = self.mdp.amp_frame(s1)
             ep_first = transition["ep_step"] == 0
@@ -279,7 +280,7 @@ class Trainer:
                     ctx1["foot_forces"] = transition["f1"]
                 pre_vz = self.mdp.kin.foot_velocities(*s0)[..., 2]
                 terrain_r, terrain_gate, recovery, metrics = self.mdp.plank_rewards.compute(
-                    self.mdp, s1, ctx1, transition["c1"], self.previous_contact, pre_vz,
+                    self.mdp, s1, ctx1, g1, self.previous_contact, pre_vz,
                     transition["cmd"], self.recovery, self.sim.dt,
                 )
                 transition["amp_ok"] = self.mdp.plank_rewards.clean_sim_amp_ok(
@@ -288,7 +289,7 @@ class Trainer:
                 self.plank_monitor.observe_gait(transition["cmd"], transition["amp_ok"], self.noisy_env_mask, ctx1)
                 done = transition["done"][:, None]
                 self.recovery = recovery.masked_fill(done, 0)
-                self.previous_contact = transition["c1"].masked_fill(done, 0)
+                self.previous_contact = g1.masked_fill(done, 0)
                 metrics["terrain_sim_r"] = terrain_r / self.sim.dt
                 metrics["plank_share"] = transition["plank"].float()
                 stalled = transition.get("stalled", torch.zeros_like(transition["done"]))

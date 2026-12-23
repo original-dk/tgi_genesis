@@ -171,10 +171,12 @@ class TrainingUpdates:
 
     def _wm_step(self, state, tf, aux, target, previous_target, xi_n):
         if self.impulse:
-            next_state, logits, forces, _ = self.wm.step_full(state, tf, target, previous_target, xi_n, aux)
-            return next_state, logits, forces
+            next_state, logits, forces, ground = self.wm.step_full(
+                state, tf, target, previous_target, xi_n, aux, return_ground=True
+            )
+            return next_state, logits, forces, ground
         next_state, logits = self.wm.step(state, tf, target, previous_target, xi_n, self.dt, column_features=aux)
-        return next_state, logits, None
+        return next_state, logits, None, torch.sigmoid(logits)
 
     def _rollout_aux(self, state, ctx):
         if self.impulse:
@@ -199,7 +201,7 @@ class TrainingUpdates:
         preds, logits_list, force_list = [], [], []
         for step_idx in range(wm_cfg["window"]):
             tf, aux = self.mdp.wm_inputs(state, impulse=self.impulse)
-            state, logits, forces = self._wm_step(
+            state, logits, forces, _ = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(a[:, step_idx]),
                 self.mdp.joint_target(a_prev[:, step_idx]),
@@ -316,7 +318,7 @@ class TrainingUpdates:
     ):
         """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
         s_list, tf_list, fp_list, hb_list = [], [], [], []
-        c_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], []
+        c_list, g_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], [], []
         turn_list, rot_list, force_list, unsupported_list = [], [], [], []
         sym_obs, sym_extra = [], []
         for step in range(self.imag_unroll):
@@ -328,7 +330,7 @@ class TrainingUpdates:
             cs_list.append(cmd)
             action_isaac = self.pi(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
-            state, logits, forces = self._wm_step(
+            state, logits, forces, ground = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(action_mj),
                 self.mdp.joint_target(a_prev),
@@ -362,6 +364,7 @@ class TrainingUpdates:
             fp_list.append(ctx["fp"])
             hb_list.append(ctx["hb"])
             c_list.append(torch.sigmoid(logits))
+            g_list.append(ground)
             a_list.append(action_mj)
             cn_list.append(cmd)
 
@@ -380,6 +383,7 @@ class TrainingUpdates:
             torch.stack(fp_list, dim=0),
             torch.stack(hb_list, dim=0),
             torch.stack(c_list, dim=0),
+            torch.stack(g_list, dim=0),
             torch.stack(a_list, dim=0),
             torch.stack(ap_list, dim=0),
             torch.stack(cs_list, dim=0),
@@ -439,6 +443,7 @@ class TrainingUpdates:
         with torch.no_grad():
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
             c0 = start["c0"] if "c0" in start else hist["c1"][:, -2]
+            g0 = start["c0"] if "c0" in start else hist.get("g1", hist["c1"])[:, -2]
             fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else self.mdp.bootstrap_footholds(batch_size)
             extra = self.mdp.perceive(state, ctx0, fh, xy_d, z_d, command=cmd)
             win0 = self.amp_frame_fn(unflatten_state(hist["s"][:, -F:]))
@@ -447,7 +452,7 @@ class TrainingUpdates:
         state0, cmd0 = state, cmd
         s_chunks = [[] for _ in range(6)]
         tf_chunks, fp_chunks, hb_chunks = [], [], []
-        c_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], []
+        c_chunks, g_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], [], []
         turn_chunks, rot_chunks, force_chunks, unsupported_chunks = [], [], [], []
         self.timer.record("pi_setup")
 
@@ -474,6 +479,7 @@ class TrainingUpdates:
                 fp_st,
                 hb_st,
                 c_st,
+                g_st,
                 a_st,
                 ap_st,
                 cs_st,
@@ -496,6 +502,7 @@ class TrainingUpdates:
             fp_chunks.append(fp_st)
             hb_chunks.append(hb_st)
             c_chunks.append(c_st)
+            g_chunks.append(g_st)
             a_chunks.append(a_st)
             ap_chunks.append(ap_st)
             cs_chunks.append(cs_st)
@@ -518,6 +525,7 @@ class TrainingUpdates:
         fp_h = torch.cat(fp_chunks, dim=0)
         hb_h = torch.cat(hb_chunks, dim=0)
         c_h = torch.cat(c_chunks, dim=0)
+        g_h = torch.cat(g_chunks, dim=0)
         a_h = torch.cat(a_chunks, dim=0)
         ap_h = torch.cat(ap_chunks, dim=0)
         cs_h = torch.cat(cs_chunks, dim=0)
@@ -527,7 +535,7 @@ class TrainingUpdates:
         ctx_all = {"tf": tf_h.flatten(0, 1), "fp": fp_h.flatten(0, 1), "hb": hb_h.flatten(0, 1), "fv": fv_all}
         cmd_all = cs_h.flatten(0, 1)
         rewards, dones = self.reward_and_termination(
-            s_all, s_prev_all, ctx_all, c_h.flatten(0, 1), a_h.flatten(0, 1), ap_h.flatten(0, 1), cmd_all
+            s_all, s_prev_all, ctx_all, g_h.flatten(0, 1), a_h.flatten(0, 1), ap_h.flatten(0, 1), cmd_all
         )
         rewards = rewards.view(horizon, batch_size)
         dones = dones.view(horizon, batch_size)
@@ -537,12 +545,12 @@ class TrainingUpdates:
         if self.mdp.plank_rewards is not None:
             # Reuse batched foot velocities and shift by one to get pre-touchdown speeds.
             pre_vz = torch.cat((self.foot_vel_fn(*state0)[..., 2], fv_all[:-batch_size, :, 2]))
-            previous = torch.cat((c0, c_h[:-1].flatten(0, 1)))
+            previous = torch.cat((g0, g_h[:-1].flatten(0, 1)))
             ctx_all["rot"] = torch.cat(rot_chunks).flatten(0, 1)
             if force_chunks:
                 ctx_all["foot_forces"] = torch.cat(force_chunks).flatten(0, 1)
             terrain_r, terrain_gate, _, _ = self.mdp.plank_rewards.compute(
-                self.mdp, s_all, ctx_all, c_h.flatten(0, 1), previous, pre_vz, cmd_all, start["recovery"], self.dt
+                self.mdp, s_all, ctx_all, g_h.flatten(0, 1), previous, pre_vz, cmd_all, start["recovery"], self.dt
             )
             rewards = rewards + terrain_r.view(horizon, batch_size)
         if amp_ramp > 0.0 and lerp > 0.0:
@@ -602,7 +610,7 @@ class TrainingUpdates:
         if self.pg_event:
             # Equivalent to .4's return recursion. Gather just the first event (or final
             # step) per trajectory, keeping the event reward and the differentiable V(s_next).
-            end, keep, self.last_event_share = touchdown_cut(c_h, c0, torch.cat(unsupported_chunks), self.pg_event)
+            end, keep, self.last_event_share = touchdown_cut(g_h, g0, torch.cat(unsupported_chunks), self.pg_event)
             batch = torch.arange(batch_size, device=dev)
             state_end = tuple(x[end, batch] for x in s_h)
             ctx_end = {"tf": tf_h[end, batch], "fp": fp_h[end, batch]}

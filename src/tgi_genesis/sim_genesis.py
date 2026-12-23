@@ -387,8 +387,18 @@ class GenesisLocoSim:
     def foot_forces(self) -> torch.Tensor:
         return self.last_foot_forces.clone()
 
+    @staticmethod
+    def ground_contact_from_forces(forces: torch.Tensor) -> torch.Tensor:
+        """Pure vertical ground-support mask, excluding horizontal wall kicks on steep plank faces."""
+        fz = forces[..., 2]
+        fxy = forces[..., :2].norm(dim=-1)
+        return ((fz > 1.0) & (fz > 0.5 * fxy)).float()
+
     def foot_contact(self) -> torch.Tensor:
         return (self.last_foot_forces.norm(dim=-1) > 1.0).float()
+
+    def ground_contact(self) -> torch.Tensor:
+        return self.ground_contact_from_forces(self.last_foot_forces)
 
     def heightmap(self, device: str | torch.device, field_window: float = 0.5, field_hole: float = 0.25):
         return self.terrain_grid.to_heightmap(device, field_window=field_window, field_hole=field_hole)
@@ -577,6 +587,7 @@ class GenesisLocoSim:
 
         s1 = self.flat_state()
         c1 = self.foot_contact()
+        g1 = self.ground_contact()
         f1 = self.foot_forces()
 
         err_mask = self._error_envs_mask()
@@ -630,6 +641,7 @@ class GenesisLocoSim:
             "a_prev": a_prev,
             "s1": s1,
             "c1": c1,
+            "g1": g1,
             "f1": f1,
             "cmd": cmd,
             "cmd_state": cmd_state,

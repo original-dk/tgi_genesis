@@ -424,7 +424,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.40-track-lin-xy"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.41-split-ground-contact"
     assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -450,7 +450,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.40-track-lin-xy_pure_gait"
+    assert Path(flat.log_dir).name == "v0.5.4.41-split-ground-contact_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )
@@ -539,4 +539,117 @@ def test_flat_plank_resume_into_thin_plank_adapts_normalizers_and_wm_only_window
     plank_trainer2 = Trainer(plank_cfg, sim=_FakeSim(4, non_flat=True))
     plank_trainer2.load(plank_ckpt)
     assert plank_trainer2.adapt_until == 600
+
+
+def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
+    from tgi_genesis.buffer import ReplayBuffer
+    from tgi_genesis.foot_columns import FootColumnField
+    from tgi_genesis.foot_pred import foothold_labels
+    from tgi_genesis.g1 import CONTACT_BODIES, XI_DIM
+    from tgi_genesis.mdp import flatten_state, normalize_xi
+    from tgi_genesis.sim_genesis import GenesisLocoSim
+    from tgi_genesis.world_model import ImpulseWorldModel
+
+    # 1. Sim force filter: vertical floor support (even at mu=1.2) -> 1; steep wall kick -> 0.
+    forces = torch.tensor(
+        [
+            [[0.0, 0.0, 300.0], [180.0, 0.0, 200.0]],  # normal & frictional floor support
+            [[-200.0, 0.0, 25.0], [-50.0, 0.0, 0.0]],  # 81-deg & vertical wall kicks
+            [[0.0, 0.0, 0.5], [0.0, 0.0, 0.0]],  # airborne noise below 1 N
+        ]
+    )
+    expected_g = torch.tensor([[1.0, 1.0], [0.0, 0.0], [0.0, 0.0]])
+    torch.testing.assert_close(GenesisLocoSim.ground_contact_from_forces(forces), expected_g)
+
+    # 2. ImpulseWorldModel splits total contact (logits) from pure ground support (return_ground=True).
+    mdp = make_mdp(False)
+    field = FootColumnField(mdp.terrain.hm, mdp.terrain.foot_grid)
+    wm = ImpulseWorldModel(
+        mdp.terrain.wm_dim, [32], mdp.kin.joint_mask(CONTACT_BODIES), column_dim=field.feature_dim
+    )
+    with torch.no_grad():
+        # Force high wall_prob logit (+4) and neutral ground logit (0).
+        wm.network[-1].bias.zero_()
+        wm.network[-1].bias[wm.base_out :: 4] = 4.0
+    # Place foot 0 raised (z=0.06 > GATE_EPS=0.04) right in front of the 6 cm board face (x=1.58).
+    # Wait: use a 10 cm board so z=0.08 is strictly below board top (wall active) and well above floor.
+    from tgi_genesis.heightmap import HeightMap
+
+    h = torch.zeros(101, 51)
+    h[65, :] = 0.10  # x=1.60, front face at x=1.58
+    hm = HeightMap(h, (-1.0, -1.0), 0.04)
+    hm.build_edge_field()
+    col = FootColumnField(hm, mdp.terrain.foot_grid)
+    state = (
+        torch.tensor([[1.47, 0.0, 0.86]]),
+        torch.eye(3).unsqueeze(0),
+        torch.zeros(1, 3),
+        torch.zeros(1, 3),
+        mdp.default_q.unsqueeze(0),
+        torch.zeros(1, NUM_JOINTS),
+    )
+    fp, body_rot, _ = mdp.kin.forward_poses(state[0], state[1], state[4])
+    foot_rot = body_rot[:, 1:3]
+    # Shift foot 0 to x=1.475 (toe at 1.575, 5 mm from wall x=1.58), z=0.085 (airborne above floor, below 10 cm top).
+    fp = fp.clone()
+    fp[0, 0] = torch.tensor([1.475, 0.0, 0.085])
+    fp[0, 1] = torch.tensor([0.0, -0.1, 0.0])  # foot 1 standing on flat floor
+    geo = col.geometry(fp, foot_rot)
+    geo["ax"], geo["org"] = mdp.kin.joint_frames(state[0], state[1], state[4])
+    tf = mdp.terrain.wm_features(state[0], state[1], fp, foot_rot)[0]
+    xi_n = normalize_xi(torch.zeros(1, XI_DIM))
+    _, logits_any, _, p_any = wm.step_full(state, tf, state[4], state[4], xi_n, geo)
+    _, logits_g, _, p_ground = wm.step_full(state, tf, state[4], state[4], xi_n, geo, return_ground=True)
+    torch.testing.assert_close(logits_any, logits_g)
+    # Foot 0 kicked the wall while airborne: total contact is high, pure ground support stays near zero.
+    assert p_any[0, 0].item() > 0.85
+    assert logits_g.sigmoid()[0, 0].item() > 0.85
+    assert p_ground[0, 0].item() < 0.05
+    # Foot 1 stands on flat floor: both agree.
+    torch.testing.assert_close(p_ground[0, 1], p_any[0, 1], atol=1e-5, rtol=1e-5)
+
+    # 3. Downstream swing_clearance / edge / foothold keep full lifting gradient when using p_ground.
+    st, ctx, _, cmd = trajectory(mdp, [1.475])
+    with torch.no_grad():
+        ctx["fp"][0, 0, 2] = 0.05
+    r_merged, _, _, m_merged = mdp.plank_rewards.compute(
+        mdp, st, ctx, p_any.detach(), torch.zeros_like(p_any), torch.zeros_like(p_any), cmd, torch.zeros(1, 2), 0.02
+    )
+    r_ground, _, _, m_ground = mdp.plank_rewards.compute(
+        mdp, st, ctx, p_ground.detach(), torch.zeros_like(p_ground), torch.zeros_like(p_ground), cmd, torch.zeros(1, 2), 0.02
+    )
+    assert m_ground["raw/swing_clearance"][0].item() > 5.0 * m_merged["raw/swing_clearance"][0].item()
+    assert m_ground["raw/edge"][0].item() < 0.1 * m_merged["raw/edge"][0].item()
+
+    # 4. FPM foothold_labels ignores a mid-air wall kick (c1=1, g1=0) and labels the real touchdown instead.
+    buf = ReplayBuffer(8, 1, "cpu", foot_forces=True)
+    base_state = flatten_state(state)
+    for t in range(6):
+        s_t = base_state.clone()
+        s_t[0, 0] = float(t) * 0.2
+        foot1_g = 0.0 if t == 3 else 1.0  # foot 1 lifts at t=3 and lands at t=4 so both feet have valid labels
+        c1 = torch.tensor([[1.0 if t in (0, 2, 5) else 0.0, foot1_g]])
+        g1 = torch.tensor([[1.0 if t in (0, 5) else 0.0, foot1_g]])  # t=2 is wall kick only for foot 0
+        buf.add(
+            {
+                "s": s_t,
+                "s1": s_t,
+                "a": torch.zeros(1, NUM_JOINTS),
+                "a_prev": torch.zeros(1, NUM_JOINTS),
+                "c1": c1,
+                "g1": g1,
+                "f1": torch.zeros(1, 2, 3),
+                "cmd": torch.tensor([[0.6, 0.0, 0.0]]),
+                "cmd_state": torch.zeros(1, 8),
+                "xi": torch.zeros(1, XI_DIM),
+                "ep_step": torch.tensor([t], dtype=torch.int32),
+                "done": torch.tensor([False]),
+                "amp_ok": torch.tensor([1.0]),
+            }
+        )
+    labels, valid, _ = foothold_labels(buf, mdp.kin)
+    assert valid[1, 0].item()
+    # At t=1 (x=0.2), next real touchdown for foot 0 is at t=5 (x=1.0 -> rel x ~ +0.8), NOT wall kick at t=2 (rel x ~ +0.2).
+    assert labels[1, 0, 0, 0].item() > 0.6
+
 

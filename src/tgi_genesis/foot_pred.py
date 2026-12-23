@@ -39,7 +39,8 @@ def foothold_labels(
     size, num_envs, device = buffer.size, buffer.num_envs, buffer.device
     rows = buffer._row(torch.arange(size, device=device))
     s1 = buffer.data["s1"][rows]
-    c1 = buffer.data["c1"][rows] > 0.5
+    contact_key = "g1" if "g1" in buffer.data else "c1"
+    c1 = buffer.data[contact_key][rows] > 0.5
     done = buffer.data["done"][rows]
 
     foot_pos = torch.empty(size, num_envs, 2, 3, device=device)

@@ -279,8 +279,15 @@ class ImpulseWorldModel(_WorldModelBase):
         prev_joint_target: torch.Tensor,
         normalized_xi: torch.Tensor,
         geo: dict[str, torch.Tensor],
+        *,
+        return_ground: bool = False,
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (next_state, foot_contact_logits, world_contact_forces, load_probabilities)."""
+        """Returns (next_state, foot_contact_logits, world_contact_forces, load_probabilities).
+
+        ``foot_contact_logits`` models total 3D foot contact (ground support OR wall impact) for WM BCE
+        supervision against Genesis ``c1``. Pass ``return_ground=True`` to receive pure ground-support
+        probability ``p_ground`` as the fourth output so wall kicks do not masquerade as stance.
+        """
         p, r_mat = state[0], state[1]
         heading_rot = yaw_mat(r_mat)
         inputs = self.input_normalizer(
@@ -298,8 +305,8 @@ class ImpulseWorldModel(_WorldModelBase):
 
         phi, normal, contact_pt = geo["phi"], geo["n"], geo["x"]
         gate = torch.sigmoid((self.GATE_EPS - phi) / self.GATE_TAU)
-        p_load = gate * torch.sigmoid(yc[..., 0])
-        lam = p_load * nn.functional.softplus(yc[..., 1]) * self.F0
+        p_ground = gate * torch.sigmoid(yc[..., 0])
+        lam = p_ground * nn.functional.softplus(yc[..., 1]) * self.F0
 
         tan_local = F.pad(yc[..., 2:4], (0, 1))
         tan_world = (heading_rot.unsqueeze(-3) @ tan_local.unsqueeze(-1)).squeeze(-1)
@@ -309,9 +316,10 @@ class ImpulseWorldModel(_WorldModelBase):
 
         moments_local = lam.unsqueeze(-1) * self.moment_arm * torch.tanh(yc[..., 4:7])
         moments_w = (geo["foot_R"] @ moments_local.unsqueeze(-1)).squeeze(-1)
+        p_load = p_ground
         if self.column_dim:
             wall_prob, wall_force = self._wall_force(raw[..., self.base_out:], geo)
-            p_load = p_load + (1 - p_load) * wall_prob
+            p_load = p_ground + (1 - p_ground) * wall_prob
             # Shift the wall wrench to the foot site before applying the existing Jacobian.
             moments_w = moments_w + torch.cross(geo["wall_x"] - contact_pt, wall_force, dim=-1)
             forces_w = forces_w + wall_force
@@ -340,4 +348,4 @@ class ImpulseWorldModel(_WorldModelBase):
 
         p_clamped = p_load.clamp(1e-5, 1.0 - 1e-5)
         contact_logits = torch.log(p_clamped) - torch.log1p(-p_clamped)
-        return next_state, contact_logits, forces_w, p_load
+        return next_state, contact_logits, forces_w, (p_ground if return_ground else p_load)

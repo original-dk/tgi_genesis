@@ -75,6 +75,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
         if not flat:
             assert trainer.sim.sgs.count.sum() == cfg.num_envs
         assert tr["s"].shape == (cfg.num_envs, 71)
+        assert tr["g1"].shape == (cfg.num_envs, 2)
         assert tr["f1"].shape == (cfg.num_envs, 2, 3)
         assert torch.isfinite(tr["s1"]).all()
         assert torch.isfinite(tr["f1"]).all()
@@ -90,13 +91,15 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
             assert isinstance(trainer.opt_pi, MuonAdam) and len(trainer.opt_pi.matrices) == 3
             assert isinstance(trainer.opt_v, torch.optim.Adam)
             assert [m.out_features for m in trainer.critic.network if isinstance(m, torch.nn.Linear)] == [512, 256, 1]
-            for it, mult in ((0, 4), (850, 2.5), (1700, 1), (50000, 1), (100000, 1)):
+            for it, mult in ((0, 2.0), (850, 1.5), (1700, 1.0), (25000, 1.0), (50000, 1.0)):
                 trainer.set_learning_rates(it)
-                lr = cosine_lr(2e-4, it, 100000)
-                assert trainer.opt_pi.muon.param_groups[0]["lr"] == pytest.approx(mult * lr)
-                for opt in (trainer.opt_pi.adam, trainer.opt_v, trainer.opt_wm.muon, trainer.opt_wm.adam):
-                    assert opt.param_groups[0]["lr"] == pytest.approx(lr)
-                assert trainer.amp_trainer.opt.param_groups[0]["lr"] == pytest.approx(cosine_lr(1e-4, it, 100000))
+                pi_lr = cosine_lr(3.5e-4, it, 50000)
+                wm_lr = cosine_lr(2e-4, it, 50000)
+                assert trainer.opt_pi.muon.param_groups[0]["lr"] == pytest.approx(mult * pi_lr)
+                assert trainer.opt_pi.adam.param_groups[0]["lr"] == pytest.approx(pi_lr)
+                for opt in (trainer.opt_v, trainer.opt_wm.muon, trainer.opt_wm.adam):
+                    assert opt.param_groups[0]["lr"] == pytest.approx(wm_lr)
+                assert trainer.amp_trainer.opt.param_groups[0]["lr"] == pytest.approx(cosine_lr(1e-4, it, 50000))
         with (
             patch.object(updates, "update_world_model", wraps=updates.update_world_model) as wm_step,
             patch.object(updates, "update_amp", wraps=updates.update_amp) as amp_step,
@@ -110,6 +113,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
         assert trainer.updates.nonfinite_pi == 0
         assert 0.0 <= trainer.updates.last_event_share <= 1.0
         data = trainer.buffer.data
+        assert "g1" in data
         assert not data["amp_ok"][data["plank"]].any()
         assert (data["cmd"][..., 0][data["plank"]].abs() <= cfg.terrain["plank_vx"] + 1e-6).all()
         saved = tmp_path / "genesis_run" / "last.pt"
@@ -118,7 +122,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
             metrics = [json.loads(line) for line in saved.with_name("metrics.jsonl").read_text().splitlines()]
             assert metrics[0]["amp_ramp"] == 0 and "amp_loss" not in metrics[0] and "amp_loss" in metrics[1]
             assert metrics[0]["amp_lr"] == pytest.approx(1e-4)
-            assert metrics[0]["pi_muon_lr"] == 8e-4 and "pi_loss" not in metrics[0]
+            assert metrics[0]["pi_muon_lr"] == pytest.approx(7e-4) and "pi_loss" not in metrics[0]
             assert metrics[1]["pi_updates_window"] == 1
             assert trainer.opt_pi.muon.state and trainer.opt_pi.adam.state
             assert trainer.sim_steps == (cfg.warmup_steps + 2) * cfg.num_envs
