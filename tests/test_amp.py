@@ -323,7 +323,7 @@ def test_amp_style_gate_only_decouples_in_place_turns_from_tracking():
     ang = torch.full_like(cmd, 0.2, requires_grad=True)
     state = (pos, rot, vel, ang, q, qd)
     gate = mdp.amp_style_gate(state, cmd, track_lo=0.3)
-    tracking = 0.3 + mdp.track_lin(state, cmd) * mdp.track_ang(state, cmd)
+    tracking = 0.3 + mdp.track_lin_xy(state, cmd) * mdp.track_ang(state, cmd)
     torch.testing.assert_close(gate[:3], torch.ones(3))
     torch.testing.assert_close(gate[3:], tracking[3:])
 
@@ -360,15 +360,18 @@ def test_relaxed_tracking_only_applies_to_in_place_turns():
     task, _ = mdp.reward_components(state, state, ctx, torch.zeros(n, 2), a, a, cmd, 0.02)
 
     lin_err = (vel[:, :2] - cmd[:, :2]).square().sum(-1) + vel[:, 2].square()
+    lin_xy_err = (vel[:, :2] - cmd[:, :2]).square().sum(-1)
     yaw_err = (ang[:, 2] - cmd[:, 2]).square()
     lin = torch.exp(-lin_err / torch.tensor([0.8] * 3 + [0.5] * 5).square())
+    lin_xy = torch.exp(-lin_xy_err / torch.tensor([0.8] * 3 + [0.5] * 5).square())
     yaw = torch.exp(-yaw_err / torch.tensor([1.2] * 3 + [0.75] * 5).square())
     torch.testing.assert_close(mdp.track_lin(state, cmd), lin)
+    torch.testing.assert_close(mdp.track_lin_xy(state, cmd), lin_xy)
     torch.testing.assert_close(mdp.track_ang(state, cmd), yaw)
-    torch.testing.assert_close(task / 0.02, lin + yaw * math.exp(-0.25 / 3.14**2))
+    torch.testing.assert_close(task / 0.02, lin_xy + yaw * math.exp(-0.25 / 3.14**2))
     gate = mdp.amp_style_gate(state, cmd, cfg.amp_prior["track_lo"])
     torch.testing.assert_close(gate[:3], torch.ones(3))
-    torch.testing.assert_close(gate[3:], 0.25 + lin[3:] * yaw[3:])
+    torch.testing.assert_close(gate[3:], 0.25 + lin_xy[3:] * yaw[3:])
     task.sum().backward()
     for grad in (vel.grad, ang.grad):
         assert torch.isfinite(grad).all() and (grad[:3].norm(dim=-1) > 0).all()
@@ -415,7 +418,7 @@ def test_instantamp_9_term_rewards_exact_formulas():
 
     task, reg = mdp.reward_components(s1, s0, ctx, contact, a, a_prev, cmd, dt)
 
-    exp_lin = math.exp(-(0.5**2) / (0.5**2))
+    exp_lin = 1.0  # horizontal tracking ignores vz = 0.5 m/s so jogging can grow flight phases
     exp_ang = math.exp(-(0.0 / (0.75**2) + 0.25 / (3.14**2)))
     exp_root_rot = math.exp(-0.25 / (3.14**2))
     assert abs(float(mdp.track_ang(s1, cmd)[0]) - 1.0) < 1e-6

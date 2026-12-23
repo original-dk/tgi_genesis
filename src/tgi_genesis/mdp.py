@@ -653,7 +653,7 @@ class MDP:
     ) -> torch.Tensor:
         """Allow weight shifts during in-place turns while the task reward still tracks velocity."""
         turning = _is_in_place_turn(command)
-        gate = track_lo + self.track_lin(state, command) * self.track_ang(state, command)
+        gate = track_lo + self.track_lin_xy(state, command) * self.track_ang(state, command)
         return torch.where(turning, torch.ones_like(gate), gate)
 
     def reward_components(
@@ -672,7 +672,7 @@ class MDP:
         _, base_rot_mat_w, _, base_ang_vel_w, joint_pos, joint_vel = state
         w_b = mv3(base_rot_mat_w.transpose(-1, -2), base_ang_vel_w)
 
-        r_lin = self.track_lin(state, command)
+        r_lin = self.track_lin_xy(state, command)
         tilt_rate_error = (w_b[..., :2] ** 2).sum(-1) / (3.14**2)
         r_ang = torch.exp(-(self._yaw_tracking_error(state, command) + tilt_rate_error))
         r_root_rot = torch.exp(-tilt_rate_error)

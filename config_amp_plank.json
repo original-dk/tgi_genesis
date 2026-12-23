@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.39-amp-wz1s-lr",
+  "log_dir": "runs/v0.5.4.40-track-lin-xy",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
