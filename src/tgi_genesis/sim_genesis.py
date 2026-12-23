@@ -237,6 +237,9 @@ class GenesisLocoSim:
             self.vis_qpos = self.visual_robot.get_qpos().clone()
 
         self.foot_link_indices = [self.robot.get_link(name).idx_local for name in CONTACT_BODIES]
+        self.foot_link_global_indices = torch.tensor(
+            [self.robot.get_link(name).idx for name in CONTACT_BODIES], device=self.device, dtype=torch.long
+        )
         self.torso_link = self.robot.get_link("torso_link")
         self.torso_link_idx = self.torso_link.idx_local
 
@@ -284,6 +287,7 @@ class GenesisLocoSim:
         self.ep_len = torch.zeros(num_envs, dtype=torch.int32, device=self.device)
         self.ep_ret = torch.zeros(num_envs, device=self.device)
         self.last_foot_forces = torch.zeros(num_envs, 2, 3, device=self.device)
+        self.last_ground_fz = torch.zeros(num_envs, 2, device=self.device)
 
         self.term_angle = 0.7
         self.term_height = 0.3
@@ -388,17 +392,45 @@ class GenesisLocoSim:
         return self.last_foot_forces.clone()
 
     @staticmethod
-    def ground_contact_from_forces(forces: torch.Tensor) -> torch.Tensor:
-        """Pure vertical ground-support mask, excluding horizontal wall kicks on steep plank faces."""
-        fz = forces[..., 2]
-        fxy = forces[..., :2].norm(dim=-1)
-        return ((fz > 1.0) & (fz > 0.5 * fxy)).float()
+    def ground_fz_from_contacts(
+        contacts: dict[str, torch.Tensor],
+        geom_start: int,
+        geom_end: int,
+        foot_link_global_indices: torch.Tensor,
+        *,
+        min_normal_z: float = 0.5,
+    ) -> torch.Tensor:
+        """Sum upward vertical force from support-surface contacts (|normal_z| > min_normal_z) per foot."""
+        geom_a = contacts["geom_a"]
+        valid = contacts["valid_mask"]
+        link_a = contacts["link_a"]
+        link_b = contacts["link_b"]
+        normal = contacts["normal"]
+        force_a = contacts["force_a"]
+        force_b = contacts["force_b"]
+        if geom_a.ndim == 1:
+            geom_a = geom_a.unsqueeze(0)
+            valid = valid.unsqueeze(0)
+            link_a = link_a.unsqueeze(0)
+            link_b = link_b.unsqueeze(0)
+            normal = normal.unsqueeze(0)
+            force_a = force_a.unsqueeze(0)
+            force_b = force_b.unsqueeze(0)
+        a_is_robot = (geom_a >= geom_start) & (geom_a < geom_end)
+        link = torch.where(a_is_robot, link_a, link_b)
+        force_z = torch.where(a_is_robot, force_a[..., 2], force_b[..., 2])
+        force_z = torch.nan_to_num(force_z, nan=0.0, posinf=0.0, neginf=0.0)
+        ground_surface = valid & (normal[..., 2].abs() > min_normal_z)
+        on_foot = ground_surface.unsqueeze(-1) & (link.unsqueeze(-1) == foot_link_global_indices.view(1, 1, -1))
+        return (force_z.unsqueeze(-1) * on_foot).sum(dim=1)
 
     def foot_contact(self) -> torch.Tensor:
         return (self.last_foot_forces.norm(dim=-1) > 1.0).float()
 
     def ground_contact(self) -> torch.Tensor:
-        return self.ground_contact_from_forces(self.last_foot_forces)
+        if not self.has_terrain:
+            return self.foot_contact()
+        return (self.last_ground_fz > 1.0).float()
 
     def heightmap(self, device: str | torch.device, field_window: float = 0.5, field_hole: float = 0.25):
         return self.terrain_grid.to_heightmap(device, field_window=field_window, field_hole=field_hole)
@@ -507,6 +539,7 @@ class GenesisLocoSim:
         self.robot.control_dofs_position(joint_pos, self.joint_dof_indices, envs_idx=env_ids)
 
         self.last_foot_forces[env_ids] = 0.0
+        self.last_ground_fz[env_ids] = 0.0
         self.a_prev[env_ids] = 0.0
         self.prev_target[env_ids] = joint_pos
         self.ep_len[env_ids] = 0
@@ -558,6 +591,7 @@ class GenesisLocoSim:
         target = self.default_q + self.action_scale * action_mj
         prev_target = self.prev_target
         foot_force_acc = torch.zeros(self.N, 2, 3, device=self.device)
+        ground_fz_acc = torch.zeros(self.N, 2, device=self.device)
         err_term = torch.zeros(self.N, dtype=torch.bool, device=self.device)
         for substep in range(self.decimation):
             sub_target = delayed_position_target(target, prev_target, self.lag, substep)
@@ -582,8 +616,14 @@ class GenesisLocoSim:
                 self.scene.step()
             net_forces = self.robot.get_links_net_contact_force()
             foot_force_acc += torch.nan_to_num(net_forces[:, self.foot_link_indices, :], nan=0.0, posinf=0.0, neginf=0.0)
+            if self.has_terrain:
+                contacts = self.robot.get_contacts(with_entity=self.terrain_entity, is_padded=True)
+                ground_fz_acc += self.ground_fz_from_contacts(
+                    contacts, self.robot.geom_start, self.robot.geom_end, self.foot_link_global_indices
+                )
         self.prev_target = target.clone()
         self.last_foot_forces = foot_force_acc / float(self.decimation)
+        self.last_ground_fz = ground_fz_acc / float(self.decimation)
 
         s1 = self.flat_state()
         c1 = self.foot_contact()

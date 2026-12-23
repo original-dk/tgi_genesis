@@ -38,7 +38,12 @@ class ReplayBuffer:
         if foot_forces or terrain:
             self.fields["g1"] = (NUM_FEET, torch.float32)
         if terrain:
-            self.fields.update(plank=((), torch.bool), recovery=(2, torch.float32), c0=(2, torch.float32))
+            self.fields.update(
+                plank=((), torch.bool),
+                recovery=(2, torch.float32),
+                c0=(2, torch.float32),
+                g0=(2, torch.float32),
+            )
         if turn_window:
             self.fields["turn_frame"] = (4, torch.float32)
         self.data: dict[str, torch.Tensor] = {}
@@ -54,6 +59,8 @@ class ReplayBuffer:
         for name in self.fields:
             if name == "g1" and "g1" not in transition:
                 self.data[name][self.ptr] = transition["c1"]
+            elif name == "g0" and "g0" not in transition:
+                self.data[name][self.ptr] = transition["c0"]
             else:
                 self.data[name][self.ptr] = transition[name]
         self.row_stamp[self.ptr] = self.num_added
@@ -78,6 +85,8 @@ class ReplayBuffer:
             keys = ("s", "s1", "a", "a_prev", "xi", "c1", "done")
             if "f1" in self.fields:
                 keys += ("f1",)
+            if "g1" in self.fields:
+                keys += ("g1",)
         max_start = self.size - window_length + 1
         lo = max(0, self.size - recent) if recent is not None else 0
         lo = min(lo, max_start - 1)
@@ -118,7 +127,7 @@ class ReplayBuffer:
         if "g1" in self.fields:
             history["g1"] = self.data["g1"][hist_rows, hist_envs]
         if "plank" in self.fields:
-            for k in ("plank", "recovery", "c0"):
+            for k in ("plank", "recovery", "c0", "g0"):
                 start[k] = self.data[k][row, env_idx]
             history["amp_ok"] = self.data["amp_ok"][hist_rows, hist_envs]
         if self.turn_window:

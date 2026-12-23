@@ -195,13 +195,14 @@ class TrainingUpdates:
         c1: torch.Tensor,
         mask: torch.Tensor,
         f1: torch.Tensor | None = None,
+        g1: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         wm_cfg = self.config.world_model
         state = unflatten_state(s[:, 0])
-        preds, logits_list, force_list = [], [], []
+        preds, logits_list, ground_list, force_list = [], [], [], []
         for step_idx in range(wm_cfg["window"]):
             tf, aux = self.mdp.wm_inputs(state, impulse=self.impulse)
-            state, logits, forces, _ = self._wm_step(
+            state, logits, forces, ground = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(a[:, step_idx]),
                 self.mdp.joint_target(a_prev[:, step_idx]),
@@ -211,6 +212,7 @@ class TrainingUpdates:
                 force_list.append(forces)
             preds.append(state)
             logits_list.append(logits)
+            ground_list.append(ground)
 
         s_hat = tuple(torch.stack([pred[i] for pred in preds], dim=1) for i in range(6))
         logits_all = torch.stack(logits_list, dim=1)
@@ -219,6 +221,11 @@ class TrainingUpdates:
         std = torch.maximum(norm.std(), self.err_floor)
         err = ((self.wm.state_error(s_hat, unflatten_state(s1)) / std) ** 2).mean(-1)
         bce = nn.functional.binary_cross_entropy_with_logits(logits_all, c1, reduction="none").mean(-1)
+        if self.impulse and g1 is not None:
+            g_all = torch.stack(ground_list, dim=1).clamp(1e-5, 1.0 - 1e-5)
+            g_logits = torch.log(g_all) - torch.log1p(-g_all)
+            bce_ground = nn.functional.binary_cross_entropy_with_logits(g_logits, g1, reduction="none").mean(-1)
+            bce = 0.5 * (bce + bce_ground)
         batch_size = s1.shape[0]
         l_dyn = (err * mask).sum() / batch_size
         l_contact = (bce * mask).sum() / batch_size
@@ -258,6 +265,7 @@ class TrainingUpdates:
             windows["c1"],
             windows["mask"],
             windows.get("f1"),
+            windows.get("g1"),
         )
         if stats is not None:
             self.force_stats.add_(stats)
@@ -443,7 +451,7 @@ class TrainingUpdates:
         with torch.no_grad():
             obs = self.mdp.proprio(state, a_prev, cmd, xi)
             c0 = start["c0"] if "c0" in start else hist["c1"][:, -2]
-            g0 = start["c0"] if "c0" in start else hist.get("g1", hist["c1"])[:, -2]
+            g0 = start["g0"] if "g0" in start else hist.get("g1", hist["c1"])[:, -2]
             fh = self.fpm(self.mdp.system_state(state, cmd)) if use_fpm else self.mdp.bootstrap_footholds(batch_size)
             extra = self.mdp.perceive(state, ctx0, fh, xy_d, z_d, command=cmd)
             win0 = self.amp_frame_fn(unflatten_state(hist["s"][:, -F:]))

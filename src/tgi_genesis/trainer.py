@@ -151,6 +151,7 @@ class Trainer:
         )
         self.recovery = torch.zeros(config.num_envs, 2, device=self.device)
         self.previous_contact = torch.zeros_like(self.recovery)
+        self.previous_ground = torch.zeros_like(self.recovery)
         self.terrain_metrics = {}
         self.plank_monitor = PlankMonitor()
         self.adapt_until = 0
@@ -276,11 +277,12 @@ class Trainer:
             if self.mixed:
                 transition["recovery"] = self.recovery
                 transition["c0"] = self.previous_contact
+                transition["g0"] = self.previous_ground
                 if self.mdp.plank_rewards.requires_forces:
                     ctx1["foot_forces"] = transition["f1"]
                 pre_vz = self.mdp.kin.foot_velocities(*s0)[..., 2]
                 terrain_r, terrain_gate, recovery, metrics = self.mdp.plank_rewards.compute(
-                    self.mdp, s1, ctx1, g1, self.previous_contact, pre_vz,
+                    self.mdp, s1, ctx1, g1, self.previous_ground, pre_vz,
                     transition["cmd"], self.recovery, self.sim.dt,
                 )
                 transition["amp_ok"] = self.mdp.plank_rewards.clean_sim_amp_ok(
@@ -289,7 +291,8 @@ class Trainer:
                 self.plank_monitor.observe_gait(transition["cmd"], transition["amp_ok"], self.noisy_env_mask, ctx1)
                 done = transition["done"][:, None]
                 self.recovery = recovery.masked_fill(done, 0)
-                self.previous_contact = g1.masked_fill(done, 0)
+                self.previous_contact = transition["c1"].masked_fill(done, 0)
+                self.previous_ground = g1.masked_fill(done, 0)
                 metrics["terrain_sim_r"] = terrain_r / self.sim.dt
                 metrics["plank_share"] = transition["plank"].float()
                 stalled = transition.get("stalled", torch.zeros_like(transition["done"]))
