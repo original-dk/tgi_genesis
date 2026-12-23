@@ -703,22 +703,27 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     assert loss_with_g.item() > loss_no_g.item() + 0.1
     assert grad_with_g > grad_no_g + 0.01  # gradient descent reduces foot 0 ground logit toward 0
 
-    # 3c. Verify all 4 WM ground-contact monitors and 2 sim monitors report expected values.
+    # 3c. Verify all WM ground-contact monitors (including wall count, first-step conflict, unified contact_acc)
+    #     and 2 sim monitors report expected values.
     tr_obj.updates.ground_stats.zero_()
     tr_obj.updates.ground_stats.add_(ground_stats)
     rep = tr_obj.updates.report_ground_contact()
     assert rep["wm_ground_bce"] > 0.5
     assert 0.0 <= rep["wm_ground_acc"] <= 1.0
+    assert 0.0 <= rep["wm_contact_acc"] <= 1.0
     assert rep["wm_wall_only_ground_prob"] > 0.5  # foot 0 is wall-only (c1=1, g1=0) with high ground bias (+2.0)
+    assert rep["wm_wall_only_count"] == 1
     assert rep["wm_ground_gate_conflict"] == 0.0  # foot 1 is on floor (phi <= 0.04)
+    assert rep["wm_ground_gate_conflict_first"] == 0.0
 
-    # Raised state (z=1.10 -> phi > GATE_EPS=0.04) labeled g1=1 must trigger wm_ground_gate_conflict == 1.0.
+    # Raised state (z=1.10 -> phi > GATE_EPS=0.04) labeled g1=1 must trigger both full and first-step conflict == 1.0.
     s_air = s_w.clone()
     s_air[..., 2] = 1.10
     _, _, _, _, gs_conflict, _ = tr_obj.updates.compute_wm_loss(s_air, a_w, a_w, xi_w, s_air, c1_w, m_w, f1_w, g1_w)
     tr_obj.updates.ground_stats.add_(gs_conflict)
     rep_conflict = tr_obj.updates.report_ground_contact()
     assert rep_conflict["wm_ground_gate_conflict"] == pytest.approx(1.0)
+    assert rep_conflict["wm_ground_gate_conflict_first"] == pytest.approx(1.0)
 
     # Sim monitors: _WallSim produces wall-only frames (c1=1, g1=0) and zero logical conflicts (g1 > c1).
     assert float(tr_obj.sim_wall_only_sum) > 0.0

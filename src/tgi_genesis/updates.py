@@ -110,7 +110,7 @@ class TrainingUpdates:
             raise ValueError("Enabled land.impact requires world_model.type='impulse'")
         if self.impulse:
             self.force_stats = torch.zeros(4, device=config.device)
-            self.ground_stats = torch.zeros(7, device=config.device)
+            self.ground_stats = torch.zeros(10, device=config.device)
         self.pi = policy
         self.pi_ema = policy_ema
         self.critic = critic
@@ -170,14 +170,28 @@ class TrainingUpdates:
         self.force_stats.zero_()
         return dict(zip(("wm_force_loss", "f_err_n", "fz_err_n"), means, strict=True))
 
-    def report_ground_contact(self) -> dict[str, float]:
-        acc_sum, bce_sum, mask_sum, wall_p_sum, wall_cnt, conflict_sum, gpos_cnt = self.ground_stats.tolist()
+    def report_ground_contact(self) -> dict[str, float | int]:
+        (
+            acc_sum,
+            bce_sum,
+            mask_sum,
+            wall_p_sum,
+            wall_cnt,
+            conflict_sum,
+            gpos_cnt,
+            first_conflict_sum,
+            first_gpos_cnt,
+            contact_acc_sum,
+        ) = self.ground_stats.tolist()
         self.ground_stats.zero_()
         return {
+            "wm_contact_acc": contact_acc_sum / max(mask_sum, 1.0),
             "wm_ground_acc": acc_sum / max(mask_sum, 1.0),
             "wm_ground_bce": bce_sum / max(mask_sum, 1.0),
             "wm_wall_only_ground_prob": wall_p_sum / max(wall_cnt, 1.0),
+            "wm_wall_only_count": int(round(wall_cnt)),
             "wm_ground_gate_conflict": conflict_sum / max(gpos_cnt, 1.0),
+            "wm_ground_gate_conflict_first": first_conflict_sum / max(first_gpos_cnt, 1.0),
         }
 
     def _wm_step(self, state, tf, aux, target, previous_target, xi_n):
@@ -259,6 +273,9 @@ class TrainingUpdates:
                         wall_only.sum(),
                         gate_conflict.sum(),
                         g_pos.sum(),
+                        gate_conflict[:, :1].sum(),
+                        g_pos[:, :1].sum(),
+                        (((logits_all.detach() > 0).float() == c1).float().mean(-1) * mask).sum(),
                     )
                 )
         batch_size = s1.shape[0]
