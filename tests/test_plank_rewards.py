@@ -461,3 +461,82 @@ def test_plank_config_rejects_old_adam_checkpoint(tmp_path):
     torch.save({"config": vars(load_config(ROOT / "config_amp_impulse.json"))}, saved)
     with pytest.raises(ValueError, match="Policy optimizer mismatch"):
         load_config(ROOT / "config_amp_plank.json", resume=str(saved))
+
+
+def test_flat_plank_resume_into_thin_plank_adapts_normalizers_and_wm_only_window(tmp_path):
+    from tests.test_world_model_and_pipeline import FakeLocoSim
+    from tgi_genesis.trainer import Trainer
+
+    flat_cfg = load_config(ROOT / "config_amp_flat_plank.json", restore_training_config=False)
+    for cfg_obj in (flat_cfg,):
+        cfg_obj.device = "cpu"
+        cfg_obj.log_dir = str(tmp_path / "flat_run")
+        cfg_obj.num_envs = 4
+        cfg_obj.buffer_steps = 20
+        cfg_obj.warmup_steps = 12
+        cfg_obj.iterations = 2000
+        cfg_obj.compile_world_model = False
+        cfg_obj.compile_policy = False
+        cfg_obj.world_model["hidden"] = [32, 32]
+        cfg_obj.policy["hidden"] = [32, 32]
+        cfg_obj.policy["critic_hidden"] = [32, 32]
+        cfg_obj.fpm["hidden"] = [16, 16]
+        cfg_obj.amp_prior["frames"] = 4
+        cfg_obj.amp_prior["hidden"] = [32, 16]
+        cfg_obj.reward["w_turn_progress"] = 0.0
+
+    class _FakeSim(FakeLocoSim):
+        def __init__(self, num_envs: int, *, non_flat: bool = False):
+            super().__init__(num_envs, "cpu")
+            self.plank = torch.zeros(num_envs, dtype=torch.bool)
+            self._non_flat = non_flat
+
+        def heightmap(self, device, **kwargs):
+            if self._non_flat:
+                return Board().heightmap(device, 0.04)
+            return super().heightmap(device, **kwargs)
+
+        def step(self, action_mj: torch.Tensor):
+            tr = super().step(action_mj)
+            tr["plank"] = self.plank.clone()
+            return tr
+
+    flat_trainer = Trainer(flat_cfg, sim=_FakeSim(4))
+    flat_trainer.iteration = 100
+    # Simulate flat-ground zero variance on terrain channels
+    inv_dim = flat_trainer.mdp.critic_dim - flat_trainer.mdp.terrain.wm_dim - 2 - 6 - 3 - 9 - flat_trainer.mdp.terrain.critic_dim
+    nb = flat_trainer.mdp.terrain.base_grid.shape[0]
+    end = inv_dim + flat_trainer.mdp.terrain.wm_dim
+    for norm in (flat_trainer.world_model.input_normalizer, flat_trainer.critic.norm):
+        norm.var[inv_dim + 1 : inv_dim + 1 + nb] = 0.0
+        norm.var[inv_dim + 1 + nb + 2 : end] = 0.0
+    ckpt = tmp_path / "flat_last.pt"
+    flat_trainer.save(ckpt)
+
+    plank_cfg = load_config(ROOT / "config_amp_plank.json", resume=str(ckpt))
+    plank_cfg.device = "cpu"
+    plank_cfg.log_dir = str(tmp_path / "plank_run")
+    plank_cfg.num_envs = 4
+    plank_cfg.iterations = 2000
+    plank_cfg.compile_world_model = False
+    plank_cfg.compile_policy = False
+    plank_cfg.amp_prior["frames"] = 4
+    plank_cfg.amp_prior["hidden"] = [32, 16]
+    plank_cfg.terrain["adapt_iters"] = 500
+    plank_cfg.reward["w_turn_progress"] = 0.0
+    plank_trainer = Trainer(plank_cfg, sim=_FakeSim(4, non_flat=True))
+    plank_trainer.load(ckpt)
+
+    assert plank_trainer.adapt_until == 600
+    for norm in (plank_trainer.world_model.input_normalizer, plank_trainer.critic.norm):
+        assert float(norm.var[inv_dim + 1 : inv_dim + 1 + nb].min()) >= 0.04**2 - 1e-7
+        assert float(norm.var[inv_dim + 1 + nb + 2 : end].min()) >= 0.04**2 - 1e-7
+
+    # Resuming an existing thin-plank checkpoint must not re-trigger the WM-only adaptation window
+    plank_trainer.iteration = 700
+    plank_ckpt = tmp_path / "plank_last.pt"
+    plank_trainer.save(plank_ckpt)
+    plank_trainer2 = Trainer(plank_cfg, sim=_FakeSim(4, non_flat=True))
+    plank_trainer2.load(plank_ckpt)
+    assert plank_trainer2.adapt_until == 600
+

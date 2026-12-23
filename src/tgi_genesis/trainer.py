@@ -673,11 +673,15 @@ class Trainer:
                 sgs.outcomes.copy_(state["sgs"]["outcomes"])
                 sgs.count.copy_(state["sgs"]["count"])
             self.adapt_until = int(state.get("adapt_until", 0))
-            if not state["config"]["reward"].get("cross"):
-                self.adapt_until = self.iteration + int(self.config.terrain["adapt_iters"])
+            entering_plank = bool(self.config.terrain.get("thin_plank_only")) and not bool(
+                state["config"]["terrain"].get("thin_plank_only")
+            )
+            adapt_iters = int(self.config.terrain.get("adapt_iters", 500))
+            if not state["config"]["reward"].get("cross") or entering_plank:
+                self.adapt_until = self.iteration + adapt_iters
                 self.wm_ema = 0.0
                 self.mdp.plank_rewards.adapt_normalizers(self.mdp, self.world_model, self.critic)
             elif wm_expanded:
-                self.adapt_until = max(self.adapt_until, self.iteration + int(self.config.terrain["adapt_iters"]))
+                self.adapt_until = max(self.adapt_until, self.iteration + adapt_iters)
                 self.wm_ema = 0.0
         print(f"Resumed iteration {self.iteration} from {path}", flush=True)

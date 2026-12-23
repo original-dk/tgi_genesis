@@ -53,6 +53,7 @@
       2.0
     ],
     "plank_vx": 2.0,
+    "adapt_iters": 500,
     "sgs_spawns": 4,
     "sgs_dirs": 4,
     "sgs_window": 16,
