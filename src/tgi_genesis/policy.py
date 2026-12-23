@@ -19,7 +19,7 @@ from .g1 import (
 
 
 class CorridorEncoder(nn.Module):
-    """Shared per-foot 1D Conv + Max/Mean-Pool encoder over 2 cm leading-edge corridor profile."""
+    """Shared per-foot 1D Conv + Max/Mean-Pool encoder over 2.5 cm full-sole + corridor profile."""
 
     HEIGHT_SCALE = 0.15
     DIST_SCALE = 0.60
@@ -36,6 +36,14 @@ class CorridorEncoder(nn.Module):
         )
         d_pos = (CORRIDOR_START + CORRIDOR_STEP * torch.arange(CORRIDOR_POINTS, dtype=torch.float32)) / self.DIST_SCALE
         self.register_buffer("d_pos", d_pos.view(1, 1, CORRIDOR_POINTS))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # d_pos is a fixed coordinate grid matching mdp._corridor_scan; never let a legacy
+        # checkpoint's old corridor grid overwrite the active positional coordinates.
+        expected = self.d_pos.clone()
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        with torch.no_grad():
+            self.d_pos.copy_(expected)
 
     def forward(self, corridor: torch.Tensor) -> torch.Tensor:
         """Encode (..., 2 * 33) per-foot [rel_h(32), foot_clear(1)] -> (..., 64)."""

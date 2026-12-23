@@ -532,6 +532,7 @@ class MDP:
         ctx: dict,
         xy_drift: torch.Tensor | None,
         command: torch.Tensor | None,
+        corr_d: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         fp_xy = ctx["fp"][..., :2].detach()
         yaw2 = yaw_mat(state[1].detach())[..., :2, :2]
@@ -557,12 +558,13 @@ class MDP:
             drift_w = (yaw2 @ xy_drift.unsqueeze(-1)).squeeze(-1).unsqueeze(-2)
             fp_xy = fp_xy + drift_w
 
+        d = self.corr_d if corr_d is None else corr_d
         lead_xy = fp_xy + r_lead.unsqueeze(-1) * u_dir
-        d_shape = (1,) * (fp_xy.ndim - 1) + (CORRIDOR_POINTS, 1, 1)
+        d_shape = (1,) * (fp_xy.ndim - 1) + (d.shape[0], 1, 1)
         l_shape = (1,) * (fp_xy.ndim - 1) + (1, 3, 1)
         pts = (
             lead_xy.unsqueeze(-2).unsqueeze(-2)
-            + self.corr_d.view(d_shape) * u_dir.unsqueeze(-2).unsqueeze(-2)
+            + d.view(d_shape) * u_dir.unsqueeze(-2).unsqueeze(-2)
             + r_lat[..., None, None, None] * self.corr_l_unit.view(l_shape) * u_lat.unsqueeze(-2).unsqueeze(-2)
         )
         return pts, fp_xy, u_dir
@@ -575,7 +577,7 @@ class MDP:
         noise: bool = True,
         command: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """66-dim uniform 2 cm leading-edge corridor profile: per-foot [rel_h(32), foot_clear(1)]."""
+        """66-dim uniform 2.5 cm full-sole + corridor profile [-0.20, +0.575]: per-foot [rel_h(32), foot_clear(1)]."""
         min_sole_z = ctx["fp"][..., 2].detach().amin(dim=-1, keepdim=True)
         if self.terrain.hm.is_flat:
             h_ref = min_sole_z.clamp(min=0.0).expand_as(ctx["fp"][..., 2])
