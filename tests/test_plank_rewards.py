@@ -246,6 +246,29 @@ def test_swing_clearance_zero_when_above_envelope_or_stance():
     assert reward[2] < 0
 
 
+def test_swing_clearance_is_self_gated_without_cross_and_zero_on_flat_penetration():
+    mdp = make_mdp(False)
+    pr = mdp.plank_rewards
+    # Board at x=1.58..1.62 (h=0.06).
+    # Frame 0: flat ground (x=0.0) with slight sole penetration (fp_z=-0.01, stance=0) -> must stay strictly 0.
+    # Frame 1: high-speed pre-lift zone (v=1.5 m/s, x=1.18 -> toe=1.28 -> d=0.30, inside d_pre but cross < 1).
+    state, ctx, c, command = trajectory(mdp, [0.0, 1.18])
+    command = command.clone()
+    command[:, 0] = 1.5
+    with torch.no_grad():
+        ctx["fp"][0, 0, 2] = -0.01
+        ctx["fp"][1, 0, 2] = 0.01
+    _, _, _, metrics = pr.compute(
+        mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
+    )
+    assert metrics["raw/swing_clearance"][0].item() == 0.0
+    assert metrics["reward/swing_clearance"][0].item() == 0.0
+    assert 0.0 < metrics["gate/cross"][1].item() < 1.0
+    assert metrics["raw/swing_clearance"][1].item() > 0.0
+    expected = metrics["raw/swing_clearance"][1] * pr.weights["swing_clearance"] * pr.cross_scale
+    torch.testing.assert_close(metrics["reward/swing_clearance"][1], expected)
+
+
 def test_track_lin_xy_ignores_vertical_velocity():
     mdp = make_mdp(False)
     state, _, _, command = trajectory(mdp, [0.0, 0.0])

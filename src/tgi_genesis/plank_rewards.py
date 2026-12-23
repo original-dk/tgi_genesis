@@ -313,7 +313,7 @@ class PlankRewards:
         gap = torch.relu(ahead.amax(-1) + self.swing_margin - sole.amin(-1))
         collision = moving * approach * speed.clamp(max=2.0) * gap
         clearance = overlap * (1 - stance) * torch.relu(under + self.swing_margin - sole.amin(-1)).square()
-        swing_clearance = moving * (1 - stance) * torch.relu(h_req - sole.amin(-1))
+        swing_clearance = moving * (1 - stance) * (h_req > 0) * torch.relu(h_req - sole.amin(-1))
         # Zero-tax double-flight guard during plank crossing across all moving speeds (up to 2.0 m/s):
         # pure (1 - c_L)(1 - c_R) differentiable through frozen WM contact logits (zero -z conflict with swing_clearance).
         flight = (1.0 - contact[:, 0]) * (1.0 - contact[:, 1])
@@ -357,7 +357,9 @@ class PlankRewards:
                 self.impact_penalty(ctx.get("foot_forces")) if self.requires_forces else torch.zeros_like(stance)
             ),
         }
-        cross_gates = {"lin_z": lin_z_land}
+        # ``swing_clearance`` is self-gated by its own smooth ``h_req`` envelope (``h_req > 0``
+        # only within ``d_pre`` or over an obstacle), so it does not need ``cross`` gating.
+        cross_gates = {"lin_z": lin_z_land, "swing_clearance": 1.0}
         weighted = {
             k: v * self.weights[k] * cross_gates.get(k, cross) * self.cross_scale for k, v in cross_terms.items()
         }
