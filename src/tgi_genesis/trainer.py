@@ -192,6 +192,9 @@ class Trainer:
         self.sim_style_sum = torch.zeros((), device=self.device)
         self.turn_score_sum = torch.zeros((), device=self.device)
         self.turn_valid_count = torch.zeros((), device=self.device)
+        self.sim_ground_gt_contact_sum = torch.zeros((), device=self.device)
+        self.sim_wall_only_sum = torch.zeros((), device=self.device)
+        self.sim_contact_count = 0
         self.sim_reward_count = 0
         self.ep_return_window: list[float] = []
         self.ep_len_window: list[float] = []
@@ -261,6 +264,11 @@ class Trainer:
 
             ctx1 = self.mdp.context(s1)
             g1 = transition.get("g1", transition["c1"])
+            c1_pos = transition["c1"] > 0.5
+            g1_pos = g1 > 0.5
+            self.sim_ground_gt_contact_sum.add_((g1_pos & ~c1_pos).float().sum())
+            self.sim_wall_only_sum.add_((c1_pos & ~g1_pos).float().sum())
+            self.sim_contact_count += g1.numel()
             task_r, reg_r = self.mdp.reward_components(
                 s1, s0, ctx1, g1, transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
             )
@@ -416,6 +424,9 @@ class Trainer:
         self.sim_style_sum.zero_()
         self.turn_score_sum.zero_()
         self.turn_valid_count.zero_()
+        self.sim_ground_gt_contact_sum.zero_()
+        self.sim_wall_only_sum.zero_()
+        self.sim_contact_count = 0
         self.sim_reward_count = 0
         self.ep_return_window.clear()
         self.ep_len_window.clear()
@@ -523,8 +534,15 @@ class Trainer:
             if self.iteration % int(config.log_every) == 0:
                 if self.impulse:
                     metrics.update(self.updates.report_forces())
+                    metrics.update(self.updates.report_ground_contact())
                     if self.device.type == "cuda" and config.profile_speed:
                         metrics["torch_peak_allocated_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
+                c_denom = max(self.sim_contact_count, 1)
+                metrics["sim_ground_gt_contact"] = float(self.sim_ground_gt_contact_sum) / c_denom
+                metrics["sim_wall_only_rate"] = float(self.sim_wall_only_sum) / c_denom
+                self.sim_ground_gt_contact_sum.zero_()
+                self.sim_wall_only_sum.zero_()
+                self.sim_contact_count = 0
                 now = time.monotonic()
                 denom = max(self.sim_reward_count, 1) * self.sim.dt
                 if self.mixed:
@@ -589,7 +607,7 @@ class Trainer:
                 formatted = ", ".join(
                     f'"{k}": {v:.8f}' if k.endswith("_lr") else
                     f'"{k}": {v:.6f}' if k == "pg_event_share" else
-                    f'"{k}": {v:.{4 if ("loss" in k or "rate" in k) else 3}f}' if isinstance(v, float) else f'"{k}": {v}'
+                    f'"{k}": {v:.{4 if ("loss" in k or "rate" in k or "bce" in k or "conflict" in k or "gt_contact" in k or "ground_prob" in k) else 3}f}' if isinstance(v, float) else f'"{k}": {v}'
                     for k, v in metrics.items()
                 )
                 print(f"{{{formatted}}}", flush=True)

@@ -110,6 +110,7 @@ class TrainingUpdates:
             raise ValueError("Enabled land.impact requires world_model.type='impulse'")
         if self.impulse:
             self.force_stats = torch.zeros(4, device=config.device)
+            self.ground_stats = torch.zeros(7, device=config.device)
         self.pi = policy
         self.pi_ema = policy_ema
         self.critic = critic
@@ -169,6 +170,16 @@ class TrainingUpdates:
         self.force_stats.zero_()
         return dict(zip(("wm_force_loss", "f_err_n", "fz_err_n"), means, strict=True))
 
+    def report_ground_contact(self) -> dict[str, float]:
+        acc_sum, bce_sum, mask_sum, wall_p_sum, wall_cnt, conflict_sum, gpos_cnt = self.ground_stats.tolist()
+        self.ground_stats.zero_()
+        return {
+            "wm_ground_acc": acc_sum / max(mask_sum, 1.0),
+            "wm_ground_bce": bce_sum / max(mask_sum, 1.0),
+            "wm_wall_only_ground_prob": wall_p_sum / max(wall_cnt, 1.0),
+            "wm_ground_gate_conflict": conflict_sum / max(gpos_cnt, 1.0),
+        }
+
     def _wm_step(self, state, tf, aux, target, previous_target, xi_n):
         if self.impulse:
             next_state, logits, forces, ground = self.wm.step_full(
@@ -196,10 +207,10 @@ class TrainingUpdates:
         mask: torch.Tensor,
         f1: torch.Tensor | None = None,
         g1: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         wm_cfg = self.config.world_model
         state = unflatten_state(s[:, 0])
-        preds, logits_list, ground_list, force_list = [], [], [], []
+        preds, logits_list, ground_list, phi_list, force_list = [], [], [], [], []
         for step_idx in range(wm_cfg["window"]):
             tf, aux = self.mdp.wm_inputs(state, impulse=self.impulse)
             state, logits, forces, ground = self._wm_step(
@@ -210,6 +221,8 @@ class TrainingUpdates:
             )
             if forces is not None:
                 force_list.append(forces)
+            if self.impulse:
+                phi_list.append(aux["phi"])
             preds.append(state)
             logits_list.append(logits)
             ground_list.append(ground)
@@ -221,11 +234,33 @@ class TrainingUpdates:
         std = torch.maximum(norm.std(), self.err_floor)
         err = ((self.wm.state_error(s_hat, unflatten_state(s1)) / std) ** 2).mean(-1)
         bce = nn.functional.binary_cross_entropy_with_logits(logits_all, c1, reduction="none").mean(-1)
+        ground_stats = None
         if self.impulse and g1 is not None:
-            g_all = torch.stack(ground_list, dim=1).clamp(1e-5, 1.0 - 1e-5)
+            g_raw = torch.stack(ground_list, dim=1)
+            g_all = g_raw.clamp(1e-5, 1.0 - 1e-5)
             g_logits = torch.log(g_all) - torch.log1p(-g_all)
             bce_ground = nn.functional.binary_cross_entropy_with_logits(g_logits, g1, reduction="none").mean(-1)
             bce = 0.5 * (bce + bce_ground)
+            with torch.no_grad():
+                g_det = g_raw.detach()
+                phi_all = torch.stack(phi_list, dim=1).detach()
+                mask_f = mask.unsqueeze(-1)
+                c1_pos = c1 > 0.5
+                g1_pos = g1 > 0.5
+                wall_only = (c1_pos & ~g1_pos).float() * mask_f
+                g_pos = g1_pos.float() * mask_f
+                gate_conflict = (phi_all > self.wm.GATE_EPS).float() * g_pos
+                ground_stats = torch.stack(
+                    (
+                        (((g_det > 0.5).float() == g1).float().mean(-1) * mask).sum(),
+                        (bce_ground.detach() * mask).sum(),
+                        mask.sum(),
+                        (g_det * wall_only).sum(),
+                        wall_only.sum(),
+                        gate_conflict.sum(),
+                        g_pos.sum(),
+                    )
+                )
         batch_size = s1.shape[0]
         l_dyn = (err * mask).sum() / batch_size
         l_contact = (bce * mask).sum() / batch_size
@@ -250,13 +285,13 @@ class TrainingUpdates:
                     (delta[..., 2].abs().mean(-1) * mask).sum(),
                     mask.sum(),
                 ))
-        return total_loss, l_dyn, err[:, -1], acc, stats
+        return total_loss, l_dyn, err[:, -1], acc, ground_stats, stats
 
     def update_world_model(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         wm_cfg = self.config.world_model
         windows = self.buffer.sample_windows(wm_cfg["batch_size"], wm_cfg["window"])
         self.timer.record("wm_sample")
-        loss, l_dyn, e_last, acc, stats = self.compute_wm_loss(
+        loss, l_dyn, e_last, acc, ground_stats, stats = self.compute_wm_loss(
             windows["s"],
             windows["a"],
             windows["a_prev"],
@@ -267,6 +302,8 @@ class TrainingUpdates:
             windows.get("f1"),
             windows.get("g1"),
         )
+        if ground_stats is not None:
+            self.ground_stats.add_(ground_stats)
         if stats is not None:
             self.force_stats.add_(stats)
         self.timer.record("wm_forward")
