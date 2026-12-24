@@ -194,7 +194,10 @@ class Trainer:
         self.turn_valid_count = torch.zeros((), device=self.device)
         self.sim_ground_gt_contact_sum = torch.zeros((), device=self.device)
         self.sim_wall_only_sum = torch.zeros((), device=self.device)
+        self.sim_plank_top_contact_sum = torch.zeros((), device=self.device)
+        self.sim_plank_overlap_stance_sum = torch.zeros((), device=self.device)
         self.sim_contact_count = 0
+        self._sim_sole_grid = self.mdp.terrain._rect((-0.10, 0.10, 11), (-0.04, 0.04, 5), self.device)
         self.sim_reward_count = 0
         self.ep_return_window: list[float] = []
         self.ep_len_window: list[float] = []
@@ -268,6 +271,15 @@ class Trainer:
             g1_pos = g1 > 0.5
             self.sim_ground_gt_contact_sum.add_((g1_pos & ~c1_pos).float().sum())
             self.sim_wall_only_sum.add_((c1_pos & ~g1_pos).float().sum())
+            plank_top = transition.get("plank_top")
+            if plank_top is not None:
+                self.sim_plank_top_contact_sum.add_((plank_top > 0.5).float().sum())
+            if not self.mdp.terrain.hm.is_flat:
+                sole_xy = self.mdp.terrain._points(
+                    ctx1["fp"][..., :2], self.mdp.terrain._yaw2(ctx1["rot"][:, 1:3]), self._sim_sole_grid
+                )
+                sole_overlap = self.mdp.terrain.hm.query_nearest(sole_xy).amax(-1) > 0.025
+                self.sim_plank_overlap_stance_sum.add_((g1_pos & sole_overlap).float().sum())
             self.sim_contact_count += g1.numel()
             task_r, reg_r = self.mdp.reward_components(
                 s1, s0, ctx1, g1, transition["a"], transition["a_prev"], transition["cmd"], self.sim.dt
@@ -426,6 +438,8 @@ class Trainer:
         self.turn_valid_count.zero_()
         self.sim_ground_gt_contact_sum.zero_()
         self.sim_wall_only_sum.zero_()
+        self.sim_plank_top_contact_sum.zero_()
+        self.sim_plank_overlap_stance_sum.zero_()
         self.sim_contact_count = 0
         self.sim_reward_count = 0
         self.ep_return_window.clear()
@@ -540,8 +554,12 @@ class Trainer:
                 c_denom = max(self.sim_contact_count, 1)
                 metrics["sim_ground_gt_contact"] = float(self.sim_ground_gt_contact_sum) / c_denom
                 metrics["sim_wall_only_rate"] = float(self.sim_wall_only_sum) / c_denom
+                metrics["sim_plank_top_contact_rate"] = float(self.sim_plank_top_contact_sum) / c_denom
+                metrics["sim_plank_overlap_stance_rate"] = float(self.sim_plank_overlap_stance_sum) / c_denom
                 self.sim_ground_gt_contact_sum.zero_()
                 self.sim_wall_only_sum.zero_()
+                self.sim_plank_top_contact_sum.zero_()
+                self.sim_plank_overlap_stance_sum.zero_()
                 self.sim_contact_count = 0
                 now = time.monotonic()
                 denom = max(self.sim_reward_count, 1) * self.sim.dt

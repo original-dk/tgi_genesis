@@ -599,8 +599,14 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
             [
                 # Env 0: foot 0 hits 81-deg wall with huge upward friction (+240 N); foot 1 on flat floor; padded slot; non-foot
                 [[-0.988, 0.0, 0.156], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
-                # Env 1: foot 0 stands on floor (+150 N) AND jams plank face (-400 N); foot 1 pure vertical wall hit
+                # Env 1: foot 0 stands on plank top (+150 N) AND jams plank face (-400 N); foot 1 pure vertical wall hit
                 [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            ]
+        ),
+        "position": torch.tensor(
+            [
+                [[1.58, 0.0, 0.05], [0.0, 0.0, 0.00], [1.60, 0.0, 0.10], [1.60, 0.0, 0.10]],
+                [[1.60, 0.0, 0.08], [1.58, 0.0, 0.05], [1.58, 0.0, 0.05], [0.0, 0.0, 0.00]],
             ]
         ),
         "force_a": torch.tensor(
@@ -612,9 +618,12 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
         "force_b": torch.zeros(2, 4, 3),
         "valid_mask": torch.tensor([[True, True, False, True], [True, True, True, False]]),
     }
-    ground_fz = GenesisLocoSim.ground_fz_from_contacts(contacts, 1, 10, foot_links)
+    ground_fz, top_fz = GenesisLocoSim.ground_and_top_fz_from_contacts(contacts, 1, 10, foot_links)
     torch.testing.assert_close(ground_fz, torch.tensor([[0.0, 200.0], [150.0, 0.0]]))
     torch.testing.assert_close((ground_fz > 1.0).float(), torch.tensor([[0.0, 1.0], [1.0, 0.0]]))
+    # Env 0 foot 1 is on flat ground (pos_z=0.00) -> top_fz=0; Env 1 foot 0 is on plank top (pos_z=0.08) -> top_fz=150.
+    torch.testing.assert_close(top_fz, torch.tensor([[0.0, 0.0], [150.0, 0.0]]))
+    torch.testing.assert_close((top_fz > 1.0).float(), torch.tensor([[0.0, 0.0], [1.0, 0.0]]))
 
     # 2. ImpulseWorldModel splits total contact (logits) from pure ground support (return_ground=True).
     mdp = make_mdp(False)
@@ -691,9 +700,15 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
             if self._t % 2 == 1:
                 tr["c1"] = torch.tensor([[1.0, 1.0], [1.0, 0.0]])
                 tr["g1"] = torch.tensor([[0.0, 1.0], [0.0, 0.0]])
+                tr["plank_top"] = torch.zeros(2, 2)
             else:
                 tr["c1"] = torch.tensor([[0.0, 1.0], [1.0, 1.0]])
                 tr["g1"] = torch.tensor([[0.0, 1.0], [1.0, 1.0]])
+                tr["plank_top"] = torch.tensor([[0.0, 0.0], [1.0, 0.0]])
+                # Place env 1 directly over the board (x=1.60) so stance feet horizontally overlap the plank.
+                s1_mod = tr["s1"].clone()
+                s1_mod[1, 0] = 1.60
+                tr["s1"] = s1_mod
             return tr
 
     tr_obj = Trainer(cfg, sim=_WallSim())
@@ -760,9 +775,11 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     assert rep_conflict["wm_ground_gate_conflict"] == pytest.approx(1.0)
     assert rep_conflict["wm_ground_gate_conflict_first"] == pytest.approx(1.0)
 
-    # Sim monitors: _WallSim produces wall-only frames (c1=1, g1=0) and zero logical conflicts (g1 > c1).
+    # Sim monitors: wall-only hits, zero logical conflicts, plank-top support, and horizontal sole overlap stance.
     assert float(tr_obj.sim_wall_only_sum) > 0.0
     assert float(tr_obj.sim_ground_gt_contact_sum) == 0.0
+    assert float(tr_obj.sim_plank_top_contact_sum) == 2.0
+    assert float(tr_obj.sim_plank_overlap_stance_sum) == 4.0  # env 1 has both stance feet over board x=1.60 on 2 even steps
     assert tr_obj.sim_contact_count == 4 * 2 * 2
 
     # 4. Downstream swing_clearance / edge / foothold keep full lifting gradient when using p_ground.
