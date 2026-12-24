@@ -775,7 +775,22 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     rep_top = tr_obj.updates.report_ground_contact()
     assert rep_top["wm_plank_top_pos_count"] == 1
     assert rep_top["wm_plank_top_bce"] > 0.1
-    assert 0.0 <= rep_top["wm_plank_top_gate_conflict_first"] <= 1.0
+    assert rep_top["wm_plank_top_gate_conflict"] == pytest.approx(0.0)
+    assert rep_top["wm_plank_top_gate_conflict_first"] == pytest.approx(0.0)
+    assert rep_top["wm_plank_top_cap_conflict"] == pytest.approx(0.0)
+    assert rep_top["wm_plank_top_cap_conflict_first"] == pytest.approx(0.0)
+
+    # Low p_ground on plank top (top_gate open, but top_gate * p_ground <= 0.5) must trip cap_conflict without gate_conflict.
+    with torch.no_grad():
+        tr_obj.world_model.network[-1].bias[70] = -2.0
+    _, _, _, _, cap_stats, _ = tr_obj.updates.compute_wm_loss(
+        s_top, a_w, a_w, xi_w, s_top, torch.ones(1, 1, 2), m_w, f1_w, torch.ones(1, 1, 2), torch.tensor([[[1.0, 0.0]]])
+    )
+    tr_obj.updates.ground_stats.add_(cap_stats)
+    rep_cap = tr_obj.updates.report_ground_contact()
+    assert rep_cap["wm_plank_top_gate_conflict"] == pytest.approx(0.0)
+    assert rep_cap["wm_plank_top_cap_conflict"] == pytest.approx(1.0)
+    assert rep_cap["wm_plank_top_cap_conflict_first"] == pytest.approx(1.0)
 
     # Raised state (z=1.10 -> phi > GATE_EPS=0.04) labeled g1=1 must trigger both full and first-step conflict == 1.0.
     s_air = s_w.clone()

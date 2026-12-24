@@ -116,7 +116,7 @@ class TrainingUpdates:
             raise ValueError("Enabled land.placement.foothold requires world_model.type='impulse'")
         if self.impulse:
             self.force_stats = torch.zeros(4, device=config.device)
-            self.ground_stats = torch.zeros(19, device=config.device)
+            self.ground_stats = torch.zeros(21, device=config.device)
         self.pi = policy
         self.pi_ema = policy_ema
         self.critic = critic
@@ -197,6 +197,8 @@ class TrainingUpdates:
             top_conflict_sum,
             top_first_conflict_sum,
             top_first_true_pos,
+            top_cap_conflict_sum,
+            top_first_cap_conflict_sum,
         ) = self.ground_stats.tolist()
         self.ground_stats.zero_()
         out: dict[str, float | int] = {
@@ -218,6 +220,8 @@ class TrainingUpdates:
                     "wm_plank_top_pos_count": int(round(top_true_pos)),
                     "wm_plank_top_gate_conflict": top_conflict_sum / max(top_true_pos, 1.0),
                     "wm_plank_top_gate_conflict_first": top_first_conflict_sum / max(top_first_true_pos, 1.0),
+                    "wm_plank_top_cap_conflict": top_cap_conflict_sum / max(top_true_pos, 1.0),
+                    "wm_plank_top_cap_conflict_first": top_first_cap_conflict_sum / max(top_first_true_pos, 1.0),
                 }
             )
         return out
@@ -322,6 +326,12 @@ class TrainingUpdates:
                     top_pos_b = plank_top > 0.5
                     top_pos = top_pos_b.float() * mask_f
                     top_conflict = ((~top_pres_all) | (top_phi_all > self.wm.GATE_EPS)).float() * top_pos
+                    top_gate_all = torch.where(
+                        top_pres_all,
+                        torch.sigmoid((self.wm.GATE_EPS - top_phi_all) / self.wm.GATE_TAU),
+                        torch.zeros_like(top_phi_all),
+                    )
+                    top_cap_conflict = ((top_gate_all * g_det) <= 0.5).float() * top_pos
                     top_terms = (
                         (bce_top.detach() * mask).sum(),
                         mask.sum(),
@@ -332,9 +342,11 @@ class TrainingUpdates:
                         top_conflict.sum(),
                         top_conflict[:, :1].sum(),
                         top_pos[:, :1].sum(),
+                        top_cap_conflict.sum(),
+                        top_cap_conflict[:, :1].sum(),
                     )
                 else:
-                    top_terms = (zero,) * 9
+                    top_terms = (zero,) * 11
                 ground_stats = torch.stack(
                     (
                         (((g_det > 0.5).float() == g1).float().mean(-1) * mask).sum(),
