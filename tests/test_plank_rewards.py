@@ -793,7 +793,7 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     assert labels[1, 0, 0, 0].item() > 0.6
 
 
-def test_wall_contact_penalty_moving_detach_ground_and_wm_identity():
+def test_wall_contact_penalty_unmasked_detach_ground_and_wm_identity():
     from tgi_genesis.foot_columns import FootColumnField
     from tgi_genesis.g1 import CONTACT_BODIES, XI_NORM_DIM
     from tgi_genesis.heightmap import HeightMap
@@ -803,21 +803,25 @@ def test_wall_contact_penalty_moving_detach_ground_and_wm_identity():
     pr = mdp.plank_rewards
     assert pr.requires_wall_prob and pr.weights["wall_contact"] == -1.0
 
-    # Frame 0: moving (0.6 m/s) with wall_prob=0.8, p_ground=0.2 (even far from forward corridor, cross=0)
-    # Frame 1: standing (0.0 m/s) with wall_prob=0.8 -> must be 0.0 because of `moving` mask.
-    state, ctx, _, command = trajectory(mdp, [0.0, 0.0])
+    # Frame 0: moving (0.6 m/s) with wall_prob=0.8, p_ground=0.2 (even outside forward corridor, cross=0)
+    # Frame 1: standing / in-place turn (vx=vy=0) with wall_prob=0.8 -> STILL penalized (covers turning & braking kicks).
+    # Frame 2: firmly grounded stance (p_ground=1.0) -> 0.0.
+    state, ctx, _, command = trajectory(mdp, [0.0, 0.0, 0.0])
     command = command.clone()
-    command[1, :] = 0.0
-    p_ground = torch.tensor([[0.2, 0.0], [0.2, 0.0]], requires_grad=True)
-    wall_prob = torch.tensor([[0.8, 0.0], [0.8, 0.0]], requires_grad=True)
+    command[1, :] = torch.tensor([0.0, 0.0, 1.0])
+    command[2, :] = 0.0
+    p_ground = torch.tensor([[0.2, 0.0], [0.2, 0.0], [1.0, 1.0]], requires_grad=True)
+    wall_prob = torch.tensor([[0.8, 0.0], [0.8, 0.0], [0.8, 0.0]], requires_grad=True)
     ctx["wall_prob"] = wall_prob
     _, _, _, metrics = pr.compute(
         mdp, state, ctx, p_ground, p_ground.detach(), torch.zeros_like(p_ground), command, torch.zeros(1, 2), 0.02
     )
     assert metrics["raw/wall_contact"][0].item() == pytest.approx(0.64)
-    assert metrics["raw/wall_contact"][1].item() == pytest.approx(0.0)
+    assert metrics["raw/wall_contact"][1].item() == pytest.approx(0.64)
+    assert metrics["raw/wall_contact"][2].item() == pytest.approx(0.0)
     assert metrics["reward/wall_contact"][0].item() == pytest.approx(-1.0 * pr.cross_scale * 0.64)
-    assert metrics["reward/wall_contact"][1].item() == pytest.approx(0.0)
+    assert metrics["reward/wall_contact"][1].item() == pytest.approx(-1.0 * pr.cross_scale * 0.64)
+    assert metrics["reward/wall_contact"][2].item() == pytest.approx(0.0)
 
     # Gradient must flow strictly through wall_prob (negative -> lower wall_prob) and NEVER through p_ground.
     g_wall, g_ground = torch.autograd.grad(
@@ -825,7 +829,8 @@ def test_wall_contact_penalty_moving_detach_ground_and_wm_identity():
     )
     assert g_ground is None
     assert g_wall is not None and g_wall[0, 0].item() == pytest.approx(-1.0 * pr.cross_scale * 0.8)
-    assert g_wall[1, 0].item() == pytest.approx(0.0)
+    assert g_wall[1, 0].item() == pytest.approx(-1.0 * pr.cross_scale * 0.8)
+    assert g_wall[2, 0].item() == pytest.approx(0.0)
 
     # Verify ImpulseWorldModel.step_full(..., return_ground=True, return_wall=True) identity:
     # p_load == p_ground + (1 - p_ground) * wall_prob.

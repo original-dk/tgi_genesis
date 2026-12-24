@@ -317,7 +317,7 @@ class PlankRewards:
         if self.requires_wall_prob and wall_prob is None:
             raise ValueError("Enabled cross.swing.wall_contact requires wall_prob from ImpulseWorldModel")
         wall_contact = (
-            moving * (1.0 - stance) * wall_prob if wall_prob is not None else torch.zeros_like(stance)
+            (1.0 - stance) * wall_prob if wall_prob is not None else torch.zeros_like(stance)
         )
         # Zero-tax double-flight guard during plank crossing across all moving speeds (up to 2.0 m/s):
         # pure (1 - c_L)(1 - c_R) differentiable through frozen WM contact logits (zero -z conflict with swing_clearance).
