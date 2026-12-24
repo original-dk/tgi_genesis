@@ -60,9 +60,9 @@ class PlankRewards:
         self.grid = self.terrain._rect((-0.10, 0.10, 11), (-0.04, 0.04, 5), mdp.default_q.device)
         # Center-peaked sole kernel breaks the flat-top zero-gradient plateau of uniform averages
         # over boards narrower than the 20 cm sole, peaking symmetrically when foot center overlaps board center.
-        sole_w = 1.0 - 0.45 * (self.grid[:, 0].abs() / 0.10) - 0.15 * (self.grid[:, 1].abs() / 0.04)
+        sole_w = 1.0 - 0.55 * (self.grid[:, 0].abs() / 0.10) - 0.15 * (self.grid[:, 1].abs() / 0.04)
         self.foothold_weights = sole_w / sole_w.sum()
-        self.foothold_scale = 4.5
+        self.foothold_scale = 3.8
         self.dist = REWARD_CORRIDOR_START + REWARD_CORRIDOR_STEP * torch.arange(
             REWARD_CORRIDOR_POINTS, device=mdp.default_q.device, dtype=torch.float32
         )

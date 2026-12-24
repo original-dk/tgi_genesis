@@ -27,6 +27,24 @@ def _bilinear_sample(grid: torch.Tensor, xy: torch.Tensor, ox: float, oy: float,
     return (g00 * (1.0 - fu) + g10 * fu) * (1.0 - fv) + (g01 * (1.0 - fu) + g11 * fu) * fv
 
 
+def _smooth_sample(grid: torch.Tensor, xy: torch.Tensor, ox: float, oy: float, res: float) -> torch.Tensor:
+    """C1 bicubic-Hermite (smoothstep) grid lookup: zero derivative kink at grid nodes and compact 1-cell support."""
+    nx, ny = grid.shape
+    u = ((xy[..., 0] - ox) / res).clamp(0.0, nx - 1.001)
+    v = ((xy[..., 1] - oy) / res).clamp(0.0, ny - 1.001)
+    i0 = u.floor().long()
+    j0 = v.floor().long()
+    fu = u - i0
+    fv = v - j0
+    su = fu * fu * (3.0 - 2.0 * fu)
+    sv = fv * fv * (3.0 - 2.0 * fv)
+    g00 = grid[i0, j0]
+    g10 = grid[i0 + 1, j0]
+    g01 = grid[i0, j0 + 1]
+    g11 = grid[i0 + 1, j0 + 1]
+    return (g00 * (1.0 - su) + g10 * su) * (1.0 - sv) + (g01 * (1.0 - su) + g11 * su) * sv
+
+
 class HeightMap:
     """2D heightfield on GPU/CPU with differentiable bilinear queries, support field, edge field, and lava mask."""
 
@@ -90,22 +108,15 @@ class HeightMap:
         lo = -F.max_pool2d(-h_cpu, kernel, stride=1, padding=kernel // 2)
         self.edge = ((hi - lo) > dz).float()[0, 0].to(self.h.device)
 
-    def build_foothold_field(self, dz: float = 0.03, radius: float = 0.08, sigma: float = 0.04) -> None:
-        """Smooth unimodal hazard map in [0, 1] for narrow/overhang elevated surfaces (0 on flat & wide plateaus)."""
+    def build_foothold_field(self, dz: float = 0.03, radius: float = 0.08) -> None:
+        """Compact elevated-surface hazard mask in {0, 1}: zero on flat ground and wide plateaus, no flat-ground blur."""
         if self.is_flat:
             self.foothold = None
             return
         kernel = 2 * max(1, round(radius / self.res)) + 1
         h_cpu = self.h[None, None].cpu()
         h_min = -F.max_pool2d(-h_cpu, kernel, stride=1, padding=kernel // 2)
-        raw = ((h_cpu - h_min) > dz).float()
-        blur_rad = max(1, round(3.0 * sigma / self.res))
-        xs = torch.arange(-blur_rad, blur_rad + 1, dtype=torch.float32) * self.res
-        gauss = torch.exp(-0.5 * (xs / sigma) ** 2)
-        gauss = gauss / gauss.sum()
-        blurred = F.conv2d(F.pad(raw, (0, 0, blur_rad, blur_rad), mode="replicate"), gauss.view(1, 1, -1, 1))
-        blurred = F.conv2d(F.pad(blurred, (blur_rad, blur_rad, 0, 0), mode="replicate"), gauss.view(1, 1, 1, -1))
-        self.foothold = blurred[0, 0].to(self.h.device)
+        self.foothold = ((h_cpu - h_min) > dz).float()[0, 0].to(self.h.device)
 
     def query_support(self, xy: torch.Tensor) -> torch.Tensor:
         if self.support is None:
@@ -122,7 +133,7 @@ class HeightMap:
             return torch.zeros_like(xy[..., 0])
         if self.foothold is None:
             self.build_foothold_field()
-        return _bilinear_sample(self.foothold, xy, self.ox, self.oy, self.res)
+        return _smooth_sample(self.foothold, xy, self.ox, self.oy, self.res)
 
     def query_lava(self, xy: torch.Tensor) -> torch.Tensor:
         if self.lava is None:

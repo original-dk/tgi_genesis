@@ -314,28 +314,33 @@ def test_adapter_speed_envelope_and_amp_transfer():
 def test_foothold_symmetric_unimodal_and_zero_on_flat_and_plateau():
     mdp = make_mdp(False)
     # Board center at x=1.60 (h=0.06, width=0.04 -> 1.58..1.62); sole spans [-0.10, +0.10].
-    # Check flat (0.0), symmetric offsets before/after center (1.52, 1.59, 1.60, 1.61, 1.68).
-    state, ctx, c, command = trajectory(mdp, [0.0, 1.52, 1.59, 1.60, 1.61, 1.68])
+    # Check flat (0.0), edge-only safety buffer (1.46, 1.74), and symmetric board overlap (1.52, 1.59, 1.60, 1.61, 1.68).
+    state, ctx, c, command = trajectory(mdp, [0.0, 1.46, 1.52, 1.59, 1.60, 1.61, 1.68, 1.74])
     c[:, 0] = 1.0
     reward, _, _, metrics = mdp.plank_rewards.compute(
         mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
     )
     fh = metrics["raw/foothold"]
+    edge = metrics["raw/edge"]
     assert fh[0].item() == pytest.approx(0.0, abs=1e-6)
     assert metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
+    # Strictly narrower than edge: inside edge's flat-ground safety buffer (dx=+-14 cm), edge > 0 while foothold == 0!
+    assert edge[1].item() > 0.10 and fh[1].item() == pytest.approx(0.0, abs=1e-6)
+    assert edge[7].item() > 0.10 and fh[7].item() == pytest.approx(0.0, abs=1e-6)
     # Peaks when foot center overlaps board center, tapers symmetrically on both sides.
-    assert fh[3].item() > 0.85
-    assert fh[3].item() > fh[2].item() > fh[1].item() > 0.4
-    torch.testing.assert_close(fh[1], fh[5], atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(fh[2], fh[4], atol=1e-5, rtol=1e-5)
-    assert metrics["reward/foothold"][3].item() < -0.5
+    assert fh[4].item() > 0.9
+    assert fh[4].item() > fh[3].item() > fh[2].item() > 0.4
+    torch.testing.assert_close(fh[2], fh[6], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(fh[3], fh[5], atol=1e-5, rtol=1e-5)
+    assert metrics["reward/foothold"][4].item() < -0.5
 
     # Pure foothold gradient must push away from board center on BOTH sides (no wrong sign, no flat-top dead zone).
     metrics["reward/foothold"].sum().backward()
-    assert ctx["fp"].grad[1, 0, 0].item() < -1.0  # x=1.52 -> push -x (away from 1.60)
-    assert ctx["fp"].grad[2, 0, 0].item() < -0.5  # x=1.59 (1 cm from center) -> still push -x
-    assert ctx["fp"].grad[4, 0, 0].item() > 0.5   # x=1.61 (1 cm past center) -> push +x
-    assert ctx["fp"].grad[5, 0, 0].item() > 1.0   # x=1.68 -> push +x (away from 1.60)
+    assert ctx["fp"].grad[2, 0, 0].item() < -1.0  # x=1.52 -> push -x (away from 1.60)
+    assert ctx["fp"].grad[3, 0, 0].item() < -0.5  # x=1.59 (1 cm from center) -> still push -x
+    assert ctx["fp"].grad[4, 0, 0].item() == pytest.approx(0.0, abs=1e-5)  # exact center -> exact 0
+    assert ctx["fp"].grad[5, 0, 0].item() > 0.5   # x=1.61 (1 cm past center) -> push +x
+    assert ctx["fp"].grad[6, 0, 0].item() > 1.0   # x=1.68 -> push +x (away from 1.60)
 
     # Uniform wide raised plateau (z=0.15 everywhere): strictly zero foothold penalty.
     from tgi_genesis.heightmap import HeightMap
