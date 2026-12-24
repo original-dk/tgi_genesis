@@ -246,6 +246,28 @@ def test_swing_clearance_zero_when_above_envelope_or_stance():
     assert reward[2] < 0
 
 
+def test_swing_clearance_is_self_gated_without_cross_and_zero_on_flat_penetration():
+    mdp = make_mdp(False)
+    pr = mdp.plank_rewards
+    # Frame 0: flat ground (x=0.0) with slight sole penetration (fp_z=-0.01, stance=0) -> strictly 0.
+    # Frame 1: high-speed pre-lift zone (v=1.5 m/s, x=1.18 -> d=0.30, inside d_pre with cross < 1).
+    state, ctx, c, command = trajectory(mdp, [0.0, 1.18])
+    command = command.clone()
+    command[:, 0] = 1.5
+    with torch.no_grad():
+        ctx["fp"][0, 0, 2] = -0.01
+        ctx["fp"][1, 0, 2] = 0.01
+    _, _, _, metrics = pr.compute(
+        mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
+    )
+    assert metrics["raw/swing_clearance"][0].item() == 0.0
+    assert metrics["reward/swing_clearance"][0].item() == 0.0
+    assert 0.0 < metrics["gate/cross"][1].item() < 1.0
+    assert metrics["raw/swing_clearance"][1].item() > 0.0
+    expected = metrics["raw/swing_clearance"][1] * pr.weights["swing_clearance"] * pr.cross_scale
+    torch.testing.assert_close(metrics["reward/swing_clearance"][1], expected)
+
+
 def test_track_lin_xy_ignores_vertical_velocity():
     mdp = make_mdp(False)
     state, _, _, command = trajectory(mdp, [0.0, 0.0])
@@ -289,25 +311,33 @@ def test_adapter_speed_envelope_and_amp_transfer():
     torch.testing.assert_close(cmd_state[:, 0], torch.tensor([1.6, 1.8]))
 
 
-def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
+def test_foothold_symmetric_unimodal_and_zero_on_flat_and_plateau():
     mdp = make_mdp(False)
     # Board center at x=1.60 (h=0.06, width=0.04 -> 1.58..1.62); sole spans [-0.10, +0.10].
-    # x=0.0: flat; x=1.49: toe 1 row on rim (center on flat); x=1.60: dead center on board.
-    state, ctx, c, command = trajectory(mdp, [0.0, 1.49, 1.60])
+    # Check flat (0.0), symmetric offsets before/after center (1.52, 1.59, 1.60, 1.61, 1.68).
+    state, ctx, c, command = trajectory(mdp, [0.0, 1.52, 1.59, 1.60, 1.61, 1.68])
     c[:, 0] = 1.0
     reward, _, _, metrics = mdp.plank_rewards.compute(
         mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
     )
-    assert metrics["raw/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
+    fh = metrics["raw/foothold"]
+    assert fh[0].item() == pytest.approx(0.0, abs=1e-6)
     assert metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
-    # 1-row rim step receives full span penalty matching dead-center step (no 9x dilution).
-    torch.testing.assert_close(metrics["raw/foothold"][1], metrics["raw/foothold"][2], atol=1e-4, rtol=1e-4)
-    assert metrics["raw/foothold"][1].item() > 0.9
-    assert metrics["reward/foothold"][1].item() < -0.5
-    reward.sum().backward()
-    assert ctx["fp"].grad[1, 0, 0] != 0.0
+    # Peaks when foot center overlaps board center, tapers symmetrically on both sides.
+    assert fh[3].item() > 0.85
+    assert fh[3].item() > fh[2].item() > fh[1].item() > 0.4
+    torch.testing.assert_close(fh[1], fh[5], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(fh[2], fh[4], atol=1e-5, rtol=1e-5)
+    assert metrics["reward/foothold"][3].item() < -0.5
 
-    # Uniform wide raised plateau (z=0.15 everywhere): span == 0 -> strictly zero foothold penalty.
+    # Pure foothold gradient must push away from board center on BOTH sides (no wrong sign, no flat-top dead zone).
+    metrics["reward/foothold"].sum().backward()
+    assert ctx["fp"].grad[1, 0, 0].item() < -1.0  # x=1.52 -> push -x (away from 1.60)
+    assert ctx["fp"].grad[2, 0, 0].item() < -0.5  # x=1.59 (1 cm from center) -> still push -x
+    assert ctx["fp"].grad[4, 0, 0].item() > 0.5   # x=1.61 (1 cm past center) -> push +x
+    assert ctx["fp"].grad[5, 0, 0].item() > 1.0   # x=1.68 -> push +x (away from 1.60)
+
+    # Uniform wide raised plateau (z=0.15 everywhere): strictly zero foothold penalty.
     from tgi_genesis.heightmap import HeightMap
 
     hm = HeightMap(torch.full((64, 64), 0.15), (-1.0, -1.0), 0.04)
@@ -331,7 +361,7 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
     assert p_metrics["raw/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
     assert p_metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
 
-    # Negative step / drop-off (z=0 -> z=-0.15): land gate is 0, yet ungated foothold(span) still fires.
+    # Negative step / drop-off (z=0 -> z=-0.15): land gate is 0, yet ungated foothold still fires strongly.
     drop = torch.zeros((64, 64))
     drop[32:, :] = -0.15
     hm_drop = HeightMap(drop, (-1.28, -1.28), 0.04)
@@ -351,7 +381,7 @@ def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
         drop_mdp, st_d, cx_d, ct_d, ct_d, torch.zeros_like(ct_d), cmd_d, torch.zeros(1, 2), 0.02
     )
     assert d_metrics["gate/land"][0].item() == 0.0
-    assert d_metrics["raw/foothold"][0].item() > 0.9
+    assert d_metrics["raw/foothold"][0].item() > 0.7
     assert d_metrics["reward/foothold"][0].item() < -1.0 * drop_mdp.plank_rewards.land_scale
 
 

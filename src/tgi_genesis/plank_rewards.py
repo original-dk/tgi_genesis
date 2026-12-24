@@ -11,6 +11,7 @@ import math
 
 import torch
 
+from .g1 import REWARD_CORRIDOR_POINTS, REWARD_CORRIDOR_START, REWARD_CORRIDOR_STEP
 from .heightmap import RiserClearance
 from .rotations import mv3, yaw_mat
 
@@ -57,7 +58,14 @@ class PlankRewards:
         # A 5 cm sole grid can miss an entire 4 cm board. Only densify the
         # reward grid, keeping WM feature dimensions compatible with 40k.
         self.grid = self.terrain._rect((-0.10, 0.10, 11), (-0.04, 0.04, 5), mdp.default_q.device)
-        self.dist = mdp.corr_d
+        # Center-peaked sole kernel breaks the flat-top zero-gradient plateau of uniform averages
+        # over boards narrower than the 20 cm sole, peaking symmetrically when foot center overlaps board center.
+        sole_w = 1.0 - 0.45 * (self.grid[:, 0].abs() / 0.10) - 0.15 * (self.grid[:, 1].abs() / 0.04)
+        self.foothold_weights = sole_w / sole_w.sum()
+        self.foothold_scale = 4.5
+        self.dist = REWARD_CORRIDOR_START + REWARD_CORRIDOR_STEP * torch.arange(
+            REWARD_CORRIDOR_POINTS, device=mdp.default_q.device, dtype=torch.float32
+        )
 
         # Explicit, configurable detection and modulation thresholds (with backward-compatible defaults).
         self.moving_cmd_threshold = float(self.gates.get("moving_cmd_threshold", 0.05))
@@ -99,6 +107,8 @@ class PlankRewards:
 
         self.foothold_step_dz = float(self.land["placement"].get("step_dz", 0.03))
         self.foothold_step_temp = float(self.land["placement"].get("step_temp", 0.01))
+        if not self.terrain.hm.is_flat:
+            self.terrain.hm.build_foothold_field(dz=self.foothold_step_dz)
         self.flatness_clip = float(self.land["support"].get("clip", 0.05))
         self.overspeed_margin = float(self.cross.get("motion", {}).get("overspeed_margin", 0.1))
         self.lin_z_recovery_seconds = float(
@@ -269,7 +279,7 @@ class PlankRewards:
         cmd_speed = command[:, :2].detach().norm(dim=-1, keepdim=True)
         moving = cmd_speed > self.moving_cmd_threshold
         with torch.no_grad():
-            pts, _, _ = mdp._corridor_points(state, ctx, None, command)
+            pts, _, _ = mdp._corridor_points(state, ctx, None, command, corr_d=self.dist)
             ahead = hm.query_nearest(pts).amax(-1)
             distance = torch.where(ahead > self.obstacle_height, self.dist, torch.inf).amin(-1)
             under = nodes.amax(-1)
@@ -310,7 +320,7 @@ class PlankRewards:
         gap = torch.relu(ahead.amax(-1) + self.swing_margin - sole.amin(-1))
         collision = moving * approach * speed.clamp(max=2.0) * gap
         clearance = overlap * (1 - stance) * torch.relu(under + self.swing_margin - sole.amin(-1)).square()
-        swing_clearance = moving * (1 - stance) * torch.relu(h_req - sole.amin(-1))
+        swing_clearance = moving * (1 - stance) * (h_req > 0) * torch.relu(h_req - sole.amin(-1))
         # Zero-tax double-flight guard during plank crossing across all moving speeds (up to 2.0 m/s):
         # pure (1 - c_L)(1 - c_R) differentiable through frozen WM contact logits (zero -z conflict with swing_clearance).
         flight = (1.0 - contact[:, 0]) * (1.0 - contact[:, 1])
@@ -334,17 +344,13 @@ class PlankRewards:
             **self.motion_penalties(state, cmd_speed),
         }
 
-        relative = surface - surface[..., g.shape[0] // 2, None]
-        unsupported = torch.sigmoid((relative.abs() - self.foothold_step_dz) / self.foothold_step_temp).mean(-1)
-        span = surface.amax(-1) - surface.amin(-1)
-        rim = torch.sigmoid((span - self.foothold_step_dz) / self.foothold_step_temp)
+        foothold_cost = self.foothold_scale * (hm.query_foothold(xy) * self.foothold_weights).sum(-1)
         gaps = sole - surface
         flatness = (
             (gaps - gaps.mean(-1, keepdim=True)).clamp(-self.flatness_clip, self.flatness_clip).square().mean(-1)
         )
-        base_sigmoid = torch.sigmoid(surface.new_tensor(-self.foothold_step_dz / self.foothold_step_temp))
         land_terms = {
-            "foothold": stance * (torch.maximum(unsupported, rim) - base_sigmoid),
+            "foothold": stance * foothold_cost,
             "edge": stance * hm.query_edge(xy).mean(-1),
             "foot_flatness": torch.minimum(stance, previous.detach()) * flatness,
             "touchdown_velocity": touchdown_velocity(
@@ -354,7 +360,9 @@ class PlankRewards:
                 self.impact_penalty(ctx.get("foot_forces")) if self.requires_forces else torch.zeros_like(stance)
             ),
         }
-        cross_gates = {"lin_z": lin_z_land}
+        # ``swing_clearance`` is self-gated by its own smooth ``h_req`` envelope (``h_req > 0``
+        # only within ``d_pre`` or over an obstacle), so it does not need ``cross`` gating.
+        cross_gates = {"lin_z": lin_z_land, "swing_clearance": 1.0}
         weighted = {
             k: v * self.weights[k] * cross_gates.get(k, cross) * self.cross_scale for k, v in cross_terms.items()
         }

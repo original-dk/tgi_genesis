@@ -47,6 +47,7 @@ class HeightMap:
         self.stair = stair.float().to(self.h.device) if stair is not None else None
         self.support: torch.Tensor | None = None
         self.edge: torch.Tensor | None = None
+        self.foothold: torch.Tensor | None = None
 
     def query(self, xy: torch.Tensor) -> torch.Tensor:
         """Bilinear terrain height at world xy (..., 2); differentiable w.r.t. xy."""
@@ -89,6 +90,23 @@ class HeightMap:
         lo = -F.max_pool2d(-h_cpu, kernel, stride=1, padding=kernel // 2)
         self.edge = ((hi - lo) > dz).float()[0, 0].to(self.h.device)
 
+    def build_foothold_field(self, dz: float = 0.03, radius: float = 0.08, sigma: float = 0.04) -> None:
+        """Smooth unimodal hazard map in [0, 1] for narrow/overhang elevated surfaces (0 on flat & wide plateaus)."""
+        if self.is_flat:
+            self.foothold = None
+            return
+        kernel = 2 * max(1, round(radius / self.res)) + 1
+        h_cpu = self.h[None, None].cpu()
+        h_min = -F.max_pool2d(-h_cpu, kernel, stride=1, padding=kernel // 2)
+        raw = ((h_cpu - h_min) > dz).float()
+        blur_rad = max(1, round(3.0 * sigma / self.res))
+        xs = torch.arange(-blur_rad, blur_rad + 1, dtype=torch.float32) * self.res
+        gauss = torch.exp(-0.5 * (xs / sigma) ** 2)
+        gauss = gauss / gauss.sum()
+        blurred = F.conv2d(F.pad(raw, (0, 0, blur_rad, blur_rad), mode="replicate"), gauss.view(1, 1, -1, 1))
+        blurred = F.conv2d(F.pad(blurred, (blur_rad, blur_rad, 0, 0), mode="replicate"), gauss.view(1, 1, 1, -1))
+        self.foothold = blurred[0, 0].to(self.h.device)
+
     def query_support(self, xy: torch.Tensor) -> torch.Tensor:
         if self.support is None:
             return torch.ones_like(xy[..., 0])
@@ -98,6 +116,13 @@ class HeightMap:
         if self.edge is None:
             return torch.zeros_like(xy[..., 0])
         return _bilinear_sample(self.edge, xy, self.ox, self.oy, self.res)
+
+    def query_foothold(self, xy: torch.Tensor) -> torch.Tensor:
+        if self.is_flat:
+            return torch.zeros_like(xy[..., 0])
+        if self.foothold is None:
+            self.build_foothold_field()
+        return _bilinear_sample(self.foothold, xy, self.ox, self.oy, self.res)
 
     def query_lava(self, xy: torch.Tensor) -> torch.Tensor:
         if self.lava is None:

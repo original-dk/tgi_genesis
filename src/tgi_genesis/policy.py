@@ -19,7 +19,7 @@ from .g1 import (
 
 
 class CorridorEncoder(nn.Module):
-    """Shared per-foot 1D Conv + Max/Mean-Pool encoder over 2 cm leading-edge corridor profile."""
+    """Shared per-foot 1D Conv + Max/Mean-Pool encoder over 2 cm full-sole + corridor profile [-0.24, +0.58]."""
 
     HEIGHT_SCALE = 0.15
     DIST_SCALE = 0.60
@@ -37,8 +37,29 @@ class CorridorEncoder(nn.Module):
         d_pos = (CORRIDOR_START + CORRIDOR_STEP * torch.arange(CORRIDOR_POINTS, dtype=torch.float32)) / self.DIST_SCALE
         self.register_buffer("d_pos", d_pos.view(1, 1, CORRIDOR_POINTS))
 
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # d_pos is a fixed coordinate grid matching mdp._corridor_scan; preserve the active grid
+        # even when resuming from a legacy checkpoint with a different corridor length/range (e.g. 32 -> 42).
+        key = prefix + "d_pos"
+        expected = self.d_pos.clone()
+        had_key = key in state_dict
+        old_val = state_dict[key] if had_key else None
+        if had_key:
+            state_dict[key] = expected.to(dtype=old_val.dtype, device=old_val.device)
+        try:
+            super()._load_from_state_dict(
+                state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+            )
+        finally:
+            if had_key:
+                state_dict[key] = old_val
+        with torch.no_grad():
+            self.d_pos.copy_(expected)
+
     def forward(self, corridor: torch.Tensor) -> torch.Tensor:
-        """Encode (..., 2 * 33) per-foot [rel_h(32), foot_clear(1)] -> (..., 64)."""
+        """Encode (..., 2 * CORRIDOR_FOOT_DIM) per-foot [rel_h(42), foot_clear(1)] -> (..., 64)."""
         lead = corridor.shape[:-1]
         per_foot = corridor.reshape(-1, CORRIDOR_FOOT_DIM).float()
         rel_h = per_foot[:, :CORRIDOR_POINTS].unsqueeze(1) / self.HEIGHT_SCALE
