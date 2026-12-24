@@ -11,6 +11,7 @@ import math
 
 import torch
 
+from .g1 import REWARD_CORRIDOR_POINTS, REWARD_CORRIDOR_START, REWARD_CORRIDOR_STEP
 from .heightmap import RiserClearance
 from .rotations import mv3, yaw_mat
 
@@ -57,7 +58,9 @@ class PlankRewards:
         # A 5 cm sole grid can miss an entire 4 cm board. Only densify the
         # reward grid, keeping WM feature dimensions compatible with 40k.
         self.grid = self.terrain._rect((-0.10, 0.10, 11), (-0.04, 0.04, 5), mdp.default_q.device)
-        self.dist = mdp.corr_d
+        self.dist = REWARD_CORRIDOR_START + REWARD_CORRIDOR_STEP * torch.arange(
+            REWARD_CORRIDOR_POINTS, device=mdp.default_q.device, dtype=torch.float32
+        )
 
         # Explicit, configurable detection and modulation thresholds (with backward-compatible defaults).
         self.moving_cmd_threshold = float(self.gates.get("moving_cmd_threshold", 0.05))
@@ -269,7 +272,7 @@ class PlankRewards:
         cmd_speed = command[:, :2].detach().norm(dim=-1, keepdim=True)
         moving = cmd_speed > self.moving_cmd_threshold
         with torch.no_grad():
-            pts, _, _ = mdp._corridor_points(state, ctx, None, command)
+            pts, _, _ = mdp._corridor_points(state, ctx, None, command, corr_d=self.dist)
             ahead = hm.query_nearest(pts).amax(-1)
             distance = torch.where(ahead > self.obstacle_height, self.dist, torch.inf).amin(-1)
             under = nodes.amax(-1)

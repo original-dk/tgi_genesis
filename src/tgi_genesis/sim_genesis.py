@@ -288,6 +288,7 @@ class GenesisLocoSim:
         self.ep_ret = torch.zeros(num_envs, device=self.device)
         self.last_foot_forces = torch.zeros(num_envs, 2, 3, device=self.device)
         self.last_ground_fz = torch.zeros(num_envs, 2, device=self.device)
+        self.last_plank_top_fz = torch.zeros(num_envs, 2, device=self.device)
 
         self.term_angle = 0.7
         self.term_height = 0.3
@@ -392,6 +393,52 @@ class GenesisLocoSim:
         return self.last_foot_forces.clone()
 
     @staticmethod
+    def ground_and_top_fz_from_contacts(
+        contacts: dict[str, torch.Tensor],
+        geom_start: int,
+        geom_end: int,
+        foot_link_global_indices: torch.Tensor,
+        *,
+        min_normal_z: float = 0.5,
+        min_top_z: float = 0.025,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sum upward vertical force from support contacts (|normal_z| > min_normal_z), plus raised top contacts (pos_z > min_top_z)."""
+        geom_a = contacts["geom_a"]
+        valid = contacts["valid_mask"]
+        link_a = contacts["link_a"]
+        link_b = contacts["link_b"]
+        normal = contacts["normal"]
+        force_a = contacts["force_a"]
+        force_b = contacts["force_b"]
+        position = contacts.get("position")
+        if geom_a.ndim == 1:
+            geom_a = geom_a.unsqueeze(0)
+            valid = valid.unsqueeze(0)
+            link_a = link_a.unsqueeze(0)
+            link_b = link_b.unsqueeze(0)
+            normal = normal.unsqueeze(0)
+            force_a = force_a.unsqueeze(0)
+            force_b = force_b.unsqueeze(0)
+            if position is not None:
+                position = position.unsqueeze(0)
+        a_is_robot = (geom_a >= geom_start) & (geom_a < geom_end)
+        link = torch.where(a_is_robot, link_a, link_b)
+        force_z = torch.where(a_is_robot, force_a[..., 2], force_b[..., 2])
+        force_z = torch.nan_to_num(force_z, nan=0.0, posinf=0.0, neginf=0.0)
+        ground_surface = valid & (normal[..., 2].abs() > min_normal_z)
+        foot_match = link.unsqueeze(-1) == foot_link_global_indices.view(1, 1, -1)
+        on_foot = ground_surface.unsqueeze(-1) & foot_match
+        ground_fz = (force_z.unsqueeze(-1) * on_foot).sum(dim=1)
+        if position is None:
+            top_fz = torch.zeros_like(ground_fz)
+        else:
+            pos_z = torch.nan_to_num(position[..., 2], nan=0.0, posinf=0.0, neginf=0.0)
+            top_surface = ground_surface & (pos_z > min_top_z)
+            on_foot_top = top_surface.unsqueeze(-1) & foot_match
+            top_fz = (force_z.unsqueeze(-1) * on_foot_top).sum(dim=1)
+        return ground_fz, top_fz
+
+    @staticmethod
     def ground_fz_from_contacts(
         contacts: dict[str, torch.Tensor],
         geom_start: int,
@@ -401,28 +448,9 @@ class GenesisLocoSim:
         min_normal_z: float = 0.5,
     ) -> torch.Tensor:
         """Sum upward vertical force from support-surface contacts (|normal_z| > min_normal_z) per foot."""
-        geom_a = contacts["geom_a"]
-        valid = contacts["valid_mask"]
-        link_a = contacts["link_a"]
-        link_b = contacts["link_b"]
-        normal = contacts["normal"]
-        force_a = contacts["force_a"]
-        force_b = contacts["force_b"]
-        if geom_a.ndim == 1:
-            geom_a = geom_a.unsqueeze(0)
-            valid = valid.unsqueeze(0)
-            link_a = link_a.unsqueeze(0)
-            link_b = link_b.unsqueeze(0)
-            normal = normal.unsqueeze(0)
-            force_a = force_a.unsqueeze(0)
-            force_b = force_b.unsqueeze(0)
-        a_is_robot = (geom_a >= geom_start) & (geom_a < geom_end)
-        link = torch.where(a_is_robot, link_a, link_b)
-        force_z = torch.where(a_is_robot, force_a[..., 2], force_b[..., 2])
-        force_z = torch.nan_to_num(force_z, nan=0.0, posinf=0.0, neginf=0.0)
-        ground_surface = valid & (normal[..., 2].abs() > min_normal_z)
-        on_foot = ground_surface.unsqueeze(-1) & (link.unsqueeze(-1) == foot_link_global_indices.view(1, 1, -1))
-        return (force_z.unsqueeze(-1) * on_foot).sum(dim=1)
+        return GenesisLocoSim.ground_and_top_fz_from_contacts(
+            contacts, geom_start, geom_end, foot_link_global_indices, min_normal_z=min_normal_z
+        )[0]
 
     def foot_contact(self) -> torch.Tensor:
         return (self.last_foot_forces.norm(dim=-1) > 1.0).float()
@@ -431,6 +459,11 @@ class GenesisLocoSim:
         if not self.has_terrain:
             return self.foot_contact()
         return (self.last_ground_fz > 1.0).float()
+
+    def plank_top_contact(self) -> torch.Tensor:
+        if not self.has_terrain:
+            return torch.zeros(self.N, 2, device=self.device)
+        return (self.last_plank_top_fz > 1.0).float()
 
     def heightmap(self, device: str | torch.device, field_window: float = 0.5, field_hole: float = 0.25):
         return self.terrain_grid.to_heightmap(device, field_window=field_window, field_hole=field_hole)
@@ -540,6 +573,7 @@ class GenesisLocoSim:
 
         self.last_foot_forces[env_ids] = 0.0
         self.last_ground_fz[env_ids] = 0.0
+        self.last_plank_top_fz[env_ids] = 0.0
         self.a_prev[env_ids] = 0.0
         self.prev_target[env_ids] = joint_pos
         self.ep_len[env_ids] = 0
@@ -592,6 +626,7 @@ class GenesisLocoSim:
         prev_target = self.prev_target
         foot_force_acc = torch.zeros(self.N, 2, 3, device=self.device)
         ground_fz_acc = torch.zeros(self.N, 2, device=self.device)
+        plank_top_fz_acc = torch.zeros(self.N, 2, device=self.device)
         err_term = torch.zeros(self.N, dtype=torch.bool, device=self.device)
         for substep in range(self.decimation):
             sub_target = delayed_position_target(target, prev_target, self.lag, substep)
@@ -618,16 +653,20 @@ class GenesisLocoSim:
             foot_force_acc += torch.nan_to_num(net_forces[:, self.foot_link_indices, :], nan=0.0, posinf=0.0, neginf=0.0)
             if self.has_terrain:
                 contacts = self.robot.get_contacts(with_entity=self.terrain_entity, is_padded=True)
-                ground_fz_acc += self.ground_fz_from_contacts(
+                g_fz, top_fz = self.ground_and_top_fz_from_contacts(
                     contacts, self.robot.geom_start, self.robot.geom_end, self.foot_link_global_indices
                 )
+                ground_fz_acc += g_fz
+                plank_top_fz_acc += top_fz
         self.prev_target = target.clone()
         self.last_foot_forces = foot_force_acc / float(self.decimation)
         self.last_ground_fz = ground_fz_acc / float(self.decimation)
+        self.last_plank_top_fz = plank_top_fz_acc / float(self.decimation)
 
         s1 = self.flat_state()
         c1 = self.foot_contact()
         g1 = self.ground_contact()
+        plank_top = self.plank_top_contact()
         f1 = self.foot_forces()
 
         err_mask = self._error_envs_mask()
@@ -682,6 +721,7 @@ class GenesisLocoSim:
             "s1": s1,
             "c1": c1,
             "g1": g1,
+            "plank_top": plank_top,
             "f1": f1,
             "cmd": cmd,
             "cmd_state": cmd_state,
