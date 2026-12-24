@@ -122,6 +122,7 @@ class PlankRewards:
         self.weights = {
             "stance_riser": 0.0,
             "swing_clearance": 0.0,
+            "wall_contact": 0.0,
             "gait_flight": 0.0,
             "foot_collision": 0.0,
             "obstacle_clearance": 0.0,
@@ -148,6 +149,7 @@ class PlankRewards:
                 for key, weight in spec["weights"].items():
                     self.weights[key] = weight if spec["enabled"] else 0.0
         self.requires_forces = self.land_scale != 0 and self.weights["impact"] != 0
+        self.requires_wall_prob = self.cross_scale != 0 and self.weights["wall_contact"] != 0
 
     @staticmethod
     def clamp_command_state(cmd_state: torch.Tensor, is_plank: torch.Tensor, max_vx: float) -> torch.Tensor:
@@ -311,6 +313,12 @@ class PlankRewards:
         collision = moving * approach * speed.clamp(max=2.0) * gap
         clearance = overlap * (1 - stance) * torch.relu(under + self.swing_margin - sole.amin(-1)).square()
         swing_clearance = moving * (1 - stance) * torch.relu(h_req - sole.amin(-1))
+        wall_prob = ctx.get("wall_prob")
+        if self.requires_wall_prob and wall_prob is None:
+            raise ValueError("Enabled cross.swing.wall_contact requires wall_prob from ImpulseWorldModel")
+        wall_contact = (
+            moving * (1.0 - stance) * wall_prob if wall_prob is not None else torch.zeros_like(stance)
+        )
         # Zero-tax double-flight guard during plank crossing across all moving speeds (up to 2.0 m/s):
         # pure (1 - c_L)(1 - c_R) differentiable through frozen WM contact logits (zero -z conflict with swing_clearance).
         flight = (1.0 - contact[:, 0]) * (1.0 - contact[:, 1])
@@ -325,6 +333,7 @@ class PlankRewards:
         cross_terms = {
             "stance_riser": self.stance_riser_penalty(state, ctx, contact, command).sum(-1),
             "swing_clearance": swing_clearance.sum(-1),
+            "wall_contact": wall_contact.sum(-1),
             "gait_flight": gait_flight,
             "foot_collision": collision.sum(-1),
             "obstacle_clearance": clearance.sum(-1),
@@ -354,7 +363,9 @@ class PlankRewards:
                 self.impact_penalty(ctx.get("foot_forces")) if self.requires_forces else torch.zeros_like(stance)
             ),
         }
-        cross_gates = {"lin_z": lin_z_land}
+        # ``wall_contact`` is geometrically self-gated by exposed vertical faces (identically 0 on
+        # flat ground and above plank top), so it applies in all travel/turning directions without ``cross``.
+        cross_gates = {"lin_z": lin_z_land, "wall_contact": 1.0}
         weighted = {
             k: v * self.weights[k] * cross_gates.get(k, cross) * self.cross_scale for k, v in cross_terms.items()
         }

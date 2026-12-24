@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.41-split-ground-contact",
+  "log_dir": "runs/v0.5.4.45-wall-contact-penalty",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -230,6 +230,7 @@
         "margin": 0.04,
         "weights": {
           "swing_clearance": -10.0,
+          "wall_contact": -1.0,
           "gait_flight": 0.0,
           "foot_collision": 0.0,
           "obstacle_clearance": 0.0

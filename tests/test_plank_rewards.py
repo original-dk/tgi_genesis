@@ -82,6 +82,8 @@ def trajectory(mdp, positions):
     ctx = {"fp": foot, "rot": rot[:, None].expand(n, 3, 3, 3), "fv": torch.ones_like(foot)}
     if mdp.plank_rewards.requires_forces:
         ctx["foot_forces"] = torch.zeros_like(foot)
+    if mdp.plank_rewards.requires_wall_prob:
+        ctx["wall_prob"] = torch.zeros_like(foot[..., 0])
     contact = torch.zeros(n, 2)
     command = torch.tensor([[0.6, 0.0, 0.0]]).expand(n, 3)
     return state, ctx, contact, command
@@ -424,7 +426,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.41-split-ground-contact"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.45-wall-contact-penalty"
     assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -441,6 +443,7 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.reward["land"]["impact"]["recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -10.0
+    assert cfg.reward["cross"]["swing"]["weights"]["wall_contact"] == -1.0
     assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -3.0
     assert cfg.reward["land"]["placement"]["weights"]["edge"] == -1.5
     assert cfg.reward["gates"]["recovery_seconds"] == 0.3
@@ -450,7 +453,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.41-split-ground-contact_pure_gait"
+    assert Path(flat.log_dir).name == "v0.5.4.45-wall-contact-penalty_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )
@@ -564,8 +567,14 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
             [
                 # Env 0: foot 0 hits 81-deg wall with huge upward friction (+240 N); foot 1 on flat floor; padded slot; non-foot
                 [[-0.988, 0.0, 0.156], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
-                # Env 1: foot 0 stands on floor (+150 N) AND jams plank face (-400 N); foot 1 pure vertical wall hit
+                # Env 1: foot 0 stands on plank top (+150 N) AND jams plank face (-400 N); foot 1 pure vertical wall hit
                 [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            ]
+        ),
+        "position": torch.tensor(
+            [
+                [[1.58, 0.0, 0.05], [0.0, 0.0, 0.00], [1.60, 0.0, 0.10], [1.60, 0.0, 0.10]],
+                [[1.60, 0.0, 0.08], [1.58, 0.0, 0.05], [1.58, 0.0, 0.05], [0.0, 0.0, 0.00]],
             ]
         ),
         "force_a": torch.tensor(
@@ -577,9 +586,11 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
         "force_b": torch.zeros(2, 4, 3),
         "valid_mask": torch.tensor([[True, True, False, True], [True, True, True, False]]),
     }
-    ground_fz = GenesisLocoSim.ground_fz_from_contacts(contacts, 1, 10, foot_links)
+    ground_fz, top_fz = GenesisLocoSim.ground_and_top_fz_from_contacts(contacts, 1, 10, foot_links)
     torch.testing.assert_close(ground_fz, torch.tensor([[0.0, 200.0], [150.0, 0.0]]))
     torch.testing.assert_close((ground_fz > 1.0).float(), torch.tensor([[0.0, 1.0], [1.0, 0.0]]))
+    torch.testing.assert_close(top_fz, torch.tensor([[0.0, 0.0], [150.0, 0.0]]))
+    torch.testing.assert_close((top_fz > 1.0).float(), torch.tensor([[0.0, 0.0], [1.0, 0.0]]))
 
     # 2. ImpulseWorldModel splits total contact (logits) from pure ground support (return_ground=True).
     mdp = make_mdp(False)
@@ -656,9 +667,14 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
             if self._t % 2 == 1:
                 tr["c1"] = torch.tensor([[1.0, 1.0], [1.0, 0.0]])
                 tr["g1"] = torch.tensor([[0.0, 1.0], [0.0, 0.0]])
+                tr["plank_top"] = torch.zeros(2, 2)
             else:
                 tr["c1"] = torch.tensor([[0.0, 1.0], [1.0, 1.0]])
                 tr["g1"] = torch.tensor([[0.0, 1.0], [1.0, 1.0]])
+                tr["plank_top"] = torch.tensor([[0.0, 0.0], [1.0, 0.0]])
+                s1_mod = tr["s1"].clone()
+                s1_mod[1, 0] = 1.60
+                tr["s1"] = s1_mod
             return tr
 
     tr_obj = Trainer(cfg, sim=_WallSim())
@@ -725,9 +741,11 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     assert rep_conflict["wm_ground_gate_conflict"] == pytest.approx(1.0)
     assert rep_conflict["wm_ground_gate_conflict_first"] == pytest.approx(1.0)
 
-    # Sim monitors: _WallSim produces wall-only frames (c1=1, g1=0) and zero logical conflicts (g1 > c1).
+    # Sim monitors: wall-only hits, zero logical conflicts, plank-top support, and horizontal sole overlap stance.
     assert float(tr_obj.sim_wall_only_sum) > 0.0
     assert float(tr_obj.sim_ground_gt_contact_sum) == 0.0
+    assert float(tr_obj.sim_plank_top_contact_sum) == 2.0
+    assert float(tr_obj.sim_plank_overlap_stance_sum) == 4.0
     assert tr_obj.sim_contact_count == 4 * 2 * 2
 
     # 4. Downstream swing_clearance / edge / foothold keep full lifting gradient when using p_ground.
@@ -773,5 +791,66 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     assert valid[1, 0].item()
     # At t=1 (x=0.2), next real touchdown for foot 0 is at t=5 (x=1.0 -> rel x ~ +0.8), NOT wall kick at t=2 (rel x ~ +0.2).
     assert labels[1, 0, 0, 0].item() > 0.6
+
+
+def test_wall_contact_penalty_moving_detach_ground_and_wm_identity():
+    from tgi_genesis.foot_columns import FootColumnField
+    from tgi_genesis.g1 import CONTACT_BODIES, XI_NORM_DIM
+    from tgi_genesis.heightmap import HeightMap
+    from tgi_genesis.world_model import ImpulseWorldModel
+
+    mdp = make_mdp(False)
+    pr = mdp.plank_rewards
+    assert pr.requires_wall_prob and pr.weights["wall_contact"] == -1.0
+
+    # Frame 0: moving (0.6 m/s) with wall_prob=0.8, p_ground=0.2 (even far from forward corridor, cross=0)
+    # Frame 1: standing (0.0 m/s) with wall_prob=0.8 -> must be 0.0 because of `moving` mask.
+    state, ctx, _, command = trajectory(mdp, [0.0, 0.0])
+    command = command.clone()
+    command[1, :] = 0.0
+    p_ground = torch.tensor([[0.2, 0.0], [0.2, 0.0]], requires_grad=True)
+    wall_prob = torch.tensor([[0.8, 0.0], [0.8, 0.0]], requires_grad=True)
+    ctx["wall_prob"] = wall_prob
+    _, _, _, metrics = pr.compute(
+        mdp, state, ctx, p_ground, p_ground.detach(), torch.zeros_like(p_ground), command, torch.zeros(1, 2), 0.02
+    )
+    assert metrics["raw/wall_contact"][0].item() == pytest.approx(0.64)
+    assert metrics["raw/wall_contact"][1].item() == pytest.approx(0.0)
+    assert metrics["reward/wall_contact"][0].item() == pytest.approx(-1.0 * pr.cross_scale * 0.64)
+    assert metrics["reward/wall_contact"][1].item() == pytest.approx(0.0)
+
+    # Gradient must flow strictly through wall_prob (negative -> lower wall_prob) and NEVER through p_ground.
+    g_wall, g_ground = torch.autograd.grad(
+        metrics["reward/wall_contact"].sum(), (wall_prob, p_ground), allow_unused=True
+    )
+    assert g_ground is None
+    assert g_wall is not None and g_wall[0, 0].item() == pytest.approx(-1.0 * pr.cross_scale * 0.8)
+    assert g_wall[1, 0].item() == pytest.approx(0.0)
+
+    # Verify ImpulseWorldModel.step_full(..., return_ground=True, return_wall=True) identity:
+    # p_load == p_ground + (1 - p_ground) * wall_prob.
+    h = torch.zeros(101, 51)
+    h[65, :] = 0.10
+    hm = HeightMap(h, (-1.0, -1.0), 0.04)
+    hm.build_edge_field()
+    col = FootColumnField(hm, mdp.terrain.foot_grid)
+    mdp.columns = col
+    wm = ImpulseWorldModel(mdp.terrain.wm_dim, [32], mdp.kin.joint_mask(CONTACT_BODIES), column_dim=col.feature_dim)
+    st = (
+        torch.tensor([[1.47, 0.0, 0.80]]),
+        torch.eye(3)[None],
+        torch.zeros(1, 3),
+        torch.zeros(1, 3),
+        mdp.default_q[None],
+        torch.zeros(1, NUM_JOINTS),
+    )
+    fp, body_rot, _ = mdp.kin.forward_poses(st[0], st[1], st[4])
+    geo = mdp.impulse_geometry(st, fp, body_rot[:, 1:3])
+    tf = mdp.terrain.wm_features(st[0], st[1], fp, body_rot[:, 1:3])[0]
+    tgt = mdp.default_q[None]
+    xi_n = torch.zeros(1, XI_NORM_DIM)
+    _, logits, _, p_g, w_p = wm.step_full(st, tf, tgt, tgt, xi_n, geo, return_ground=True, return_wall=True)
+    p_load = torch.sigmoid(logits)
+    torch.testing.assert_close(p_load, p_g + (1.0 - p_g) * w_p, atol=1e-4, rtol=1e-4)
 
 

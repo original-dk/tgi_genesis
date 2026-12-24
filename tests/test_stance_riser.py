@@ -101,7 +101,7 @@ def test_stance_cost_cross_only_and_no_contact_gradient():
     state[0][0, 0] = 1.58 - 0.04 - pts[0, 0, :, 0].max()
     state[0].requires_grad_()
     contact = torch.tensor([[0.5, 0.0]], requires_grad=True)
-    ctx = dict(on.context(state), foot_forces=torch.zeros(1, 2, 3))
+    ctx = dict(on.context(state), foot_forces=torch.zeros(1, 2, 3), wall_prob=torch.zeros(1, 2))
     cmd_fwd = torch.tensor([[0.6, 0.0, 0.0]])
     cost = on.plank_rewards.stance_riser_penalty(state, ctx, contact, cmd_fwd)
     torch.testing.assert_close(cost, torch.tensor([[0.125, 0.0]]))

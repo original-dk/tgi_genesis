@@ -108,6 +108,9 @@ class TrainingUpdates:
         self.collect_plank_forces = mdp.plank_rewards is not None and mdp.plank_rewards.requires_forces
         if self.collect_plank_forces and not self.impulse:
             raise ValueError("Enabled land.impact requires world_model.type='impulse'")
+        self.collect_wall_prob = mdp.plank_rewards is not None and mdp.plank_rewards.requires_wall_prob
+        if self.collect_wall_prob and not self.impulse:
+            raise ValueError("Enabled cross.swing.wall_contact requires world_model.type='impulse'")
         if self.impulse:
             self.force_stats = torch.zeros(4, device=config.device)
             self.ground_stats = torch.zeros(10, device=config.device)
@@ -196,12 +199,12 @@ class TrainingUpdates:
 
     def _wm_step(self, state, tf, aux, target, previous_target, xi_n):
         if self.impulse:
-            next_state, logits, forces, ground = self.wm.step_full(
-                state, tf, target, previous_target, xi_n, aux, return_ground=True
+            next_state, logits, forces, ground, wall_prob = self.wm.step_full(
+                state, tf, target, previous_target, xi_n, aux, return_ground=True, return_wall=True
             )
-            return next_state, logits, forces, ground
+            return next_state, logits, forces, ground, wall_prob
         next_state, logits = self.wm.step(state, tf, target, previous_target, xi_n, self.dt, column_features=aux)
-        return next_state, logits, None, torch.sigmoid(logits)
+        return next_state, logits, None, torch.sigmoid(logits), None
 
     def _rollout_aux(self, state, ctx):
         if self.impulse:
@@ -227,7 +230,7 @@ class TrainingUpdates:
         preds, logits_list, ground_list, phi_list, force_list = [], [], [], [], []
         for step_idx in range(wm_cfg["window"]):
             tf, aux = self.mdp.wm_inputs(state, impulse=self.impulse)
-            state, logits, forces, ground = self._wm_step(
+            state, logits, forces, ground, _ = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(a[:, step_idx]),
                 self.mdp.joint_target(a_prev[:, step_idx]),
@@ -381,7 +384,7 @@ class TrainingUpdates:
         """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
         s_list, tf_list, fp_list, hb_list = [], [], [], []
         c_list, g_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], [], []
-        turn_list, rot_list, force_list, unsupported_list = [], [], [], []
+        turn_list, rot_list, force_list, wall_list, unsupported_list = [], [], [], [], []
         sym_obs, sym_extra = [], []
         for step in range(self.imag_unroll):
             if sym_indices is not None:
@@ -392,7 +395,7 @@ class TrainingUpdates:
             cs_list.append(cmd)
             action_isaac = self.pi(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
-            state, logits, forces, ground = self._wm_step(
+            state, logits, forces, ground, wall_prob = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(action_mj),
                 self.mdp.joint_target(a_prev),
@@ -405,6 +408,8 @@ class TrainingUpdates:
                 rot_list.append(ctx["rot"])
             if self.collect_plank_forces:
                 force_list.append(forces)
+            if self.collect_wall_prob:
+                wall_list.append(wall_prob)
             if self.mdp.cfg.w_turn_progress:
                 # Pair the resulting foot poses with the command that produced this action.
                 turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd))
@@ -453,6 +458,7 @@ class TrainingUpdates:
             torch.stack(turn_list) if turn_list else None,
             torch.stack(rot_list) if rot_list else None,
             torch.stack(force_list) if force_list else None,
+            torch.stack(wall_list) if wall_list else None,
             torch.stack(unsupported_list) if unsupported_list else None,
             (torch.cat(sym_obs), torch.cat(sym_extra)) if sym_obs else None,
         )
@@ -515,7 +521,7 @@ class TrainingUpdates:
         s_chunks = [[] for _ in range(6)]
         tf_chunks, fp_chunks, hb_chunks = [], [], []
         c_chunks, g_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], [], []
-        turn_chunks, rot_chunks, force_chunks, unsupported_chunks = [], [], [], []
+        turn_chunks, rot_chunks, force_chunks, wall_chunks, unsupported_chunks = [], [], [], [], []
         self.timer.record("pi_setup")
 
         n_chunks = horizon // self.imag_unroll
@@ -549,6 +555,7 @@ class TrainingUpdates:
                 turn_st,
                 rot_st,
                 force_st,
+                wall_st,
                 unsupported_st,
                 sym_st,
             ) = self.imagine_chunk(
@@ -575,6 +582,8 @@ class TrainingUpdates:
                 unsupported_chunks.append(unsupported_st)
             if force_st is not None:
                 force_chunks.append(force_st)
+            if wall_st is not None:
+                wall_chunks.append(wall_st)
             if turn_st is not None:
                 turn_chunks.append(turn_st)
         self.timer.record("pi_rollout")
@@ -611,6 +620,8 @@ class TrainingUpdates:
             ctx_all["rot"] = torch.cat(rot_chunks).flatten(0, 1)
             if force_chunks:
                 ctx_all["foot_forces"] = torch.cat(force_chunks).flatten(0, 1)
+            if wall_chunks:
+                ctx_all["wall_prob"] = torch.cat(wall_chunks).flatten(0, 1)
             terrain_r, terrain_gate, _, _ = self.mdp.plank_rewards.compute(
                 self.mdp, s_all, ctx_all, g_h.flatten(0, 1), previous, pre_vz, cmd_all, start["recovery"], self.dt
             )

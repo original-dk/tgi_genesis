@@ -26,6 +26,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
         cfg.world_model.update(use_foot_column_contact=True, wm_gate=0.0)
         cfg.reward["land"].pop("impact")
         cfg.reward["cross"].pop("motion")
+        cfg.reward["cross"]["swing"]["weights"]["wall_contact"] = 0.0
     cfg.device = "cpu"
     cfg.num_threads = 2
     cfg.log_dir = str(tmp_path / "genesis_run")

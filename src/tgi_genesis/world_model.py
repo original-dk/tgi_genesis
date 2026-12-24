@@ -281,7 +281,8 @@ class ImpulseWorldModel(_WorldModelBase):
         geo: dict[str, torch.Tensor],
         *,
         return_ground: bool = False,
-    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_wall: bool = False,
+    ) -> tuple[torch.Tensor | tuple[torch.Tensor, ...], ...]:
         """Returns (next_state, foot_contact_logits, world_contact_forces, load_probabilities).
 
         ``foot_contact_logits`` models total 3D foot contact (ground support OR wall impact) for WM BCE
@@ -317,6 +318,7 @@ class ImpulseWorldModel(_WorldModelBase):
         moments_local = lam.unsqueeze(-1) * self.moment_arm * torch.tanh(yc[..., 4:7])
         moments_w = (geo["foot_R"] @ moments_local.unsqueeze(-1)).squeeze(-1)
         p_load = p_ground
+        wall_prob = torch.zeros_like(p_ground)
         if self.column_dim:
             wall_prob, wall_force = self._wall_force(raw[..., self.base_out:], geo)
             p_load = p_ground + (1 - p_ground) * wall_prob
@@ -348,4 +350,7 @@ class ImpulseWorldModel(_WorldModelBase):
 
         p_clamped = p_load.clamp(1e-5, 1.0 - 1e-5)
         contact_logits = torch.log(p_clamped) - torch.log1p(-p_clamped)
-        return next_state, contact_logits, forces_w, (p_ground if return_ground else p_load)
+        p_out = p_ground if return_ground else p_load
+        if return_wall:
+            return next_state, contact_logits, forces_w, p_out, wall_prob
+        return next_state, contact_logits, forces_w, p_out
