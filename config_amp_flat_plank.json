@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.41-split-ground-contact_pure_gait",
+  "log_dir": "runs/v0.5.4.43-corridor42-smooth-foothold_pure_gait",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
