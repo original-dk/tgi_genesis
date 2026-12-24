@@ -302,7 +302,7 @@ def test_foothold_uses_plank_top_prob_and_wm_supervision():
 
     mdp = make_mdp(False)
     pr = mdp.plank_rewards
-    assert pr.requires_plank_top and pr.weights["foothold"] == -1.5
+    assert pr.requires_plank_top and pr.weights["foothold"] == -3.0
 
     # Frame 0: flat (plank_top_prob=0); Frame 1: plank-top contact even when land==0 and cmd==0.
     state, ctx, _, command = trajectory(mdp, [0.0, 0.0])
@@ -317,12 +317,12 @@ def test_foothold_uses_plank_top_prob_and_wm_supervision():
     assert metrics["raw/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
     assert metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
     assert metrics["raw/foothold"][1].item() == pytest.approx(0.75)
-    assert metrics["reward/foothold"][1].item() == pytest.approx(-1.5 * pr.land_scale * 0.75)
+    assert metrics["reward/foothold"][1].item() == pytest.approx(-3.0 * pr.land_scale * 0.75)
     g_top, g_ground = torch.autograd.grad(
         metrics["reward/foothold"].sum(), (p_top, p_ground), allow_unused=True
     )
     assert g_ground is None
-    assert g_top is not None and g_top[1, 0].item() == pytest.approx(-1.5 * pr.land_scale)
+    assert g_top is not None and g_top[1, 0].item() == pytest.approx(-3.0 * pr.land_scale)
 
     ctx_missing = {k: v for k, v in ctx.items() if k != "plank_top_prob"}
     with pytest.raises(ValueError, match="plank_top_prob"):
@@ -442,7 +442,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.46-plank-top-contact"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.47-plank-top-w3"
     assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -460,7 +460,7 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -10.0
     assert cfg.reward["cross"]["swing"]["weights"]["wall_contact"] == -1.0
-    assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -1.5
+    assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -3.0
     assert cfg.reward["land"]["placement"]["weights"]["edge"] == -1.5
     assert cfg.reward["gates"]["recovery_seconds"] == 0.3
     assert cfg.reward["gates"]["transfer_mode"] == "track_lin_xy"
@@ -469,7 +469,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.46-plank-top-contact_pure_gait"
+    assert Path(flat.log_dir).name == "v0.5.4.47-plank-top-w3_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )

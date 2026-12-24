@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.46-plank-top-contact",
+  "log_dir": "runs/v0.5.4.47-plank-top-w3",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -262,7 +262,7 @@
       "placement": {
         "enabled": true,
         "weights": {
-          "foothold": -1.5,
+          "foothold": -3.0,
           "edge": -1.5
         }
       },
