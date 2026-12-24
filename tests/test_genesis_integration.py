@@ -27,6 +27,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
         cfg.reward["land"].pop("impact")
         cfg.reward["cross"].pop("motion")
         cfg.reward["cross"]["swing"]["weights"]["wall_contact"] = 0.0
+        cfg.reward["land"]["placement"]["weights"]["foothold"] = 0.0
     cfg.device = "cpu"
     cfg.num_threads = 2
     cfg.log_dir = str(tmp_path / "genesis_run")
@@ -66,7 +67,12 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
             assert trainer.sim.terrain_grid.phys_res == 0.02 and trainer.sim.sgs is not None
         if impulse:
             assert trainer.mdp.columns is not None and trainer.updates.collect_plank_forces
-            assert trainer.world_model.column_dim == 128 and trainer.world_model.wall_dim == 8
+            assert trainer.updates.collect_plank_top
+            assert (
+                trainer.world_model.column_dim == 128
+                and trainer.world_model.wall_dim == 8
+                and trainer.world_model.top_dim == 2
+            )
         else:
             assert trainer.mdp.columns is not None and trainer.world_model.column_dim == 130
         assert (trainer.sim.state()[0][:, :2] - trainer.sim.env_origins[:, :2]).abs().max() <= 0.501
@@ -114,7 +120,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
         assert trainer.updates.nonfinite_pi == 0
         assert 0.0 <= trainer.updates.last_event_share <= 1.0
         data = trainer.buffer.data
-        assert "g1" in data
+        assert "g1" in data and "plank_top" in data
         assert not data["amp_ok"][data["plank"]].any()
         assert (data["cmd"][..., 0][data["plank"]].abs() <= cfg.terrain["plank_vx"] + 1e-6).all()
         saved = tmp_path / "genesis_run" / "last.pt"

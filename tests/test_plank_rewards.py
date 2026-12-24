@@ -84,6 +84,8 @@ def trajectory(mdp, positions):
         ctx["foot_forces"] = torch.zeros_like(foot)
     if mdp.plank_rewards.requires_wall_prob:
         ctx["wall_prob"] = torch.zeros_like(foot[..., 0])
+    if mdp.plank_rewards.requires_plank_top:
+        ctx["plank_top_prob"] = torch.zeros_like(foot[..., 0])
     contact = torch.zeros(n, 2)
     command = torch.tensor([[0.6, 0.0, 0.0]]).expand(n, 3)
     return state, ctx, contact, command
@@ -240,6 +242,7 @@ def test_swing_clearance_zero_when_above_envelope_or_stance():
         ctx["fp"][2, 0, 2] = 0.02
     # Stance foot (contact=1) does not receive swing_clearance penalty.
     c[2, 0] = 1.0
+    ctx["plank_top_prob"][2, 0] = 0.8
     reward, _, _, metrics = mdp.plank_rewards.compute(
         mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
     )
@@ -291,70 +294,83 @@ def test_adapter_speed_envelope_and_amp_transfer():
     torch.testing.assert_close(cmd_state[:, 0], torch.tensor([1.6, 1.8]))
 
 
-def test_foothold_span_punishes_rim_equally_and_is_zero_on_flat_and_plateau():
+def test_foothold_uses_plank_top_prob_and_wm_supervision():
+    from tgi_genesis.foot_columns import FootColumnField
+    from tgi_genesis.g1 import CONTACT_BODIES, XI_NORM_DIM
+    from tgi_genesis.heightmap import HeightMap
+    from tgi_genesis.world_model import ImpulseWorldModel
+
     mdp = make_mdp(False)
-    # Board center at x=1.60 (h=0.06, width=0.04 -> 1.58..1.62); sole spans [-0.10, +0.10].
-    # x=0.0: flat; x=1.49: toe 1 row on rim (center on flat); x=1.60: dead center on board.
-    state, ctx, c, command = trajectory(mdp, [0.0, 1.49, 1.60])
-    c[:, 0] = 1.0
-    reward, _, _, metrics = mdp.plank_rewards.compute(
-        mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
+    pr = mdp.plank_rewards
+    assert pr.requires_plank_top and pr.weights["foothold"] == -1.5
+
+    # Frame 0: flat (plank_top_prob=0); Frame 1: plank-top contact even when land==0 and cmd==0.
+    state, ctx, _, command = trajectory(mdp, [0.0, 0.0])
+    command = command.clone()
+    command[1, :] = 0.0
+    p_ground = torch.tensor([[1.0, 1.0], [0.9, 0.0]], requires_grad=True)
+    p_top = torch.tensor([[0.0, 0.0], [0.75, 0.0]], requires_grad=True)
+    ctx["plank_top_prob"] = p_top
+    _, _, _, metrics = pr.compute(
+        mdp, state, ctx, p_ground, p_ground.detach(), torch.zeros_like(p_ground), command, torch.zeros(1, 2), 0.02
     )
     assert metrics["raw/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
     assert metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
-    # 1-row rim step receives full span penalty matching dead-center step (no 9x dilution).
-    torch.testing.assert_close(metrics["raw/foothold"][1], metrics["raw/foothold"][2], atol=1e-4, rtol=1e-4)
-    assert metrics["raw/foothold"][1].item() > 0.9
-    assert metrics["reward/foothold"][1].item() < -0.5
-    reward.sum().backward()
-    assert ctx["fp"].grad[1, 0, 0] != 0.0
+    assert metrics["raw/foothold"][1].item() == pytest.approx(0.75)
+    assert metrics["reward/foothold"][1].item() == pytest.approx(-1.5 * pr.land_scale * 0.75)
+    g_top, g_ground = torch.autograd.grad(
+        metrics["reward/foothold"].sum(), (p_top, p_ground), allow_unused=True
+    )
+    assert g_ground is None
+    assert g_top is not None and g_top[1, 0].item() == pytest.approx(-1.5 * pr.land_scale)
 
-    # Uniform wide raised plateau (z=0.15 everywhere): span == 0 -> strictly zero foothold penalty.
-    from tgi_genesis.heightmap import HeightMap
+    ctx_missing = {k: v for k, v in ctx.items() if k != "plank_top_prob"}
+    with pytest.raises(ValueError, match="plank_top_prob"):
+        pr.compute(
+            mdp, state, ctx_missing, p_ground.detach(), p_ground.detach(), torch.zeros_like(p_ground), command, torch.zeros(1, 2), 0.02
+        )
 
-    hm = HeightMap(torch.full((64, 64), 0.15), (-1.0, -1.0), 0.04)
+    # Verify ImpulseWorldModel produces p_plank_top == 0 on flat ground, > 0 on plank top, <= p_ground,
+    # and smooth Z+XY escape gradients through 3D top_phi.
+    h = torch.zeros(101, 51)
+    h[65, :] = 0.08  # x in [1.58, 1.62], h=0.08 m
+    hm = HeightMap(h, (-1.0, -1.0), 0.04)
     hm.build_edge_field()
-    cfg = load_config(ROOT / "config_amp_plank.json")
-    kin = G1Kinematics(mujoco.MjModel.from_xml_path(G1_MJCF_PATH), G1_JOINT_NAMES, "cpu")
-    plateau_mdp = MDP(
-        kin,
-        TerrainFeatures(hm, "cpu"),
-        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
-        G1_JOINT_NAMES,
-        *kin.soft_joint_limits(0.9),
-        torch.full((NUM_JOINTS,), ACTION_SCALE),
-        RewardConfig(**cfg.reward),
+    col = FootColumnField(hm, mdp.terrain.foot_grid)
+    wm = ImpulseWorldModel(mdp.terrain.wm_dim, [32], mdp.kin.joint_mask(CONTACT_BODIES), column_dim=col.feature_dim)
+    with torch.no_grad():
+        wm.network[-1].bias.zero_()
+        wm.network[-1].bias[70] = 3.0  # high ground support
+        wm.network[-1].bias[-2:] = 2.0  # high plank-top logit
+    st = (
+        torch.tensor([[1.47, 0.0, 0.86]]),
+        torch.eye(3)[None],
+        torch.zeros(1, 3),
+        torch.zeros(1, 3),
+        mdp.default_q[None],
+        torch.zeros(1, NUM_JOINTS),
     )
-    st, cx, ct, cmd = trajectory(plateau_mdp, [0.0])
-    ct[:, 0] = 1.0
-    _, _, _, p_metrics = plateau_mdp.plank_rewards.compute(
-        plateau_mdp, st, cx, ct, ct, torch.zeros_like(ct), cmd, torch.zeros(1, 2), 0.02
+    fp, body_rot, _ = mdp.kin.forward_poses(st[0], st[1], st[4])
+    foot_rot = body_rot[:, 1:3]
+    # Foot 0 approaching 1 cm before & 1 cm above plank top (toe at 1.57, z=0.09); Foot 1 on flat ground.
+    fp = fp.clone().detach()
+    fp[0, 0] = torch.tensor([1.47, 0.0, 0.09])
+    fp[0, 1] = torch.tensor([0.0, -0.1, 0.0])
+    fp.requires_grad_()
+    geo = col.geometry(fp, foot_rot)
+    geo["ax"], geo["org"] = mdp.kin.joint_frames(st[0], st[1], st[4])
+    tf = mdp.terrain.wm_features(st[0], st[1], fp, foot_rot)[0]
+    tgt = mdp.default_q[None]
+    xi_n = torch.zeros(1, XI_NORM_DIM)
+    _, _, _, p_g, _, p_plank_top = wm.step_full(
+        st, tf, tgt, tgt, xi_n, geo, return_ground=True, return_wall=True, return_plank_top=True
     )
-    assert p_metrics["raw/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
-    assert p_metrics["reward/foothold"][0].item() == pytest.approx(0.0, abs=1e-6)
-
-    # Negative step / drop-off (z=0 -> z=-0.15): land gate is 0, yet ungated foothold(span) still fires.
-    drop = torch.zeros((64, 64))
-    drop[32:, :] = -0.15
-    hm_drop = HeightMap(drop, (-1.28, -1.28), 0.04)
-    hm_drop.build_edge_field()
-    drop_mdp = MDP(
-        kin,
-        TerrainFeatures(hm_drop, "cpu"),
-        torch.tensor(default_joint_pos_list(G1_JOINT_NAMES)),
-        G1_JOINT_NAMES,
-        *kin.soft_joint_limits(0.9),
-        torch.full((NUM_JOINTS,), ACTION_SCALE),
-        RewardConfig(**cfg.reward),
-    )
-    st_d, cx_d, ct_d, cmd_d = trajectory(drop_mdp, [0.0])
-    ct_d[:, 0] = 1.0
-    _, _, _, d_metrics = drop_mdp.plank_rewards.compute(
-        drop_mdp, st_d, cx_d, ct_d, ct_d, torch.zeros_like(ct_d), cmd_d, torch.zeros(1, 2), 0.02
-    )
-    assert d_metrics["gate/land"][0].item() == 0.0
-    assert d_metrics["raw/foothold"][0].item() > 0.9
-    assert d_metrics["reward/foothold"][0].item() < -1.0 * drop_mdp.plank_rewards.land_scale
+    assert p_plank_top[0, 1].item() == pytest.approx(0.0, abs=1e-7)
+    assert 0.0 < p_plank_top[0, 0].item() <= p_g[0, 0].item() + 1e-6
+    (-p_plank_top[0, 0]).backward()
+    # Minimizing p_plank_top pushes foot 0 away from plank (-X) and UP (+Z).
+    assert fp.grad[0, 0, 0].item() < 0.0
+    assert fp.grad[0, 0, 2].item() > 0.0
 
 
 def test_gait_flight_penalizes_double_flight_up_to_2mps_and_is_zero_on_single_support():
@@ -426,7 +442,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.45-wall-contact-penalty"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.46-plank-top-contact"
     assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -444,7 +460,7 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -10.0
     assert cfg.reward["cross"]["swing"]["weights"]["wall_contact"] == -1.0
-    assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -3.0
+    assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -1.5
     assert cfg.reward["land"]["placement"]["weights"]["edge"] == -1.5
     assert cfg.reward["gates"]["recovery_seconds"] == 0.3
     assert cfg.reward["gates"]["transfer_mode"] == "track_lin_xy"
@@ -453,7 +469,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.45-wall-contact-penalty_pure_gait"
+    assert Path(flat.log_dir).name == "v0.5.4.46-plank-top-contact_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )
@@ -712,15 +728,14 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     grad_no_g = tr_obj.world_model.network[-1].bias.grad[70].item()
     tr_obj.world_model.zero_grad()
     loss_with_g, _, _, _, ground_stats, _ = tr_obj.updates.compute_wm_loss(
-        s_w, a_w, a_w, xi_w, s_w, c1_w, m_w, f1_w, g1_w
+        s_w, a_w, a_w, xi_w, s_w, c1_w, m_w, f1_w, g1_w, torch.tensor([[[0.0, 0.0]]])
     )
     loss_with_g.backward()
     grad_with_g = tr_obj.world_model.network[-1].bias.grad[70].item()
     assert loss_with_g.item() > loss_no_g.item() + 0.1
     assert grad_with_g > grad_no_g + 0.01  # gradient descent reduces foot 0 ground logit toward 0
 
-    # 3c. Verify all WM ground-contact monitors (including wall count, first-step conflict, unified contact_acc)
-    #     and 2 sim monitors report expected values.
+    # 3c. Verify all WM ground-contact + plank_top monitors and 2 sim monitors report expected values.
     tr_obj.updates.ground_stats.zero_()
     tr_obj.updates.ground_stats.add_(ground_stats)
     rep = tr_obj.updates.report_ground_contact()
@@ -731,6 +746,36 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     assert rep["wm_wall_only_count"] == 1
     assert rep["wm_ground_gate_conflict"] == 0.0  # foot 1 is on floor (phi <= 0.04)
     assert rep["wm_ground_gate_conflict_first"] == 0.0
+    assert rep["wm_plank_top_pos_count"] == 0
+    assert 0.0 <= rep["wm_plank_top_acc"] <= 1.0
+
+    # Verify plank_top supervision updates top head bias without perturbing p_ground bias, and reports recall/conflict.
+    s_top = flatten_state(
+        (
+            torch.tensor([[1.60, 0.0, 0.84]]),
+            torch.eye(3).unsqueeze(0),
+            torch.zeros(1, 3),
+            torch.zeros(1, 3),
+            mdp.default_q.unsqueeze(0),
+            torch.zeros(1, NUM_JOINTS),
+        )
+    )[:, None]
+    with torch.no_grad():
+        tr_obj.world_model.network[-1].bias.zero_()
+        tr_obj.world_model.network[-1].bias[70] = 3.0
+        tr_obj.world_model.network[-1].bias[-2:] = -2.0
+    tr_obj.world_model.zero_grad()
+    loss_top, _, _, _, top_stats, _ = tr_obj.updates.compute_wm_loss(
+        s_top, a_w, a_w, xi_w, s_top, torch.ones(1, 1, 2), m_w, f1_w, torch.ones(1, 1, 2), torch.tensor([[[1.0, 0.0]]])
+    )
+    loss_top.backward()
+    # Positive plank_top=1 pushes top logit up (negative gradient on bias[-2]).
+    assert tr_obj.world_model.network[-1].bias.grad[-2].item() < -0.05
+    tr_obj.updates.ground_stats.add_(top_stats)
+    rep_top = tr_obj.updates.report_ground_contact()
+    assert rep_top["wm_plank_top_pos_count"] == 1
+    assert rep_top["wm_plank_top_bce"] > 0.1
+    assert 0.0 <= rep_top["wm_plank_top_gate_conflict_first"] <= 1.0
 
     # Raised state (z=1.10 -> phi > GATE_EPS=0.04) labeled g1=1 must trigger both full and first-step conflict == 1.0.
     s_air = s_w.clone()

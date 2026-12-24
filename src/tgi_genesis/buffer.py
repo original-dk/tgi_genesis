@@ -37,6 +37,7 @@ class ReplayBuffer:
             self.fields["f1"] = ((NUM_FEET, 3), torch.float32)
         if foot_forces or terrain:
             self.fields["g1"] = (NUM_FEET, torch.float32)
+            self.fields["plank_top"] = (NUM_FEET, torch.float32)
         if terrain:
             self.fields.update(
                 plank=((), torch.bool),
@@ -61,6 +62,8 @@ class ReplayBuffer:
                 self.data[name][self.ptr] = transition["c1"]
             elif name == "g0" and "g0" not in transition:
                 self.data[name][self.ptr] = transition["c0"]
+            elif name == "plank_top" and "plank_top" not in transition:
+                self.data[name][self.ptr].zero_()
             else:
                 self.data[name][self.ptr] = transition[name]
         self.row_stamp[self.ptr] = self.num_added
@@ -87,6 +90,8 @@ class ReplayBuffer:
                 keys += ("f1",)
             if "g1" in self.fields:
                 keys += ("g1",)
+            if "plank_top" in self.fields:
+                keys += ("plank_top",)
         max_start = self.size - window_length + 1
         lo = max(0, self.size - recent) if recent is not None else 0
         lo = min(lo, max_start - 1)

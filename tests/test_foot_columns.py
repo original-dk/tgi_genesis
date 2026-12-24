@@ -86,7 +86,7 @@ def test_plane_columns_match_flat_region_and_extend_beyond_grid():
     ref_grad, = torch.autograd.grad(expected["column_d"].sum(), center)
     for offset in (0.0, 40.0):
         actual = plane.geometry(center + torch.tensor([offset, 0.0, 0.0]), rotation)
-        for key in ("phi", "column_d", "column_n", "wall_phi", "wall_n"):
+        for key in ("phi", "column_d", "column_n", "wall_phi", "wall_n", "top_phi", "top_present"):
             torch.testing.assert_close(actual[key], expected[key])
         grad, = torch.autograd.grad(actual["column_d"].sum(), center)
         assert not grad[:, :2].any()
@@ -160,17 +160,80 @@ def test_impulse_checkpoint_expands_wall_wrench_and_preserves_old_rows():
         source.network[-1].bias.normal_(std=0.01)
     wm = ImpulseWorldModel(dim, [16], mask, column_dim=field.feature_dim)
     assert wm.load_compatible_state_dict(source.state_dict())
-    assert wm.input_dim == 333 and wm.network[-1].out_features == 2542
+    assert wm.input_dim == 333 and wm.network[-1].out_features == 2544
     assert not wm.network[0].weight[:, source.input_dim:].any()
     torch.testing.assert_close(wm.network[0].weight[:, :source.input_dim], source.network[0].weight)
-    torch.testing.assert_close(wm.network[-1].weight[:-8], source.network[-1].weight)
-    torch.testing.assert_close(wm.network[-1].bias[:-8], source.network[-1].bias)
-    assert not wm.network[-1].weight[-8:].any()
-    torch.testing.assert_close(wm.network[-1].bias[-8:], torch.tensor([-4.0, 0, 0, 0] * 2))
+    torch.testing.assert_close(wm.network[-1].weight[:-10], source.network[-1].weight)
+    torch.testing.assert_close(wm.network[-1].bias[:-10], source.network[-1].bias)
+    assert not wm.network[-1].weight[-10:].any()
+    torch.testing.assert_close(wm.network[-1].bias[-10:-2], torch.tensor([-4.0, 0, 0, 0] * 2))
+    torch.testing.assert_close(wm.network[-1].bias[-2:], torch.tensor([-2.0, -2.0]))
     assert not wm.load_compatible_state_dict(wm.state_dict())
+
+    # Expanding a v40/v45 column+wall checkpoint (2542 outputs -> 2544) preserves all 2542 rows.
+    v45_sd = dict(wm.state_dict())
+    last_w = f"network.{len(wm.network) - 1}.weight"
+    last_b = f"network.{len(wm.network) - 1}.bias"
+    v45_sd[last_w] = v45_sd[last_w][:-2].clone()
+    v45_sd[last_b] = v45_sd[last_b][:-2].clone()
+    wm_from_v45 = ImpulseWorldModel(dim, [16], mask, column_dim=field.feature_dim)
+    assert wm_from_v45.load_compatible_state_dict(v45_sd) is True
+    torch.testing.assert_close(wm_from_v45.network[-1].weight[:-2], v45_sd[last_w])
+    torch.testing.assert_close(wm_from_v45.network[-1].bias[:-2], v45_sd[last_b])
+    assert not wm_from_v45.network[-1].weight[-2:].any()
+    torch.testing.assert_close(wm_from_v45.network[-1].bias[-2:], torch.tensor([-2.0, -2.0]))
+
     center = torch.tensor([[[-0.13, 0., 0.002], [-0.5, 0., 0.002]]], requires_grad=True)
     geo = field.geometry(center, torch.eye(3).expand(1, 2, 3, 3))
-    _, force = wm._wall_force(wm.network[-1].bias[None, -8:], geo)
+    _, force = wm._wall_force(wm.network[-1].bias[None, -10:-2], geo)
     assert force[0, 0, 0] < 0 and not force[0, 1].any()
     force.sum().backward()
     assert center.grad[0, 0, 0] != 0 and torch.isfinite(center.grad).all()
+
+
+def test_3d_plank_top_distance_and_escape_gradients():
+    field, _ = make_field(axis=0)  # 4 cm plank at x in [-0.02, +0.02], h = 0.10 m
+    rot = torch.eye(3)
+
+    # 1. Foot directly on plank top (x=0, z=0.10): phi_top == 0, pure +Z escape normal, zero roll/pitch bias.
+    c_on = torch.tensor([0.0, 0.0, 0.10], requires_grad=True)
+    geo_on = field.geometry(c_on, rot)
+    assert geo_on["top_present"].item() is True
+    assert geo_on["top_phi"].item() == pytest.approx(0.0, abs=1e-6)
+    geo_on["top_phi"].backward()
+    torch.testing.assert_close(c_on.grad, torch.tensor([0.0, 0.0, 1.0]), atol=1e-5, rtol=1e-5)
+
+    # 2. Foot 1 cm outside plank edge and 2 cm above top (toe at -0.03, plank edge at -0.02, z=0.12):
+    #    3D distance = sqrt(0.01^2 + 0.02^2), gradient pushes both away (-X) and UP (+Z).
+    c_above = torch.tensor([-0.13, 0.0, 0.12], requires_grad=True)
+    geo_above = field.geometry(c_above, rot)
+    assert geo_above["top_present"].item() is True
+    expected_d = math.hypot(0.01, 0.02)
+    assert geo_above["top_phi"].item() == pytest.approx(expected_d, abs=1e-5)
+    geo_above["top_phi"].backward()
+    torch.testing.assert_close(
+        c_above.grad, torch.tensor([-0.01 / expected_d, 0.0, 0.02 / expected_d]), atol=1e-5, rtol=1e-5
+    )
+
+    # 3. Foot 1 cm outside plank edge and 4 cm BELOW top (z=0.06, h=0.10):
+    #    3D distance = sqrt(0.01^2 + 0.04^2), gradient pushes away (-X) with nz == 0 (never downward!).
+    c_below = torch.tensor([-0.13, 0.0, 0.06], requires_grad=True)
+    geo_below = field.geometry(c_below, rot)
+    expected_b = math.hypot(0.01, 0.04)
+    assert geo_below["top_present"].item() is True
+    assert geo_below["top_phi"].item() == pytest.approx(expected_b, abs=1e-5)
+    geo_below["top_phi"].backward()
+    assert c_below.grad[0].item() < -0.2
+    assert c_below.grad[2].item() == pytest.approx(0.0, abs=1e-6)
+
+    # 4. Foot deeply penetrating plank base at floor level (x=0, z=0.00 vs h=0.10):
+    #    vertical cells directly overhead are excluded (dz < -STEP), distance stays >= 0.10 m (gate closed).
+    c_deep = torch.tensor([0.0, 0.0, 0.00])
+    geo_deep = field.geometry(c_deep, rot)
+    assert geo_deep["top_phi"].item() >= 0.099
+
+    # 5. Far flat region (x=-0.70, z=0.00): top_present is False, top_phi == RANGE.
+    c_flat = torch.tensor([-0.70, 0.0, 0.00])
+    geo_flat = field.geometry(c_flat, rot)
+    assert geo_flat["top_present"].item() is False
+    assert geo_flat["top_phi"].item() == pytest.approx(field.RANGE)

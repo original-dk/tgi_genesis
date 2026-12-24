@@ -111,9 +111,12 @@ class TrainingUpdates:
         self.collect_wall_prob = mdp.plank_rewards is not None and mdp.plank_rewards.requires_wall_prob
         if self.collect_wall_prob and not self.impulse:
             raise ValueError("Enabled cross.swing.wall_contact requires world_model.type='impulse'")
+        self.collect_plank_top = mdp.plank_rewards is not None and mdp.plank_rewards.requires_plank_top
+        if self.collect_plank_top and not self.impulse:
+            raise ValueError("Enabled land.placement.foothold requires world_model.type='impulse'")
         if self.impulse:
             self.force_stats = torch.zeros(4, device=config.device)
-            self.ground_stats = torch.zeros(10, device=config.device)
+            self.ground_stats = torch.zeros(19, device=config.device)
         self.pi = policy
         self.pi_ema = policy_ema
         self.critic = critic
@@ -185,9 +188,18 @@ class TrainingUpdates:
             first_conflict_sum,
             first_gpos_cnt,
             contact_acc_sum,
+            top_bce_sum,
+            top_mask_sum,
+            top_acc_sum,
+            top_tp,
+            top_pred_pos,
+            top_true_pos,
+            top_conflict_sum,
+            top_first_conflict_sum,
+            top_first_true_pos,
         ) = self.ground_stats.tolist()
         self.ground_stats.zero_()
-        return {
+        out: dict[str, float | int] = {
             "wm_contact_acc": contact_acc_sum / max(mask_sum, 1.0),
             "wm_ground_acc": acc_sum / max(mask_sum, 1.0),
             "wm_ground_bce": bce_sum / max(mask_sum, 1.0),
@@ -196,15 +208,36 @@ class TrainingUpdates:
             "wm_ground_gate_conflict": conflict_sum / max(gpos_cnt, 1.0),
             "wm_ground_gate_conflict_first": first_conflict_sum / max(first_gpos_cnt, 1.0),
         }
+        if top_mask_sum > 0.0:
+            out.update(
+                {
+                    "wm_plank_top_bce": top_bce_sum / max(top_mask_sum, 1.0),
+                    "wm_plank_top_acc": top_acc_sum / max(top_mask_sum, 1.0),
+                    "wm_plank_top_precision": top_tp / max(top_pred_pos, 1.0),
+                    "wm_plank_top_recall": top_tp / max(top_true_pos, 1.0),
+                    "wm_plank_top_pos_count": int(round(top_true_pos)),
+                    "wm_plank_top_gate_conflict": top_conflict_sum / max(top_true_pos, 1.0),
+                    "wm_plank_top_gate_conflict_first": top_first_conflict_sum / max(top_first_true_pos, 1.0),
+                }
+            )
+        return out
 
     def _wm_step(self, state, tf, aux, target, previous_target, xi_n):
         if self.impulse:
-            next_state, logits, forces, ground, wall_prob = self.wm.step_full(
-                state, tf, target, previous_target, xi_n, aux, return_ground=True, return_wall=True
+            next_state, logits, forces, ground, wall_prob, plank_top_prob = self.wm.step_full(
+                state,
+                tf,
+                target,
+                previous_target,
+                xi_n,
+                aux,
+                return_ground=True,
+                return_wall=True,
+                return_plank_top=True,
             )
-            return next_state, logits, forces, ground, wall_prob
+            return next_state, logits, forces, ground, wall_prob, plank_top_prob
         next_state, logits = self.wm.step(state, tf, target, previous_target, xi_n, self.dt, column_features=aux)
-        return next_state, logits, None, torch.sigmoid(logits), None
+        return next_state, logits, None, torch.sigmoid(logits), None, None
 
     def _rollout_aux(self, state, ctx):
         if self.impulse:
@@ -224,13 +257,15 @@ class TrainingUpdates:
         mask: torch.Tensor,
         f1: torch.Tensor | None = None,
         g1: torch.Tensor | None = None,
+        plank_top: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         wm_cfg = self.config.world_model
         state = unflatten_state(s[:, 0])
         preds, logits_list, ground_list, phi_list, force_list = [], [], [], [], []
+        top_list, top_phi_list, top_present_list = [], [], []
         for step_idx in range(wm_cfg["window"]):
             tf, aux = self.mdp.wm_inputs(state, impulse=self.impulse)
-            state, logits, forces, ground, _ = self._wm_step(
+            state, logits, forces, ground, _, top_prob = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(a[:, step_idx]),
                 self.mdp.joint_target(a_prev[:, step_idx]),
@@ -240,6 +275,10 @@ class TrainingUpdates:
                 force_list.append(forces)
             if self.impulse:
                 phi_list.append(aux["phi"])
+                if self.wm.top_dim:
+                    top_list.append(top_prob)
+                    top_phi_list.append(aux["top_phi"])
+                    top_present_list.append(aux["top_present"])
             preds.append(state)
             logits_list.append(logits)
             ground_list.append(ground)
@@ -258,6 +297,13 @@ class TrainingUpdates:
             g_logits = torch.log(g_all) - torch.log1p(-g_all)
             bce_ground = nn.functional.binary_cross_entropy_with_logits(g_logits, g1, reduction="none").mean(-1)
             bce = 0.5 * (bce + bce_ground)
+            bce_top = None
+            if plank_top is not None and self.wm.top_dim:
+                top_raw = torch.stack(top_list, dim=1)
+                top_all = top_raw.clamp(1e-5, 1.0 - 1e-5)
+                top_logits = torch.log(top_all) - torch.log1p(-top_all)
+                bce_top = nn.functional.binary_cross_entropy_with_logits(top_logits, plank_top, reduction="none").mean(-1)
+                bce = bce + 0.5 * bce_top
             with torch.no_grad():
                 g_det = g_raw.detach()
                 phi_all = torch.stack(phi_list, dim=1).detach()
@@ -267,6 +313,28 @@ class TrainingUpdates:
                 wall_only = (c1_pos & ~g1_pos).float() * mask_f
                 g_pos = g1_pos.float() * mask_f
                 gate_conflict = (phi_all > self.wm.GATE_EPS).float() * g_pos
+                zero = mask.new_zeros(())
+                if bce_top is not None:
+                    top_det = top_raw.detach()
+                    top_phi_all = torch.stack(top_phi_list, dim=1).detach()
+                    top_pres_all = torch.stack(top_present_list, dim=1)
+                    top_pred = top_det > 0.5
+                    top_pos_b = plank_top > 0.5
+                    top_pos = top_pos_b.float() * mask_f
+                    top_conflict = ((~top_pres_all) | (top_phi_all > self.wm.GATE_EPS)).float() * top_pos
+                    top_terms = (
+                        (bce_top.detach() * mask).sum(),
+                        mask.sum(),
+                        ((top_pred.float() == plank_top).float().mean(-1) * mask).sum(),
+                        ((top_pred & top_pos_b).float() * mask_f).sum(),
+                        (top_pred.float() * mask_f).sum(),
+                        top_pos.sum(),
+                        top_conflict.sum(),
+                        top_conflict[:, :1].sum(),
+                        top_pos[:, :1].sum(),
+                    )
+                else:
+                    top_terms = (zero,) * 9
                 ground_stats = torch.stack(
                     (
                         (((g_det > 0.5).float() == g1).float().mean(-1) * mask).sum(),
@@ -279,6 +347,7 @@ class TrainingUpdates:
                         gate_conflict[:, :1].sum(),
                         g_pos[:, :1].sum(),
                         (((logits_all.detach() > 0).float() == c1).float().mean(-1) * mask).sum(),
+                        *top_terms,
                     )
                 )
         batch_size = s1.shape[0]
@@ -321,6 +390,7 @@ class TrainingUpdates:
             windows["mask"],
             windows.get("f1"),
             windows.get("g1"),
+            windows.get("plank_top"),
         )
         if ground_stats is not None:
             self.ground_stats.add_(ground_stats)
@@ -384,7 +454,7 @@ class TrainingUpdates:
         """Run ``self.imag_unroll`` (4) fused imagined steps inside one compiled block (pose-only FK, zero RNG tick)."""
         s_list, tf_list, fp_list, hb_list = [], [], [], []
         c_list, g_list, a_list, ap_list, cs_list, cn_list = [], [], [], [], [], []
-        turn_list, rot_list, force_list, wall_list, unsupported_list = [], [], [], [], []
+        turn_list, rot_list, force_list, wall_list, top_list, unsupported_list = [], [], [], [], [], []
         sym_obs, sym_extra = [], []
         for step in range(self.imag_unroll):
             if sym_indices is not None:
@@ -395,7 +465,7 @@ class TrainingUpdates:
             cs_list.append(cmd)
             action_isaac = self.pi(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
-            state, logits, forces, ground, wall_prob = self._wm_step(
+            state, logits, forces, ground, wall_prob, top_prob = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(action_mj),
                 self.mdp.joint_target(a_prev),
@@ -410,6 +480,8 @@ class TrainingUpdates:
                 force_list.append(forces)
             if self.collect_wall_prob:
                 wall_list.append(wall_prob)
+            if self.collect_plank_top:
+                top_list.append(top_prob)
             if self.mdp.cfg.w_turn_progress:
                 # Pair the resulting foot poses with the command that produced this action.
                 turn_list.append(turn_frame(ctx["rot"], state[3][..., 2], cmd))
@@ -459,6 +531,7 @@ class TrainingUpdates:
             torch.stack(rot_list) if rot_list else None,
             torch.stack(force_list) if force_list else None,
             torch.stack(wall_list) if wall_list else None,
+            torch.stack(top_list) if top_list else None,
             torch.stack(unsupported_list) if unsupported_list else None,
             (torch.cat(sym_obs), torch.cat(sym_extra)) if sym_obs else None,
         )
@@ -521,7 +594,7 @@ class TrainingUpdates:
         s_chunks = [[] for _ in range(6)]
         tf_chunks, fp_chunks, hb_chunks = [], [], []
         c_chunks, g_chunks, a_chunks, ap_chunks, cs_chunks, cn_chunks = [], [], [], [], [], []
-        turn_chunks, rot_chunks, force_chunks, wall_chunks, unsupported_chunks = [], [], [], [], []
+        turn_chunks, rot_chunks, force_chunks, wall_chunks, top_chunks, unsupported_chunks = [], [], [], [], [], []
         self.timer.record("pi_setup")
 
         n_chunks = horizon // self.imag_unroll
@@ -556,6 +629,7 @@ class TrainingUpdates:
                 rot_st,
                 force_st,
                 wall_st,
+                top_st,
                 unsupported_st,
                 sym_st,
             ) = self.imagine_chunk(
@@ -584,6 +658,8 @@ class TrainingUpdates:
                 force_chunks.append(force_st)
             if wall_st is not None:
                 wall_chunks.append(wall_st)
+            if top_st is not None:
+                top_chunks.append(top_st)
             if turn_st is not None:
                 turn_chunks.append(turn_st)
         self.timer.record("pi_rollout")
@@ -622,6 +698,8 @@ class TrainingUpdates:
                 ctx_all["foot_forces"] = torch.cat(force_chunks).flatten(0, 1)
             if wall_chunks:
                 ctx_all["wall_prob"] = torch.cat(wall_chunks).flatten(0, 1)
+            if top_chunks:
+                ctx_all["plank_top_prob"] = torch.cat(top_chunks).flatten(0, 1)
             terrain_r, terrain_gate, _, _ = self.mdp.plank_rewards.compute(
                 self.mdp, s_all, ctx_all, g_h.flatten(0, 1), previous, pre_vz, cmd_all, start["recovery"], self.dt
             )

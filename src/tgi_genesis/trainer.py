@@ -302,6 +302,10 @@ class Trainer:
                     ctx1["foot_forces"] = transition["f1"]
                 if self.mdp.plank_rewards.requires_wall_prob:
                     ctx1["wall_prob"] = (c1_pos & ~g1_pos).float()
+                if self.mdp.plank_rewards.requires_plank_top:
+                    ctx1["plank_top_prob"] = (
+                        (plank_top > 0.5).float() if plank_top is not None else torch.zeros_like(g1)
+                    )
                 pre_vz = self.mdp.kin.foot_velocities(*s0)[..., 2]
                 terrain_r, terrain_gate, recovery, metrics = self.mdp.plank_rewards.compute(
                     self.mdp, s1, ctx1, g1, self.previous_ground, pre_vz,

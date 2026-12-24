@@ -613,6 +613,7 @@ def test_imag_stats_mask_excludes_cmd_fresh_and_prefix_windows(tmp_path):
     cfg.amp_prior["ramp_iters"] = 0
     cfg.reward["land"]["impact"]["enabled"] = False
     cfg.reward["cross"]["swing"]["weights"]["wall_contact"] = 0.0
+    cfg.reward["land"]["placement"]["weights"]["foothold"] = 0.0
     cfg.reward["w_turn_progress"] = 0.0
 
     class _FakeFlatPlankSim(FakeLocoSim):

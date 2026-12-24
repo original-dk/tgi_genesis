@@ -17,6 +17,7 @@ from .heightmap import HeightMap, TerrainFeatures
 class FootColumnField:
     RANGE = 0.12
     STEP = 0.03
+    TOP_Z = 0.025
 
     def __init__(self, hm: HeightMap, grid: torch.Tensor):
         self.hm = hm
@@ -103,11 +104,57 @@ class FootColumnField:
         phi = signed + ((contact - contact.detach()) * normal).sum(-1)
         return phi, normal, contact
 
+    def _plank_top(self, support, si, sj):
+        """Closest 3D point on an elevated plank top (h > TOP_Z), with non-downward escape gradient."""
+        hm = self.hm
+        with torch.no_grad():
+            ix = (si[..., None] + self.di).clamp(0, hm.nx - 1)
+            iy = (sj[..., None] + self.dj).clamp(0, hm.ny - 1)
+            h_cell = hm.h[ix, iy]
+            x, y, z = support.unbind(-1)
+            dx = x[..., None] - (hm.ox + ix * hm.res)
+            dy = y[..., None] - (hm.oy + iy * hm.res)
+            dz = z[..., None] - h_cell
+            half = hm.res * 0.5
+            sx = dx - dx.clamp(-half, half)
+            sy = dy - dy.clamp(-half, half)
+            horiz_sq = sx.square() + sy.square()
+            inside_top = (horiz_sq == 0) & (dz <= 0) & (dz >= -self.STEP)
+            # Exclude flat floor (h <= TOP_Z) and deep side-wall penetrations beneath a plank top.
+            valid = (h_cell > self.TOP_Z) & ((horiz_sq > 0) | (dz >= -self.STEP))
+            dist3 = torch.sqrt(horiz_sq + dz.square() + 1e-12)
+            signed = torch.where(inside_top, dz, dist3)
+            valid = valid & (signed < self.RANGE)
+            score_cells = signed.masked_fill(~valid, torch.inf)
+            pt_val, cell_idx = score_cells.min(-1)
+            best_val = pt_val.min(-1).values
+            present = best_val.isfinite()
+            sx_p = sx.gather(-1, cell_idx[..., None]).squeeze(-1)
+            sy_p = sy.gather(-1, cell_idx[..., None]).squeeze(-1)
+            dz_p = dz.gather(-1, cell_idx[..., None]).squeeze(-1)
+            in_p = inside_top.gather(-1, cell_idx[..., None]).squeeze(-1)
+            d_p = dist3.gather(-1, cell_idx[..., None]).squeeze(-1).clamp_min(1e-9)
+            # Exact 3D escape normal on/above top; clamp nz >= 0 below top so gradients never push downward.
+            nx = torch.where(in_p, torch.zeros_like(sx_p), sx_p / d_p)
+            ny = torch.where(in_p, torch.zeros_like(sy_p), sy_p / d_p)
+            nz = torch.where(in_p, torch.ones_like(dz_p), dz_p.clamp_min(0.0) / d_p)
+            pt_normal = torch.stack((nx, ny, nz), dim=-1)
+            tied = present[..., None] & ((pt_val - best_val[..., None]).abs() < 1e-5)
+            w = tied.float()
+            w = w / w.sum(-1, keepdim=True).clamp_min(1.0)
+            avg_normal = (pt_normal * w[..., None]).sum(-2) * present[..., None]
+            phi_val = torch.where(present, best_val, torch.full_like(best_val, self.RANGE))
+        # Exact first-order derivative averaged over tied sole samples to preserve left-right symmetry.
+        avg_pt = (support * w[..., None]).sum(-2)
+        phi_top = phi_val + ((avg_pt - avg_pt.detach()) * avg_normal).sum(-1)
+        return phi_top, present
+
     def geometry(self, center, rotation):
         points = center.unsqueeze(-2) + self.grid @ rotation[..., :, :2].transpose(-1, -2)
+        support = center.unsqueeze(-2) + self.support_grid @ rotation[..., :, :2].transpose(-1, -2)
         if self.hm.is_flat:
             # The Genesis plane extends beyond the heightmap. Its nearest point is
-            # directly below each sample, with no exposed walls anywhere.
+            # directly below each sample, with no exposed walls or raised plank tops anywhere.
             z = points[..., 2]
             distance = z.clamp(-self.RANGE, self.RANGE)
             normal = torch.zeros_like(points)
@@ -115,12 +162,15 @@ class FootColumnField:
             wall_gap = torch.full_like(center[..., 2], self.RANGE)
             wall_normal = torch.zeros_like(center)
             wall_point = center
+            top_phi = torch.full_like(center[..., 2], self.RANGE)
+            top_present = torch.zeros_like(center[..., 2], dtype=torch.bool)
         else:
             i, j = self.hm.nearest_indices(points[..., :2])
             distance, normal = self._nearest(points, i, j)
             wall_gap, wall_normal, wall_point = self._wall(points, center, i, j)
+            si, sj = self.hm.nearest_indices(support[..., :2])
+            top_phi, top_present = self._plank_top(support, si, sj)
         # A toe crossing a tall board's footprint is not standing on its top.
-        support = center.unsqueeze(-2) + self.support_grid @ rotation[..., :, :2].transpose(-1, -2)
         vertical = support[..., 2] - self.hm.query_nearest(support[..., :2])
         usable = vertical >= -self.STEP
         ground = torch.where(usable, vertical, torch.inf)
@@ -136,6 +186,8 @@ class FootColumnField:
             "wall_phi": wall_gap,
             "wall_n": wall_normal,
             "wall_x": wall_point,
+            "top_phi": top_phi,
+            "top_present": top_present,
             "column_d": torch.cat((distance, wall_gap.unsqueeze(-1)), -1) / self.RANGE,
             "column_n": torch.cat((normal, wall_normal.unsqueeze(-2)), -2),
         }

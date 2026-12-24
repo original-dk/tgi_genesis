@@ -150,6 +150,7 @@ class PlankRewards:
                     self.weights[key] = weight if spec["enabled"] else 0.0
         self.requires_forces = self.land_scale != 0 and self.weights["impact"] != 0
         self.requires_wall_prob = self.cross_scale != 0 and self.weights["wall_contact"] != 0
+        self.requires_plank_top = self.land_scale != 0 and self.weights["foothold"] != 0
 
     @staticmethod
     def clamp_command_state(cmd_state: torch.Tensor, is_plank: torch.Tensor, max_vx: float) -> torch.Tensor:
@@ -343,17 +344,16 @@ class PlankRewards:
             **self.motion_penalties(state, cmd_speed),
         }
 
-        relative = surface - surface[..., g.shape[0] // 2, None]
-        unsupported = torch.sigmoid((relative.abs() - self.foothold_step_dz) / self.foothold_step_temp).mean(-1)
-        span = surface.amax(-1) - surface.amin(-1)
-        rim = torch.sigmoid((span - self.foothold_step_dz) / self.foothold_step_temp)
+        plank_top_prob = ctx.get("plank_top_prob")
+        if self.requires_plank_top and plank_top_prob is None:
+            raise ValueError("Enabled land.placement.foothold requires plank_top_prob from ImpulseWorldModel")
+        foothold = plank_top_prob if plank_top_prob is not None else torch.zeros_like(stance)
         gaps = sole - surface
         flatness = (
             (gaps - gaps.mean(-1, keepdim=True)).clamp(-self.flatness_clip, self.flatness_clip).square().mean(-1)
         )
-        base_sigmoid = torch.sigmoid(surface.new_tensor(-self.foothold_step_dz / self.foothold_step_temp))
         land_terms = {
-            "foothold": stance * (torch.maximum(unsupported, rim) - base_sigmoid),
+            "foothold": foothold,
             "edge": stance * hm.query_edge(xy).mean(-1),
             "foot_flatness": torch.minimum(stance, previous.detach()) * flatness,
             "touchdown_velocity": touchdown_velocity(
