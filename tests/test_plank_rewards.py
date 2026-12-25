@@ -143,7 +143,7 @@ def test_motion_and_impact_gates_and_gradients():
     for key in ("lin_z", "overspeed", "impact"):
         assert m[f"reward/{key}"][0] == m[f"reward/{key}"][-1] == 0
     cs, ls = mdp.plank_rewards.cross_scale, mdp.plank_rewards.land_scale
-    torch.testing.assert_close(m["reward/lin_z"], -0.875 * cs * lin_z_gate)
+    torch.testing.assert_close(m["reward/lin_z"], -0.125 * cs * lin_z_gate)
     torch.testing.assert_close(m["reward/overspeed"], -0.16 * cs * cross)
     torch.testing.assert_close(m["reward/impact"], -2.4 * ls * impact)
     (m["reward/lin_z"] + m["reward/overspeed"] + m["reward/impact"]).sum().backward()
@@ -450,7 +450,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.50-peak-impact-force"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.51-peak-impact-v47-weights"
     assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -468,11 +468,11 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.reward["land"]["impact"]["threshold_n"] == 850.0
     assert cfg.reward["land"]["impact"]["recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.3
-    assert cfg.reward["cross"]["motion"]["weights"]["lin_z"] == -3.5
-    assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -6.0
+    assert cfg.reward["cross"]["motion"]["weights"]["lin_z"] == -0.5
+    assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -10.0
     assert cfg.reward["cross"]["swing"]["weights"]["wall_contact"] == -1.0
     assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -3.0
-    assert cfg.reward["land"]["placement"]["weights"]["edge"] == -0.35
+    assert cfg.reward["land"]["placement"]["weights"]["edge"] == -1.5
     assert cfg.reward["gates"]["recovery_seconds"] == 0.3
     assert cfg.reward["gates"]["transfer_mode"] == "track_lin_xy"
 
@@ -480,7 +480,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.50-peak-impact-force_pure_gait"
+    assert Path(flat.log_dir).name == "v0.5.4.51-peak-impact-v47-weights_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )

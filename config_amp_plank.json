@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.50-peak-impact-force",
+  "log_dir": "runs/v0.5.4.51-peak-impact-v47-weights",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -230,7 +230,7 @@
         "full_distance_vel_gain": 0.05,
         "margin": 0.04,
         "weights": {
-          "swing_clearance": -6.0,
+          "swing_clearance": -10.0,
           "wall_contact": -1.0,
           "gait_flight": 0.0,
           "foot_collision": 0.0,
@@ -242,7 +242,7 @@
         "overspeed_margin": 0.1,
         "lin_z_recovery_seconds": 0.3,
         "weights": {
-          "lin_z": -3.5,
+          "lin_z": -0.5,
           "overspeed": -4.0
         }
       },
@@ -264,7 +264,7 @@
         "enabled": true,
         "weights": {
           "foothold": -3.0,
-          "edge": -0.35
+          "edge": -1.5
         }
       },
       "support": {
