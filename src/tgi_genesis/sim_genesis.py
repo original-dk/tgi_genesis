@@ -287,6 +287,7 @@ class GenesisLocoSim:
         self.ep_len = torch.zeros(num_envs, dtype=torch.int32, device=self.device)
         self.ep_ret = torch.zeros(num_envs, device=self.device)
         self.last_foot_forces = torch.zeros(num_envs, 2, 3, device=self.device)
+        self.last_foot_force_peaks = torch.zeros(num_envs, 2, device=self.device)
         self.last_ground_fz = torch.zeros(num_envs, 2, device=self.device)
         self.last_plank_top_fz = torch.zeros(num_envs, 2, device=self.device)
 
@@ -391,6 +392,9 @@ class GenesisLocoSim:
 
     def foot_forces(self) -> torch.Tensor:
         return self.last_foot_forces.clone()
+
+    def foot_force_peaks(self) -> torch.Tensor:
+        return self.last_foot_force_peaks.clone()
 
     @staticmethod
     def ground_and_top_fz_from_contacts(
@@ -572,6 +576,7 @@ class GenesisLocoSim:
         self.robot.control_dofs_position(joint_pos, self.joint_dof_indices, envs_idx=env_ids)
 
         self.last_foot_forces[env_ids] = 0.0
+        self.last_foot_force_peaks[env_ids] = 0.0
         self.last_ground_fz[env_ids] = 0.0
         self.last_plank_top_fz[env_ids] = 0.0
         self.a_prev[env_ids] = 0.0
@@ -625,6 +630,7 @@ class GenesisLocoSim:
         target = self.default_q + self.action_scale * action_mj
         prev_target = self.prev_target
         foot_force_acc = torch.zeros(self.N, 2, 3, device=self.device)
+        foot_force_peak = torch.zeros(self.N, 2, device=self.device)
         ground_fz_acc = torch.zeros(self.N, 2, device=self.device)
         plank_top_fz_acc = torch.zeros(self.N, 2, device=self.device)
         err_term = torch.zeros(self.N, dtype=torch.bool, device=self.device)
@@ -650,7 +656,9 @@ class GenesisLocoSim:
                 self.robot.control_dofs_position(sub_target, self.joint_dof_indices)
                 self.scene.step()
             net_forces = self.robot.get_links_net_contact_force()
-            foot_force_acc += torch.nan_to_num(net_forces[:, self.foot_link_indices, :], nan=0.0, posinf=0.0, neginf=0.0)
+            net_foot = torch.nan_to_num(net_forces[:, self.foot_link_indices, :], nan=0.0, posinf=0.0, neginf=0.0)
+            foot_force_acc += net_foot
+            foot_force_peak = torch.maximum(foot_force_peak, net_foot.norm(dim=-1))
             if self.has_terrain:
                 contacts = self.robot.get_contacts(with_entity=self.terrain_entity, is_padded=True)
                 g_fz, top_fz = self.ground_and_top_fz_from_contacts(
@@ -660,6 +668,7 @@ class GenesisLocoSim:
                 plank_top_fz_acc += top_fz
         self.prev_target = target.clone()
         self.last_foot_forces = foot_force_acc / float(self.decimation)
+        self.last_foot_force_peaks = foot_force_peak
         self.last_ground_fz = ground_fz_acc / float(self.decimation)
         self.last_plank_top_fz = plank_top_fz_acc / float(self.decimation)
 
@@ -668,6 +677,7 @@ class GenesisLocoSim:
         g1 = self.ground_contact()
         plank_top = self.plank_top_contact()
         f1 = self.foot_forces()
+        f1_peak = self.foot_force_peaks()
 
         err_mask = self._error_envs_mask()
         nan_state = (~torch.isfinite(s1).all(dim=-1)) | err_mask | err_term
@@ -723,6 +733,7 @@ class GenesisLocoSim:
             "g1": g1,
             "plank_top": plank_top,
             "f1": f1,
+            "f1_peak": f1_peak,
             "cmd": cmd,
             "cmd_state": cmd_state,
             "xi": xi,

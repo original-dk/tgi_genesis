@@ -104,7 +104,7 @@ class PlankRewards:
         self.lin_z_recovery_seconds = float(
             self.cross.get("motion", {}).get("lin_z_recovery_seconds", self.recovery_seconds)
         )
-        self.impact_n = float(self.land.get("impact", {}).get("threshold_n", 360.0))
+        self.impact_n = float(self.land.get("impact", {}).get("threshold_n", 850.0))
         self.impact_recovery_seconds = float(
             self.land.get("impact", {}).get("recovery_seconds", self.recovery_seconds)
         )
@@ -250,11 +250,11 @@ class PlankRewards:
             "overspeed": torch.relu(speed - cmd_speed.squeeze(-1) - self.overspeed_margin).square(),
         }
 
-    def impact_penalty(self, forces):
-        """Per-foot excess in units of 100 N. Keep gradients through the WM's 3D force."""
-        if forces is None:
-            raise ValueError("Enabled land.impact requires 3D foot forces from ImpulseWorldModel")
-        return torch.relu(forces.norm(dim=-1) - self.impact_n) / 100.0
+    def impact_penalty(self, force_peaks):
+        """Per-foot substep peak-force excess in units of 100 N. Keep gradients through the WM's peak head."""
+        if force_peaks is None:
+            raise ValueError("Enabled land.impact requires per-foot peak forces from ImpulseWorldModel")
+        return torch.relu(force_peaks - self.impact_n) / 100.0
 
     def compute(self, mdp, state, ctx, contact, previous, pre_vz, command, initial, dt):
         """Inputs flattened (time * batch, ...), except initial recovery (batch, 2)."""
@@ -363,7 +363,7 @@ class PlankRewards:
                 contact, previous, pre_vz, self.land["touchdown"]["safe_vz"]
             ),
             "impact": (
-                self.impact_penalty(ctx.get("foot_forces")) if self.requires_forces else torch.zeros_like(stance)
+                self.impact_penalty(ctx.get("foot_force_peaks")) if self.requires_forces else torch.zeros_like(stance)
             ),
         }
         # ``wall_contact`` is geometrically self-gated by exposed vertical faces (identically 0 on

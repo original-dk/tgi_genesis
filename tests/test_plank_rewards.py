@@ -81,7 +81,7 @@ def trajectory(mdp, positions):
     foot.requires_grad_()
     ctx = {"fp": foot, "rot": rot[:, None].expand(n, 3, 3, 3), "fv": torch.ones_like(foot)}
     if mdp.plank_rewards.requires_forces:
-        ctx["foot_forces"] = torch.zeros_like(foot)
+        ctx["foot_force_peaks"] = torch.zeros_like(foot[..., 0])
     if mdp.plank_rewards.requires_wall_prob:
         ctx["wall_prob"] = torch.zeros_like(foot[..., 0])
     if mdp.plank_rewards.requires_plank_top:
@@ -127,9 +127,10 @@ def test_motion_and_impact_gates_and_gradients():
     state, ctx, c, cmd = trajectory(mdp, [0.0, 1.08, 1.36, 1.60] + [2.0] * 16)
     vel = torch.tensor([[0.9, 0.0, -0.5]] * len(c), requires_grad=True)
     state = (*state[:2], vel, *state[3:])
-    # Only foot 0 crosses the board; both feet receive impact during crossing and recovery.
-    forces = torch.tensor([[[300.0, 0, 400.0], [0, 0, 460.0]]] * len(c), requires_grad=True)
-    ctx["foot_forces"] = forces
+    # Only foot 0 crosses the board; both feet receive peak-force impact during crossing and recovery.
+    # Excesses above 850 N: (990 - 850)/100 + (950 - 850)/100 = 1.4 + 1.0 = 2.4.
+    force_peaks = torch.tensor([[990.0, 950.0]] * len(c), requires_grad=True)
+    ctx["foot_force_peaks"] = force_peaks
     _, _, _, m = mdp.plank_rewards.compute(mdp, state, ctx, c, c, c, cmd, torch.zeros(1, 2), 0.02)
     cross, impact, lin_z_gate, land = m["gate/cross"], m["gate/impact"], m["gate/lin_z"], m["gate/land"]
     assert not cross.requires_grad and not impact.requires_grad and not lin_z_gate.requires_grad
@@ -146,11 +147,11 @@ def test_motion_and_impact_gates_and_gradients():
     torch.testing.assert_close(m["reward/overspeed"], -0.16 * cs * cross)
     torch.testing.assert_close(m["reward/impact"], -2.4 * ls * impact)
     (m["reward/lin_z"] + m["reward/overspeed"] + m["reward/impact"]).sum().backward()
-    assert not vel.grad[0].any() and not forces.grad[:2].any()
+    assert not vel.grad[0].any() and not force_peaks.grad[:2].any()
     assert vel.grad[1, 0] < 0 and vel.grad[1, 2] == 0
     assert vel.grad[2, 2] > 0 and vel.grad[3, 2] > 0 and vel.grad[11, 2] > 0 and vel.grad[18, 2] == 0
-    assert forces.grad[2, 0, 0] < 0 and forces.grad[2, 1, 2] < 0
-    assert forces.grad[3, 0, 0] < 0 and forces.grad[11, 0, 2] < 0 and not forces.grad[18:].any()
+    assert force_peaks.grad[2, 0] < 0 and force_peaks.grad[2, 1] < 0
+    assert force_peaks.grad[3, 0] < 0 and force_peaks.grad[11, 1] < 0 and not force_peaks.grad[18:].any()
     assert ctx["fp"].grad is None
     # When the foot in crossing (i=2, land==0) is grounded (stance==1), lin_z_gate must not trigger early.
     c_grounded = c.clone()
@@ -167,12 +168,12 @@ def test_m05_body_frame_tolerance_and_impact_threshold():
     costs = pr.motion_penalties((None, rot, torch.tensor([[0.5, 0, 0.65]])), torch.tensor([[0.6]]))
     assert costs["lin_z"].item() == pytest.approx(0.25)
     assert costs["overspeed"].item() == 0
-    f = torch.tensor([[[0.0, 0, 360], [0, 0, 0]]], requires_grad=True)
+    f = torch.tensor([[850.0, 0.0]], requires_grad=True)
     cost = pr.impact_penalty(f)
     assert not cost.any()
     cost.sum().backward()
     assert not f.grad.any()
-    with pytest.raises(ValueError, match="foot forces"):
+    with pytest.raises(ValueError, match="peak forces"):
         pr.impact_penalty(None)
 
 
@@ -180,7 +181,7 @@ def test_plank_costs_match_stepwise_and_batched_rollouts_without_leaking_to_flat
     mdp = make_mdp()
     state, ctx, c, cmd = trajectory(mdp, [1.60, 0.0, 1.95, 0.0, 2.0, 0.0])
     state[2][:] = torch.tensor([1.0, 0.0, 0.4])
-    ctx["foot_forces"][..., 2] = 500.0
+    ctx["foot_force_peaks"][:] = 1000.0
     initial = torch.zeros(2, 2)
     batched, _, _, metrics = mdp.plank_rewards.compute(mdp, state, ctx, c, c, c, cmd, initial, 0.02)
     torch.testing.assert_close(batched, 0.02 * (metrics["reward/cross"] + metrics["reward/land"]))
@@ -449,10 +450,11 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.49-linz-w35"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.50-peak-impact-force"
     assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
+    assert cfg.world_model["peak_force_weight"] == 0.5
     assert (cfg.world_model["batches"], cfg.world_model["window"], cfg.world_model["batch_size"]) == (4, 8, 2048)
     pi = cfg.policy
     assert pi["optimizer"] == "muon" and pi["critic_hidden"] == [512, 256]
@@ -463,6 +465,7 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.terrain["thin_plank_only"] and cfg.terrain["hurdle_spacing"] == [0.55, 2.0]
     assert cfg.amp_prior["delay_iters"] == 500 and cfg.amp_prior["steps"] == 2
     assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
+    assert cfg.reward["land"]["impact"]["threshold_n"] == 850.0
     assert cfg.reward["land"]["impact"]["recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["motion"]["weights"]["lin_z"] == -3.5
@@ -477,7 +480,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.49-linz-w35_pure_gait"
+    assert Path(flat.log_dir).name == "v0.5.4.50-peak-impact-force_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )
@@ -729,14 +732,15 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     c1_w = torch.tensor([[[1.0, 1.0]]])
     g1_w = torch.tensor([[[0.0, 1.0]]])
     f1_w = torch.zeros(1, 1, 2, 3)
+    f1_peak_w = torch.zeros(1, 1, 2)
     m_w = torch.ones(1, 1)
     tr_obj.world_model.zero_grad()
-    loss_no_g, *_ = tr_obj.updates.compute_wm_loss(s_w, a_w, a_w, xi_w, s_w, c1_w, m_w, f1_w, None)
+    loss_no_g, *_ = tr_obj.updates.compute_wm_loss(s_w, a_w, a_w, xi_w, s_w, c1_w, m_w, f1_w, None, None, f1_peak_w)
     loss_no_g.backward()
     grad_no_g = tr_obj.world_model.network[-1].bias.grad[70].item()
     tr_obj.world_model.zero_grad()
     loss_with_g, _, _, _, ground_stats, _ = tr_obj.updates.compute_wm_loss(
-        s_w, a_w, a_w, xi_w, s_w, c1_w, m_w, f1_w, g1_w, torch.tensor([[[0.0, 0.0]]])
+        s_w, a_w, a_w, xi_w, s_w, c1_w, m_w, f1_w, g1_w, torch.tensor([[[0.0, 0.0]]]), f1_peak_w
     )
     loss_with_g.backward()
     grad_with_g = tr_obj.world_model.network[-1].bias.grad[70].item()
@@ -774,7 +778,17 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
         tr_obj.world_model.network[-1].bias[-2:] = -2.0
     tr_obj.world_model.zero_grad()
     loss_top, _, _, _, top_stats, _ = tr_obj.updates.compute_wm_loss(
-        s_top, a_w, a_w, xi_w, s_top, torch.ones(1, 1, 2), m_w, f1_w, torch.ones(1, 1, 2), torch.tensor([[[1.0, 0.0]]])
+        s_top,
+        a_w,
+        a_w,
+        xi_w,
+        s_top,
+        torch.ones(1, 1, 2),
+        m_w,
+        f1_w,
+        torch.ones(1, 1, 2),
+        torch.tensor([[[1.0, 0.0]]]),
+        f1_peak_w,
     )
     loss_top.backward()
     # Positive plank_top=1 pushes top logit up (negative gradient on bias[-2]).
@@ -792,7 +806,17 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     with torch.no_grad():
         tr_obj.world_model.network[-1].bias[70] = -2.0
     _, _, _, _, cap_stats, _ = tr_obj.updates.compute_wm_loss(
-        s_top, a_w, a_w, xi_w, s_top, torch.ones(1, 1, 2), m_w, f1_w, torch.ones(1, 1, 2), torch.tensor([[[1.0, 0.0]]])
+        s_top,
+        a_w,
+        a_w,
+        xi_w,
+        s_top,
+        torch.ones(1, 1, 2),
+        m_w,
+        f1_w,
+        torch.ones(1, 1, 2),
+        torch.tensor([[[1.0, 0.0]]]),
+        f1_peak_w,
     )
     tr_obj.updates.ground_stats.add_(cap_stats)
     rep_cap = tr_obj.updates.report_ground_contact()
@@ -803,7 +827,9 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
     # Raised state (z=1.10 -> phi > GATE_EPS=0.04) labeled g1=1 must trigger both full and first-step conflict == 1.0.
     s_air = s_w.clone()
     s_air[..., 2] = 1.10
-    _, _, _, _, gs_conflict, _ = tr_obj.updates.compute_wm_loss(s_air, a_w, a_w, xi_w, s_air, c1_w, m_w, f1_w, g1_w)
+    _, _, _, _, gs_conflict, _ = tr_obj.updates.compute_wm_loss(
+        s_air, a_w, a_w, xi_w, s_air, c1_w, m_w, f1_w, g1_w, None, f1_peak_w
+    )
     tr_obj.updates.ground_stats.add_(gs_conflict)
     rep_conflict = tr_obj.updates.report_ground_contact()
     assert rep_conflict["wm_ground_gate_conflict"] == pytest.approx(1.0)
@@ -847,6 +873,7 @@ def test_ground_contact_excludes_wall_kicks_across_sim_wm_rewards_and_fpm():
                 "c1": c1,
                 "g1": g1,
                 "f1": torch.zeros(1, 2, 3),
+                "f1_peak": torch.zeros(1, 2),
                 "cmd": torch.tensor([[0.6, 0.0, 0.0]]),
                 "cmd_state": torch.zeros(1, 8),
                 "xi": torch.zeros(1, XI_DIM),

@@ -214,10 +214,14 @@ class ImpulseWorldModel(_WorldModelBase):
         self.num_bodies = joint_mask.shape[0]
         self.num_gen = 6 + joint_mask.shape[1]
         self.params_per_sole = 7  # load logit, magnitude, tangential(2), moment(3)
+        self.peak_dim = self.num_bodies
         self.wall_dim = 4 * self.num_bodies if column_dim else 0
         self.top_dim = self.num_bodies if column_dim else 0
-        self.base_out = DYN_OUT_DIM + self.params_per_sole * self.num_bodies + DYN_OUT_DIM * self.num_gen
+        self.inv_end = DYN_OUT_DIM + self.params_per_sole * self.num_bodies + DYN_OUT_DIM * self.num_gen
+        self.base_out = self.inv_end + self.peak_dim
         super().__init__(terrain_dim, hidden_dims, self.base_out + self.wall_dim + self.top_dim, column_dim=column_dim)
+        with torch.no_grad():
+            self.network[-1].bias[self.inv_end : self.base_out] = -2.0
         self.register_buffer("joint_mask", joint_mask.float())
         self.register_buffer("moment_arm", torch.tensor((sole_half[1], sole_half[0], self.MU_Z)))
 
@@ -295,8 +299,9 @@ class ImpulseWorldModel(_WorldModelBase):
         return_ground: bool = False,
         return_wall: bool = False,
         return_plank_top: bool = False,
+        return_peak: bool = False,
     ) -> tuple[torch.Tensor | tuple[torch.Tensor, ...], ...]:
-        """Returns (next_state, foot_contact_logits, world_contact_forces, load_probabilities[, wall_prob[, plank_top_prob]]).
+        """Returns (next_state, foot_contact_logits, world_contact_forces, load_probabilities[, wall_prob[, plank_top_prob[, force_peaks]]]).
 
         ``foot_contact_logits`` models total 3D foot contact (ground support OR wall impact) for WM BCE
         supervision against Genesis ``c1``. Pass ``return_ground=True`` to receive pure ground-support
@@ -315,7 +320,8 @@ class ImpulseWorldModel(_WorldModelBase):
         y_free = raw[..., :DYN_OUT_DIM]
         c_end = DYN_OUT_DIM + self.params_per_sole * self.num_bodies
         yc = raw[..., DYN_OUT_DIM:c_end].unflatten(-1, (self.num_bodies, self.params_per_sole))
-        inv_inertia = raw[..., c_end:self.base_out].unflatten(-1, (DYN_OUT_DIM, self.num_gen))
+        inv_inertia = raw[..., c_end : self.inv_end].unflatten(-1, (DYN_OUT_DIM, self.num_gen))
+        y_peak = raw[..., self.inv_end : self.base_out]
 
         phi, normal, contact_pt = geo["phi"], geo["n"], geo["x"]
         gate = torch.sigmoid((self.GATE_EPS - phi) / self.GATE_TAU)
@@ -371,13 +377,25 @@ class ImpulseWorldModel(_WorldModelBase):
         increments = y_dyn * self.output_normalizer.std() + self.output_normalizer.mean
         next_state = self.integrate(state, increments)
 
+        # Per-foot substep peak force excess above the 20 ms mean force norm.
+        # Detach the mean-force and load-probability bases while training WM parameters so peak supervision
+        # never perturbs 20 ms impulse dynamics; keep full gradients during frozen-WM policy BPTT.
+        if self.network[-1].weight.requires_grad:
+            f_base = torch.sqrt((forces_w.detach() ** 2).sum(-1) + 1e-12)
+            p_base = p_load.detach()
+        else:
+            f_base = torch.sqrt((forces_w**2).sum(-1) + 1e-12)
+            p_base = p_load
+        force_peaks = f_base + p_base * nn.functional.softplus(y_peak) * self.F0
+
         p_clamped = p_load.clamp(1e-5, 1.0 - 1e-5)
         contact_logits = torch.log(p_clamped) - torch.log1p(-p_clamped)
         p_out = p_ground if return_ground else p_load
-        if return_wall and return_plank_top:
-            return next_state, contact_logits, forces_w, p_out, wall_prob, plank_top_prob
+        out: list[torch.Tensor | tuple[torch.Tensor, ...]] = [next_state, contact_logits, forces_w, p_out]
         if return_wall:
-            return next_state, contact_logits, forces_w, p_out, wall_prob
+            out.append(wall_prob)
         if return_plank_top:
-            return next_state, contact_logits, forces_w, p_out, plank_top_prob
-        return next_state, contact_logits, forces_w, p_out
+            out.append(plank_top_prob)
+        if return_peak:
+            out.append(force_peaks)
+        return tuple(out)

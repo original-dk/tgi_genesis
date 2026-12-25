@@ -160,7 +160,7 @@ def test_impulse_checkpoint_expands_wall_wrench_and_preserves_old_rows():
         source.network[-1].bias.normal_(std=0.01)
     wm = ImpulseWorldModel(dim, [16], mask, column_dim=field.feature_dim)
     assert wm.load_compatible_state_dict(source.state_dict())
-    assert wm.input_dim == 333 and wm.network[-1].out_features == 2544
+    assert wm.input_dim == 333 and wm.network[-1].out_features == 2546
     assert not wm.network[0].weight[:, source.input_dim:].any()
     torch.testing.assert_close(wm.network[0].weight[:, :source.input_dim], source.network[0].weight)
     torch.testing.assert_close(wm.network[-1].weight[:-10], source.network[-1].weight)
@@ -170,7 +170,7 @@ def test_impulse_checkpoint_expands_wall_wrench_and_preserves_old_rows():
     torch.testing.assert_close(wm.network[-1].bias[-2:], torch.tensor([-2.0, -2.0]))
     assert not wm.load_compatible_state_dict(wm.state_dict())
 
-    # Expanding a v40/v45 column+wall checkpoint (2542 outputs -> 2544) preserves all 2542 rows.
+    # Expanding a column+wall checkpoint missing plank-top logits (2544 outputs -> 2546) preserves all 2544 rows.
     v45_sd = dict(wm.state_dict())
     last_w = f"network.{len(wm.network) - 1}.weight"
     last_b = f"network.{len(wm.network) - 1}.bias"

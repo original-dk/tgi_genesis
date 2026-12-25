@@ -115,7 +115,7 @@ class TrainingUpdates:
         if self.collect_plank_top and not self.impulse:
             raise ValueError("Enabled land.placement.foothold requires world_model.type='impulse'")
         if self.impulse:
-            self.force_stats = torch.zeros(4, device=config.device)
+            self.force_stats = torch.zeros(6, device=config.device)
             self.ground_stats = torch.zeros(21, device=config.device)
         self.pi = policy
         self.pi_ema = policy_ema
@@ -172,9 +172,15 @@ class TrainingUpdates:
         return dict(zip(SYM_METRICS, means, strict=True))
 
     def report_forces(self) -> dict[str, float]:
-        means = (self.force_stats[:3] / self.force_stats[3].clamp_min(1)).tolist()
+        means = (self.force_stats[:5] / self.force_stats[5].clamp_min(1)).tolist()
         self.force_stats.zero_()
-        return dict(zip(("wm_force_loss", "f_err_n", "fz_err_n"), means, strict=True))
+        return dict(
+            zip(
+                ("wm_force_loss", "f_err_n", "fz_err_n", "wm_peak_force_loss", "f_peak_err_n"),
+                means,
+                strict=True,
+            )
+        )
 
     def report_ground_contact(self) -> dict[str, float | int]:
         (
@@ -228,7 +234,7 @@ class TrainingUpdates:
 
     def _wm_step(self, state, tf, aux, target, previous_target, xi_n):
         if self.impulse:
-            next_state, logits, forces, ground, wall_prob, plank_top_prob = self.wm.step_full(
+            next_state, logits, forces, ground, wall_prob, plank_top_prob, force_peaks = self.wm.step_full(
                 state,
                 tf,
                 target,
@@ -238,10 +244,11 @@ class TrainingUpdates:
                 return_ground=True,
                 return_wall=True,
                 return_plank_top=True,
+                return_peak=True,
             )
-            return next_state, logits, forces, ground, wall_prob, plank_top_prob
+            return next_state, logits, forces, ground, wall_prob, plank_top_prob, force_peaks
         next_state, logits = self.wm.step(state, tf, target, previous_target, xi_n, self.dt, column_features=aux)
-        return next_state, logits, None, torch.sigmoid(logits), None, None
+        return next_state, logits, None, torch.sigmoid(logits), None, None, None
 
     def _rollout_aux(self, state, ctx):
         if self.impulse:
@@ -262,14 +269,15 @@ class TrainingUpdates:
         f1: torch.Tensor | None = None,
         g1: torch.Tensor | None = None,
         plank_top: torch.Tensor | None = None,
+        f1_peak: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         wm_cfg = self.config.world_model
         state = unflatten_state(s[:, 0])
-        preds, logits_list, ground_list, phi_list, force_list = [], [], [], [], []
+        preds, logits_list, ground_list, phi_list, force_list, peak_list = [], [], [], [], [], []
         top_list, top_phi_list, top_present_list = [], [], []
         for step_idx in range(wm_cfg["window"]):
             tf, aux = self.mdp.wm_inputs(state, impulse=self.impulse)
-            state, logits, forces, ground, _, top_prob = self._wm_step(
+            state, logits, forces, ground, _, top_prob, force_peaks = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(a[:, step_idx]),
                 self.mdp.joint_target(a_prev[:, step_idx]),
@@ -277,6 +285,8 @@ class TrainingUpdates:
             )
             if forces is not None:
                 force_list.append(forces)
+            if force_peaks is not None:
+                peak_list.append(force_peaks)
             if self.impulse:
                 phi_list.append(aux["phi"])
                 if self.wm.top_dim:
@@ -370,20 +380,32 @@ class TrainingUpdates:
         total_loss = l_dyn + wm_cfg["contact_weight"] * l_contact
         stats = None
         if self.impulse:
-            # m05 supervises the full 3D net force averaged over the physics substeps.
-            assert f1 is not None
+            # Supervise the 3D substep-averaged impulse force (for dynamics) and the per-foot substep peak force.
+            assert f1 is not None and f1_peak is not None
             predicted = torch.stack(force_list, dim=1)
             force_error = nn.functional.smooth_l1_loss(
                 predicted / self.wm.F0, f1 / self.wm.F0, reduction="none"
             ).sum(-1).mean(-1)
             force_sum = (force_error * mask).sum()
-            total_loss = total_loss + wm_cfg["force_weight"] * force_sum / batch_size
+            predicted_peak = torch.stack(peak_list, dim=1)
+            peak_error = nn.functional.smooth_l1_loss(
+                predicted_peak / self.wm.F0, f1_peak / self.wm.F0, reduction="none"
+            ).mean(-1)
+            peak_sum = (peak_error * mask).sum()
+            total_loss = (
+                total_loss
+                + wm_cfg["force_weight"] * force_sum / batch_size
+                + wm_cfg["peak_force_weight"] * peak_sum / batch_size
+            )
             with torch.no_grad():
                 delta = predicted - f1
+                peak_delta = predicted_peak - f1_peak
                 stats = torch.stack((
                     force_sum.detach(),
                     (delta.norm(dim=-1).mean(-1) * mask).sum(),
                     (delta[..., 2].abs().mean(-1) * mask).sum(),
+                    peak_sum.detach(),
+                    (peak_delta.abs().mean(-1) * mask).sum(),
                     mask.sum(),
                 ))
         return total_loss, l_dyn, err[:, -1], acc, ground_stats, stats
@@ -403,6 +425,7 @@ class TrainingUpdates:
             windows.get("f1"),
             windows.get("g1"),
             windows.get("plank_top"),
+            windows.get("f1_peak"),
         )
         if ground_stats is not None:
             self.ground_stats.add_(ground_stats)
@@ -477,7 +500,7 @@ class TrainingUpdates:
             cs_list.append(cmd)
             action_isaac = self.pi(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
-            state, logits, forces, ground, wall_prob, top_prob = self._wm_step(
+            state, logits, _, ground, wall_prob, top_prob, force_peaks = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(action_mj),
                 self.mdp.joint_target(a_prev),
@@ -489,7 +512,7 @@ class TrainingUpdates:
             if self.mdp.plank_rewards is not None:
                 rot_list.append(ctx["rot"])
             if self.collect_plank_forces:
-                force_list.append(forces)
+                force_list.append(force_peaks)
             if self.collect_wall_prob:
                 wall_list.append(wall_prob)
             if self.collect_plank_top:
@@ -707,7 +730,7 @@ class TrainingUpdates:
             previous = torch.cat((g0, g_h[:-1].flatten(0, 1)))
             ctx_all["rot"] = torch.cat(rot_chunks).flatten(0, 1)
             if force_chunks:
-                ctx_all["foot_forces"] = torch.cat(force_chunks).flatten(0, 1)
+                ctx_all["foot_force_peaks"] = torch.cat(force_chunks).flatten(0, 1)
             if wall_chunks:
                 ctx_all["wall_prob"] = torch.cat(wall_chunks).flatten(0, 1)
             if top_chunks:

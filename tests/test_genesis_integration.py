@@ -70,6 +70,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
             assert trainer.updates.collect_plank_top
             assert (
                 trainer.world_model.column_dim == 128
+                and trainer.world_model.peak_dim == 2
                 and trainer.world_model.wall_dim == 8
                 and trainer.world_model.top_dim == 2
             )
@@ -84,8 +85,11 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
         assert tr["s"].shape == (cfg.num_envs, 71)
         assert tr["g1"].shape == (cfg.num_envs, 2)
         assert tr["f1"].shape == (cfg.num_envs, 2, 3)
+        assert tr["f1_peak"].shape == (cfg.num_envs, 2)
         assert torch.isfinite(tr["s1"]).all()
         assert torch.isfinite(tr["f1"]).all()
+        assert torch.isfinite(tr["f1_peak"]).all()
+        assert (tr["f1_peak"] >= tr["f1"].norm(dim=-1) - 1e-4).all()
 
         updates = trainer.updates
         if impulse:
@@ -121,6 +125,7 @@ def test_real_genesis_tgi_sim_and_training_step(tmp_path, impulse, flat):
         assert 0.0 <= trainer.updates.last_event_share <= 1.0
         data = trainer.buffer.data
         assert "g1" in data and "plank_top" in data
+        assert ("f1_peak" in data) == impulse
         assert not data["amp_ok"][data["plank"]].any()
         assert (data["cmd"][..., 0][data["plank"]].abs() <= cfg.terrain["plank_vx"] + 1e-6).all()
         saved = tmp_path / "genesis_run" / "last.pt"

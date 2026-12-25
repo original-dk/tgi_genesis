@@ -103,7 +103,7 @@ def test_stance_cost_cross_only_and_no_contact_gradient():
     contact = torch.tensor([[0.5, 0.0]], requires_grad=True)
     ctx = dict(
         on.context(state),
-        foot_forces=torch.zeros(1, 2, 3),
+        foot_force_peaks=torch.zeros(1, 2),
         wall_prob=torch.zeros(1, 2),
         plank_top_prob=torch.zeros(1, 2),
     )

@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.49-linz-w35",
+  "log_dir": "runs/v0.5.4.50-peak-impact-force",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -104,6 +104,7 @@
     "batch_size": 2048,
     "contact_weight": 0.5,
     "force_weight": 0.5,
+    "peak_force_weight": 0.5,
     "lr": 0.0002,
     "muon_min_dim": 1,
     "muon_lr_mult": 1.0,
@@ -274,7 +275,7 @@
       },
       "impact": {
         "enabled": true,
-        "threshold_n": 360.0,
+        "threshold_n": 850.0,
         "recovery_seconds": 0.3,
         "weights": {
           "impact": -1.0

@@ -299,7 +299,7 @@ class Trainer:
                 transition["c0"] = self.previous_contact
                 transition["g0"] = self.previous_ground
                 if self.mdp.plank_rewards.requires_forces:
-                    ctx1["foot_forces"] = transition["f1"]
+                    ctx1["foot_force_peaks"] = transition["f1_peak"]
                 if self.mdp.plank_rewards.requires_wall_prob:
                     ctx1["wall_prob"] = (c1_pos & ~g1_pos).float()
                 if self.mdp.plank_rewards.requires_plank_top:

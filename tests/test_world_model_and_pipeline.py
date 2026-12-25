@@ -102,6 +102,8 @@ class FakeLocoSim:
         c1[:, phase] = 1.0
         forces = torch.zeros(self.N, 2, 3, device=self.device)
         forces[:, phase, 2] = 320.0
+        force_peaks = torch.zeros(self.N, 2, device=self.device)
+        force_peaks[:, phase] = 640.0
 
         self.ep_len += 1
         done = self.ep_len >= 40
@@ -113,6 +115,7 @@ class FakeLocoSim:
             "s1": s1,
             "c1": c1,
             "f1": forces,
+            "f1_peak": force_peaks,
             "cmd": self._cmd.clone(),
             "cmd_state": self._cmd_state.clone(),
             "xi": self._xi.clone(),
@@ -206,7 +209,9 @@ def test_impulse_config_matches_flat_milestone():
     base = load_config(REPO_ROOT / "config_amp.json")
     cfg = load_config(REPO_ROOT / "config_amp_impulse.json")
     assert cfg.resume is None and cfg.log_dir != base.log_dir
-    assert cfg.world_model == dict(base.world_model, type="impulse", hidden=[1024] * 3, force_weight=0.5)
+    assert cfg.world_model == dict(
+        base.world_model, type="impulse", hidden=[1024] * 3, force_weight=0.5, peak_force_weight=0.5
+    )
     for key in vars(base).keys() - {"log_dir", "world_model"}:
         assert getattr(cfg, key) == getattr(base, key)
 
@@ -219,25 +224,47 @@ def test_impulse_wrench_and_direct_increment_integration():
         *sim.soft_limits, sim.action_scale,
     )
     wm = ImpulseWorldModel(mdp.terrain.wm_dim, (32, 32), kin.joint_mask(CONTACT_BODIES))
-    assert wm.network[-1].out_features == 2534
+    assert wm.network[-1].out_features == 2536
     state = sim.state()
     state[0][1, 2] += 0.3
     state[2][:, 0] = 0.5
     tf, geo = mdp.wm_inputs(state, impulse=True)
     # Map vertical base force to vertical velocity, leaving the free increment at zero.
     with torch.no_grad():
-        wm.network[-1].bias[84:].view(70, 35)[8, 2] = 1.0
-    next_state, logits, forces, load = wm.step_full(
-        state, tf, state[4], state[4], normalize_xi(sim.xi()), geo
+        wm.network[-1].bias[84 : wm.inv_end].view(70, 35)[8, 2] = 1.0
+    next_state, logits, forces, load, force_peaks = wm.step_full(
+        state, tf, state[4], state[4], normalize_xi(sim.xi()), geo, return_peak=True
     )
     torch.testing.assert_close(logits.sigmoid(), load.clamp(1e-5, 1 - 1e-5))
     assert forces[0, :, 2].min() > 0 and forces[1, :, 2].max() < 1e-5
+    assert (force_peaks >= forces.norm(dim=-1) - 1e-5).all()
+    assert force_peaks[0].min() > forces[0].norm(dim=-1).min() and force_peaks[1].max() < 1e-4
     assert next_state[2][0, 2] > 0
     torch.testing.assert_close(next_state[0], state[0])
     for actual, expected in zip(wm.integrate(state, wm.targets(state, next_state)), next_state, strict=True):
         torch.testing.assert_close(actual, expected)
+    # During WM training, peak loss must update the peak head without perturbing 20 ms mean-force / load heads.
+    wm.zero_grad()
+    force_peaks.sum().backward(retain_graph=True)
+    assert wm.network[-1].bias.grad[wm.inv_end : wm.base_out].abs().sum() > 0
+    assert not wm.network[-1].bias.grad[70:84].any()
+    wm.zero_grad()
     next_state[2].sum().backward()
     assert wm.network[-1].bias.grad[70:84].abs().sum() > 0
+
+    # During frozen-WM policy BPTT, gradients flow through both the peak head and the underlying force/load bases.
+    with torch.no_grad():
+        wm.network[-1].weight[wm.inv_end : wm.base_out].fill_(0.05)
+    wm.requires_grad_(False)
+    s_req = tuple(t.detach().clone().requires_grad_(True) for t in state)
+    a_req = state[4].detach().clone().requires_grad_(True)
+    tf_req, geo_req = mdp.wm_inputs(s_req, impulse=True)
+    _, _, _, _, peaks_bptt = wm.step_full(
+        s_req, tf_req, a_req, state[4], normalize_xi(sim.xi()), geo_req, return_peak=True
+    )
+    peaks_bptt[0].sum().backward()
+    assert s_req[0].grad is not None and s_req[0].grad[0, 2] < 0
+    assert a_req.grad is not None and a_req.grad[0].abs().sum() > 0
 
 
 @pytest.mark.parametrize("impulse", [False, True])
@@ -282,6 +309,7 @@ def test_trainer_full_loop_and_resume(tmp_path, impulse):
     assert isinstance(trainer.world_model, ImpulseWorldModel if impulse else WorldModel)
     assert not trainer.mixed and trainer.mdp.plank_rewards is None and trainer.mdp.columns is None
     assert ("f1" in trainer.buffer.data) == impulse
+    assert ("f1_peak" in trainer.buffer.data) == impulse
     trainer.run()
     assert trainer.iteration == 3
     last_ckpt = tmp_path / "run" / "last.pt"
@@ -291,23 +319,30 @@ def test_trainer_full_loop_and_resume(tmp_path, impulse):
     if impulse:
         last = json.loads((last_ckpt.parent / "metrics.jsonl").read_text().splitlines()[-1])
         assert last["wm_force_loss"] > 0 and last["fz_err_n"] > 0
+        assert last["wm_peak_force_loss"] > 0 and last["f_peak_err_n"] > 0
         assert last["nonfinite_pi"] == 0 and last["amp_ramp"] > 0
         assert "reward/cross" not in last and "terrain_sim_r" not in last
         assert trainer.world_model.network[-1].weight[70:84].abs().sum() > 0
-        # A reset inside a window must mask force supervision as well as state and contact losses.
+        assert trainer.world_model.network[-1].weight[trainer.world_model.inv_end : trainer.world_model.base_out].abs().sum() > 0
+        # A reset inside a window must mask force and peak-force supervision as well as state and contact losses.
         batch = trainer.buffer.sample_windows(4, cfg.world_model["window"])
         batch["mask"][:, -1] = 0
         args = [batch[k] for k in ("s", "a", "a_prev", "xi", "s1", "c1", "mask")]
         with torch.no_grad():
-            normal = trainer.updates.compute_wm_loss(*args, batch["f1"])
+            normal = trainer.updates.compute_wm_loss(*args, batch["f1"], None, None, batch["f1_peak"])
             batch["f1"][:, -1] += 1e5
-            masked = trainer.updates.compute_wm_loss(*args, batch["f1"])
+            batch["f1_peak"][:, -1] += 1e5
+            masked = trainer.updates.compute_wm_loss(*args, batch["f1"], None, None, batch["f1_peak"])
             torch.testing.assert_close(normal[0], masked[0])
             torch.testing.assert_close(normal[-1], masked[-1])
             batch["f1"][:, 0] += 1e5
-            changed = trainer.updates.compute_wm_loss(*args, batch["f1"])
+            changed = trainer.updates.compute_wm_loss(*args, batch["f1"], None, None, batch["f1_peak"])
             assert changed[0] > masked[0]
             torch.testing.assert_close(changed[1], masked[1])
+            batch["f1_peak"][:, 0] += 1e5
+            changed_peak = trainer.updates.compute_wm_loss(*args, batch["f1"], None, None, batch["f1_peak"])
+            assert changed_peak[0] > changed[0]
+            torch.testing.assert_close(changed_peak[1], changed[1])
         with pytest.raises(ValueError, match="world model types"):
             load_config(REPO_ROOT / "config_amp.json", resume=str(last_ckpt))
 

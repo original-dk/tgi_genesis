@@ -79,7 +79,7 @@ def load_config(
             # Keep trained widths and optimizer settings, but use the terrain update schedule.
             for section, keys in (
                 ("policy", ("horizon", "updates", "pg_event")),
-                ("world_model", ("batches", "use_foot_column_contact", "wm_gate")),
+                ("world_model", ("batches", "use_foot_column_contact", "wm_gate", "peak_force_weight")),
             ):
                 runtime_config[section] = {
                     **saved_config[section],
@@ -101,6 +101,9 @@ def load_config(
         weight = config.world_model.get("force_weight", 0.0)
         if not math.isfinite(weight) or weight <= 0:
             raise ValueError("Impulse training requires positive world_model.force_weight")
+        peak_weight = config.world_model.get("peak_force_weight", 0.0)
+        if not math.isfinite(peak_weight) or peak_weight <= 0:
+            raise ValueError("Impulse training requires positive world_model.peak_force_weight")
     if not 0 <= config.policy.get("pg_event", 0.0) <= 1:
         raise ValueError("policy.pg_event must be between 0 and 1")
     assert config.amp in ("none", "bf16"), "amp must be 'none' or 'bf16'"

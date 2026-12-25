@@ -35,6 +35,7 @@ class ReplayBuffer:
         self.turn_window = turn_window
         if foot_forces:
             self.fields["f1"] = ((NUM_FEET, 3), torch.float32)
+            self.fields["f1_peak"] = (NUM_FEET, torch.float32)
         if foot_forces or terrain:
             self.fields["g1"] = (NUM_FEET, torch.float32)
             self.fields["plank_top"] = (NUM_FEET, torch.float32)
@@ -88,6 +89,8 @@ class ReplayBuffer:
             keys = ("s", "s1", "a", "a_prev", "xi", "c1", "done")
             if "f1" in self.fields:
                 keys += ("f1",)
+            if "f1_peak" in self.fields:
+                keys += ("f1_peak",)
             if "g1" in self.fields:
                 keys += ("g1",)
             if "plank_top" in self.fields:
