@@ -2,7 +2,7 @@
   "device": "cuda:0",
   "seed": 0,
   "num_threads": 4,
-  "log_dir": "runs/v0.5.4.48-crossing-impact-linz_pure_gait",
+  "log_dir": "runs/v0.5.4.49-linz-w35_pure_gait",
   "resume": null,
   "iterations": 40000,
   "max_hours": null,
@@ -241,7 +241,7 @@
         "overspeed_margin": 0.1,
         "lin_z_recovery_seconds": 0.3,
         "weights": {
-          "lin_z": -0.5,
+          "lin_z": -3.5,
           "overspeed": -4.0
         }
       },
