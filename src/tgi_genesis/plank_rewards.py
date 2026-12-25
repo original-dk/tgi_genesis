@@ -271,6 +271,7 @@ class PlankRewards:
 
         cmd_speed = command[:, :2].detach().norm(dim=-1, keepdim=True)
         moving = cmd_speed > self.moving_cmd_threshold
+        stance = contact.detach()
         with torch.no_grad():
             pts, _, _ = mdp._corridor_points(state, ctx, None, command)
             ahead = hm.query_nearest(pts).amax(-1)
@@ -292,7 +293,8 @@ class PlankRewards:
             lin_z_land = shorten_recovery(land, self.recovery_seconds, self.lin_z_recovery_seconds)
             # Either foot crossing or recovering transfers load to the other; exclude distant approach.
             impact_gate = torch.maximum(crossing, impact_land).amax(-1)
-            lin_z_gate = torch.maximum(crossing, lin_z_land).amax(-1)
+            # Gate lin_z by swinging-foot crossing or recovery so a grounded foot near the plank does not trigger early.
+            lin_z_gate = torch.maximum((1.0 - stance) * crossing, lin_z_land).amax(-1)
             reduction = near * (1 - self.approach_amp)
             reduction += crossing * (self.approach_amp - self.cross_amp)
             amp = 1 - torch.maximum(reduction, land * (1 - self.recovery_amp)).amax(-1)
@@ -305,7 +307,6 @@ class PlankRewards:
             h_req_over = overlap.float() * (under + self.swing_margin)
             h_req = torch.maximum(h_req_front, h_req_over)
 
-        stance = contact.detach()
         speed = ctx["fv"][..., :2].detach().norm(dim=-1)
         # Keep a clearance gradient when a swinging foot stalls against the face.
         stalled = (distance < 0.14) & (sole.amin(-1).detach() > 0.02) & (speed < 0.15)

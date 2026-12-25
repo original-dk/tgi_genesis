@@ -152,6 +152,12 @@ def test_motion_and_impact_gates_and_gradients():
     assert forces.grad[2, 0, 0] < 0 and forces.grad[2, 1, 2] < 0
     assert forces.grad[3, 0, 0] < 0 and forces.grad[11, 0, 2] < 0 and not forces.grad[18:].any()
     assert ctx["fp"].grad is None
+    # When the foot in crossing (i=2, land==0) is grounded (stance==1), lin_z_gate must not trigger early.
+    c_grounded = c.clone()
+    c_grounded[2, 0] = 1.0
+    _, _, _, m_grounded = mdp.plank_rewards.compute(mdp, state, ctx, c_grounded, c_grounded, c_grounded, cmd, torch.zeros(1, 2), 0.02)
+    assert m_grounded["gate/impact"][2] > 0 and m_grounded["gate/lin_z"][2] == 0.0
+    assert m_grounded["gate/lin_z"][3] == 1.0 and m_grounded["gate/lin_z"][4].item() == pytest.approx(14 / 15)
 
 
 def test_m05_body_frame_tolerance_and_impact_threshold():
@@ -443,7 +449,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.47-plank-top-w3"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.48-crossing-impact-linz"
     assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -459,10 +465,10 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.reward["land"]["impact"]["enabled"] and cfg.reward["cross"]["motion"]["enabled"]
     assert cfg.reward["land"]["impact"]["recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.3
-    assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -10.0
+    assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -6.0
     assert cfg.reward["cross"]["swing"]["weights"]["wall_contact"] == -1.0
     assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -3.0
-    assert cfg.reward["land"]["placement"]["weights"]["edge"] == -1.5
+    assert cfg.reward["land"]["placement"]["weights"]["edge"] == -0.35
     assert cfg.reward["gates"]["recovery_seconds"] == 0.3
     assert cfg.reward["gates"]["transfer_mode"] == "track_lin_xy"
 
@@ -470,7 +476,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.47-plank-top-w3_pure_gait"
+    assert Path(flat.log_dir).name == "v0.5.4.48-crossing-impact-linz_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )

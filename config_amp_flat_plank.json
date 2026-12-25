@@ -229,7 +229,7 @@
         "full_distance_vel_gain": 0.05,
         "margin": 0.04,
         "weights": {
-          "swing_clearance": -10.0,
+          "swing_clearance": -6.0,
           "wall_contact": -1.0,
           "gait_flight": 0.0,
           "foot_collision": 0.0,
@@ -263,7 +263,7 @@
         "enabled": true,
         "weights": {
           "foothold": -3.0,
-          "edge": -1.5
+          "edge": -0.35
         }
       },
       "support": {
