@@ -289,8 +289,10 @@ class PlankRewards:
             near = torch.maximum(near, crossing)
             cross = torch.maximum(near, land).amax(-1)
             impact_land = shorten_recovery(land, self.recovery_seconds, self.impact_recovery_seconds)
-            lin_z_land = shorten_recovery(land, self.recovery_seconds, self.lin_z_recovery_seconds).amax(-1)
-            impact_gate = impact_land.amax(-1)
+            lin_z_land = shorten_recovery(land, self.recovery_seconds, self.lin_z_recovery_seconds)
+            # Either foot crossing or recovering transfers load to the other; exclude distant approach.
+            impact_gate = torch.maximum(crossing, impact_land).amax(-1)
+            lin_z_gate = torch.maximum(crossing, lin_z_land).amax(-1)
             reduction = near * (1 - self.approach_amp)
             reduction += crossing * (self.approach_amp - self.cross_amp)
             amp = 1 - torch.maximum(reduction, land * (1 - self.recovery_amp)).amax(-1)
@@ -365,14 +367,14 @@ class PlankRewards:
         }
         # ``wall_contact`` is geometrically self-gated by exposed vertical faces (identically 0 on
         # flat ground and above plank top), so it applies in all travel/turning directions without ``cross``.
-        cross_gates = {"lin_z": lin_z_land, "wall_contact": 1.0}
+        cross_gates = {"lin_z": lin_z_gate, "wall_contact": 1.0}
         weighted = {
             k: v * self.weights[k] * cross_gates.get(k, cross) * self.cross_scale for k, v in cross_terms.items()
         }
         # ``foothold`` and ``edge`` are geometrically self-gated (identically 0 on flat ground
         # and wide uniform surfaces), so they trigger directly on positive/negative step edges
         # without being masked by ``land``.
-        land_gates = {"foot_flatness": land, "touchdown_velocity": land, "impact": impact_land}
+        land_gates = {"foot_flatness": land, "touchdown_velocity": land, "impact": impact_gate[:, None]}
         for key, value in land_terms.items():
             gated = value * land_gates[key] if key in land_gates else value
             weighted[key] = gated.sum(-1) * self.weights[key] * self.land_scale
@@ -385,7 +387,7 @@ class PlankRewards:
             {
                 "gate/cross": cross,
                 "gate/impact": impact_gate,
-                "gate/lin_z": lin_z_land,
+                "gate/lin_z": lin_z_gate,
                 "gate/land": land.amax(-1),
                 "gate/amp": amp,
             }

@@ -127,14 +127,14 @@ def test_motion_and_impact_gates_and_gradients():
     state, ctx, c, cmd = trajectory(mdp, [0.0, 1.08, 1.36, 1.60] + [2.0] * 16)
     vel = torch.tensor([[0.9, 0.0, -0.5]] * len(c), requires_grad=True)
     state = (*state[:2], vel, *state[3:])
-    # Only foot 0 crosses the board; foot 1 stays at x=0 and must not receive impact penalty.
+    # Only foot 0 crosses the board; both feet receive impact during crossing and recovery.
     forces = torch.tensor([[[300.0, 0, 400.0], [0, 0, 460.0]]] * len(c), requires_grad=True)
     ctx["foot_forces"] = forces
     _, _, _, m = mdp.plank_rewards.compute(mdp, state, ctx, c, c, c, cmd, torch.zeros(1, 2), 0.02)
     cross, impact, lin_z_gate, land = m["gate/cross"], m["gate/impact"], m["gate/lin_z"], m["gate/land"]
     assert not cross.requires_grad and not impact.requires_grad and not lin_z_gate.requires_grad
     assert 0 < cross[1] < 1 and impact[1] == 0 and lin_z_gate[1] == 0
-    assert cross[2] == 1 and impact[2] == 0 and lin_z_gate[2] == 0
+    assert cross[2] == 1 and 0 < impact[2] < 1 and impact[2] == lin_z_gate[2] and land[2] == 0
     assert cross[3] == impact[3] == lin_z_gate[3] == land[3] == 1
     assert cross[4] == land[4] == impact[4] == lin_z_gate[4] and land[4].item() == pytest.approx(14 / 15)
     assert impact[11].item() == pytest.approx(7 / 15) and lin_z_gate[11].item() == pytest.approx(7 / 15)
@@ -144,11 +144,12 @@ def test_motion_and_impact_gates_and_gradients():
     cs, ls = mdp.plank_rewards.cross_scale, mdp.plank_rewards.land_scale
     torch.testing.assert_close(m["reward/lin_z"], -0.125 * cs * lin_z_gate)
     torch.testing.assert_close(m["reward/overspeed"], -0.16 * cs * cross)
-    torch.testing.assert_close(m["reward/impact"], -1.4 * ls * impact)
+    torch.testing.assert_close(m["reward/impact"], -2.4 * ls * impact)
     (m["reward/lin_z"] + m["reward/overspeed"] + m["reward/impact"]).sum().backward()
-    assert not vel.grad[0].any() and not forces.grad[:3].any() and not forces.grad[:, 1].any()
+    assert not vel.grad[0].any() and not forces.grad[:2].any()
     assert vel.grad[1, 0] < 0 and vel.grad[1, 2] == 0
-    assert vel.grad[3, 2] > 0 and vel.grad[11, 2] > 0 and vel.grad[18, 2] == 0
+    assert vel.grad[2, 2] > 0 and vel.grad[3, 2] > 0 and vel.grad[11, 2] > 0 and vel.grad[18, 2] == 0
+    assert forces.grad[2, 0, 0] < 0 and forces.grad[2, 1, 2] < 0
     assert forces.grad[3, 0, 0] < 0 and forces.grad[11, 0, 2] < 0 and not forces.grad[18:].any()
     assert ctx["fp"].grad is None
 
