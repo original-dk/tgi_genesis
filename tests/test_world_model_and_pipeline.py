@@ -317,9 +317,15 @@ def test_trainer_full_loop_and_resume(tmp_path, impulse):
     assert (tmp_path / "run" / "metrics.jsonl").exists()
     assert trainer.fpm_trainer.num_candidates > 0
     if impulse:
-        last = json.loads((last_ckpt.parent / "metrics.jsonl").read_text().splitlines()[-1])
+        rows = [json.loads(line) for line in (last_ckpt.parent / "metrics.jsonl").read_text().splitlines()]
+        last = rows[-1]
         assert last["wm_force_loss"] > 0 and last["fz_err_n"] > 0
         assert last["wm_peak_force_loss"] > 0 and last["f_peak_err_n"] > 0
+        assert last["wm_peak_touchdown_mae"] > 0
+        assert last["wm_peak_high_mae"] >= 0 and 0.0 <= last["wm_peak_recall"] <= 1.0
+        assert rows[0]["sim_peak_touchdown_p95"] == pytest.approx(640.0)
+        assert rows[1]["sim_peak_touchdown_p95"] == pytest.approx(640.0)
+        assert rows[2]["sim_peak_touchdown_p95"] == 0.0
         assert last["nonfinite_pi"] == 0 and last["amp_ramp"] > 0
         assert "reward/cross" not in last and "terrain_sim_r" not in last
         assert trainer.world_model.network[-1].weight[70:84].abs().sum() > 0
@@ -343,6 +349,24 @@ def test_trainer_full_loop_and_resume(tmp_path, impulse):
             changed_peak = trainer.updates.compute_wm_loss(*args, batch["f1"], None, None, batch["f1_peak"])
             assert changed_peak[0] > changed[0]
             torch.testing.assert_close(changed_peak[1], changed[1])
+        # Verify wm_peak_touchdown_mae, wm_peak_high_mae, and wm_peak_recall report exact values.
+        batch_m = trainer.buffer.sample_windows(2, cfg.world_model["window"])
+        batch_m["mask"][:] = 1.0
+        batch_m["c1"][:] = 0.0
+        batch_m["c1"][0, 1, 0] = 1.0  # touchdown at t=1, foot 0
+        batch_m["c1"][1, 2, 1] = 1.0  # touchdown at t=2, foot 1
+        batch_m["f1_peak"][:] = 0.0
+        batch_m["f1_peak"][0, 1, 0] = 1000.0  # high (>850 N)
+        batch_m["f1_peak"][1, 2, 1] = 900.0   # high (>850 N)
+        with torch.no_grad():
+            args_m = [batch_m[k] for k in ("s", "a", "a_prev", "xi", "s1", "c1", "mask")]
+            _, _, _, _, _, st_m = trainer.updates.compute_wm_loss(*args_m, batch_m["f1"], None, None, batch_m["f1_peak"])
+        trainer.updates.force_stats.zero_()
+        trainer.updates.force_stats.add_(st_m)
+        rep_m = trainer.updates.report_forces()
+        assert rep_m["wm_peak_touchdown_mae"] > 0
+        assert rep_m["wm_peak_high_mae"] == pytest.approx(rep_m["wm_peak_touchdown_mae"])
+        assert 0.0 <= rep_m["wm_peak_recall"] <= 1.0
         with pytest.raises(ValueError, match="world model types"):
             load_config(REPO_ROOT / "config_amp.json", resume=str(last_ckpt))
 

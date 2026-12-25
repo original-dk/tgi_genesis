@@ -115,8 +115,11 @@ class TrainingUpdates:
         if self.collect_plank_top and not self.impulse:
             raise ValueError("Enabled land.placement.foothold requires world_model.type='impulse'")
         if self.impulse:
-            self.force_stats = torch.zeros(6, device=config.device)
+            self.force_stats = torch.zeros(11, device=config.device)
             self.ground_stats = torch.zeros(21, device=config.device)
+            self.impact_threshold_n = (
+                float(mdp.plank_rewards.impact_n) if mdp.plank_rewards is not None else 850.0
+            )
         self.pi = policy
         self.pi_ema = policy_ema
         self.critic = critic
@@ -172,15 +175,31 @@ class TrainingUpdates:
         return dict(zip(SYM_METRICS, means, strict=True))
 
     def report_forces(self) -> dict[str, float]:
-        means = (self.force_stats[:5] / self.force_stats[5].clamp_min(1)).tolist()
+        (
+            force_sum,
+            f_err_sum,
+            fz_err_sum,
+            peak_sum,
+            peak_err_sum,
+            mask_sum,
+            td_err_sum,
+            td_cnt,
+            high_err_sum,
+            high_cnt,
+            high_tp,
+        ) = self.force_stats.tolist()
         self.force_stats.zero_()
-        return dict(
-            zip(
-                ("wm_force_loss", "f_err_n", "fz_err_n", "wm_peak_force_loss", "f_peak_err_n"),
-                means,
-                strict=True,
-            )
-        )
+        denom = max(mask_sum, 1.0)
+        return {
+            "wm_force_loss": force_sum / denom,
+            "f_err_n": f_err_sum / denom,
+            "fz_err_n": fz_err_sum / denom,
+            "wm_peak_force_loss": peak_sum / denom,
+            "f_peak_err_n": peak_err_sum / denom,
+            "wm_peak_touchdown_mae": td_err_sum / max(td_cnt, 1.0),
+            "wm_peak_high_mae": high_err_sum / max(high_cnt, 1.0),
+            "wm_peak_recall": high_tp / max(high_cnt, 1.0),
+        }
 
     def report_ground_contact(self) -> dict[str, float | int]:
         (
@@ -399,14 +418,34 @@ class TrainingUpdates:
             )
             with torch.no_grad():
                 delta = predicted - f1
-                peak_delta = predicted_peak - f1_peak
+                peak_abs = (predicted_peak - f1_peak).abs()
+                mask_f = mask.unsqueeze(-1)
+                contact_src = g1 if g1 is not None else c1
+                if contact_src.shape[1] > 1:
+                    td_mask = ((contact_src[:, 1:] > 0.5) & (contact_src[:, :-1] <= 0.5)).float() * mask_f[:, 1:]
+                    td_err_sum = (peak_abs[:, 1:] * td_mask).sum()
+                    td_cnt = td_mask.sum()
+                else:
+                    td_err_sum = mask.new_zeros(())
+                    td_cnt = mask.new_zeros(())
+                high_true = f1_peak > self.impact_threshold_n
+                high_pred = predicted_peak > self.impact_threshold_n
+                high_f = high_true.float() * mask_f
+                high_err_sum = (peak_abs * high_f).sum()
+                high_cnt = high_f.sum()
+                high_tp = ((high_true & high_pred).float() * mask_f).sum()
                 stats = torch.stack((
                     force_sum.detach(),
                     (delta.norm(dim=-1).mean(-1) * mask).sum(),
                     (delta[..., 2].abs().mean(-1) * mask).sum(),
                     peak_sum.detach(),
-                    (peak_delta.abs().mean(-1) * mask).sum(),
+                    (peak_abs.mean(-1) * mask).sum(),
                     mask.sum(),
+                    td_err_sum,
+                    td_cnt,
+                    high_err_sum,
+                    high_cnt,
+                    high_tp,
                 ))
         return total_loss, l_dyn, err[:, -1], acc, ground_stats, stats
 

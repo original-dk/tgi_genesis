@@ -197,6 +197,7 @@ class Trainer:
         self.sim_plank_top_contact_sum = torch.zeros((), device=self.device)
         self.sim_plank_overlap_stance_sum = torch.zeros((), device=self.device)
         self.sim_contact_count = 0
+        self.sim_peak_td_samples: list[torch.Tensor] = []
         self._sim_sole_grid = self.mdp.terrain._rect((-0.10, 0.10, 11), (-0.04, 0.04, 5), self.device)
         self.sim_reward_count = 0
         self.ep_return_window: list[float] = []
@@ -294,6 +295,9 @@ class Trainer:
             ramp = self.amp_trainer.ramp(self.iteration)
             task_r = self.mdp.base_scale(lerp) * task_r
             reg_r = self.mdp.base_scale(lerp) * reg_r
+            if self.impulse:
+                td_mask = (g1 > 0.5) & (self.previous_ground <= 0.5) & (transition["ep_step"] > 0).unsqueeze(-1)
+                self.sim_peak_td_samples.append(torch.where(td_mask, transition["f1_peak"], -1.0))
             if self.mixed:
                 transition["recovery"] = self.recovery
                 transition["c0"] = self.previous_contact
@@ -328,6 +332,8 @@ class Trainer:
                     metrics[name + "_episodes"] = (mask & transition["done"]).float()
                 for name, values in metrics.items():
                     self.terrain_metrics[name] = self.terrain_metrics.get(name, 0) + values.sum()
+            else:
+                self.previous_ground = g1.masked_fill(transition["done"][:, None], 0)
             if ramp > 0.0 and lerp > 0.0:
                 cmd_t = transition["cmd"]
                 cond = command_to_amp_cond(
@@ -555,6 +561,13 @@ class Trainer:
                 if self.impulse:
                     metrics.update(self.updates.report_forces())
                     metrics.update(self.updates.report_ground_contact())
+                    if self.sim_peak_td_samples:
+                        td_all = torch.cat(self.sim_peak_td_samples).reshape(-1)
+                        td_vals = td_all[td_all >= 0.0]
+                        metrics["sim_peak_touchdown_p95"] = float(td_vals.quantile(0.95)) if td_vals.numel() else 0.0
+                        self.sim_peak_td_samples.clear()
+                    else:
+                        metrics["sim_peak_touchdown_p95"] = 0.0
                     if self.device.type == "cuda" and config.profile_speed:
                         metrics["torch_peak_allocated_gib"] = torch.cuda.max_memory_allocated(self.device) / 2**30
                 c_denom = max(self.sim_contact_count, 1)
