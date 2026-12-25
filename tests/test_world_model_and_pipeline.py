@@ -224,14 +224,14 @@ def test_impulse_wrench_and_direct_increment_integration():
         *sim.soft_limits, sim.action_scale,
     )
     wm = ImpulseWorldModel(mdp.terrain.wm_dim, (32, 32), kin.joint_mask(CONTACT_BODIES))
-    assert wm.network[-1].out_features == 2536
+    assert wm.network[-1].out_features == 2534 and wm.peak_head.out_features == 2
     state = sim.state()
     state[0][1, 2] += 0.3
     state[2][:, 0] = 0.5
     tf, geo = mdp.wm_inputs(state, impulse=True)
     # Map vertical base force to vertical velocity, leaving the free increment at zero.
     with torch.no_grad():
-        wm.network[-1].bias[84 : wm.inv_end].view(70, 35)[8, 2] = 1.0
+        wm.network[-1].bias[84 : wm.base_out].view(70, 35)[8, 2] = 1.0
     next_state, logits, forces, load, force_peaks = wm.step_full(
         state, tf, state[4], state[4], normalize_xi(sim.xi()), geo, return_peak=True
     )
@@ -243,18 +243,18 @@ def test_impulse_wrench_and_direct_increment_integration():
     torch.testing.assert_close(next_state[0], state[0])
     for actual, expected in zip(wm.integrate(state, wm.targets(state, next_state)), next_state, strict=True):
         torch.testing.assert_close(actual, expected)
-    # During WM training, peak loss must update the peak head without perturbing 20 ms mean-force / load heads.
+    # During WM training, peak loss must update peak_head without perturbing 20 ms mean-force / load heads.
     wm.zero_grad()
     force_peaks.sum().backward(retain_graph=True)
-    assert wm.network[-1].bias.grad[wm.inv_end : wm.base_out].abs().sum() > 0
-    assert not wm.network[-1].bias.grad[70:84].any()
+    assert wm.peak_head.bias.grad.abs().sum() > 0
+    assert wm.network[-1].bias.grad is None or not wm.network[-1].bias.grad[70:84].any()
     wm.zero_grad()
     next_state[2].sum().backward()
     assert wm.network[-1].bias.grad[70:84].abs().sum() > 0
 
-    # During frozen-WM policy BPTT, gradients flow through both the peak head and the underlying force/load bases.
+    # During frozen-WM policy BPTT, gradients flow through both peak_head and the underlying force/load bases.
     with torch.no_grad():
-        wm.network[-1].weight[wm.inv_end : wm.base_out].fill_(0.05)
+        wm.peak_head.weight.fill_(0.05)
     wm.requires_grad_(False)
     s_req = tuple(t.detach().clone().requires_grad_(True) for t in state)
     a_req = state[4].detach().clone().requires_grad_(True)
@@ -329,7 +329,7 @@ def test_trainer_full_loop_and_resume(tmp_path, impulse):
         assert last["nonfinite_pi"] == 0 and last["amp_ramp"] > 0
         assert "reward/cross" not in last and "terrain_sim_r" not in last
         assert trainer.world_model.network[-1].weight[70:84].abs().sum() > 0
-        assert trainer.world_model.network[-1].weight[trainer.world_model.inv_end : trainer.world_model.base_out].abs().sum() > 0
+        assert trainer.world_model.peak_head.weight.abs().sum() > 0
         # A reset inside a window must mask force and peak-force supervision as well as state and contact losses.
         batch = trainer.buffer.sample_windows(4, cfg.world_model["window"])
         batch["mask"][:, -1] = 0

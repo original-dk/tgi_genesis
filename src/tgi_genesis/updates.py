@@ -105,6 +105,7 @@ class TrainingUpdates:
         self.plank_vx = float(config.terrain.get("plank_vx", 1.0))
         self.wm = world_model
         self.impulse = config.world_model.get("type") == "impulse"
+        self.is_flat = bool(mdp.terrain.hm.is_flat)
         self.collect_plank_forces = mdp.plank_rewards is not None and mdp.plank_rewards.requires_forces
         if self.collect_plank_forces and not self.impulse:
             raise ValueError("Enabled land.impact requires world_model.type='impulse'")
@@ -251,9 +252,9 @@ class TrainingUpdates:
             )
         return out
 
-    def _wm_step(self, state, tf, aux, target, previous_target, xi_n):
+    def _wm_step(self, state, tf, aux, target, previous_target, xi_n, *, return_peak: bool = True):
         if self.impulse:
-            next_state, logits, forces, ground, wall_prob, plank_top_prob, force_peaks = self.wm.step_full(
+            out = self.wm.step_full(
                 state,
                 tf,
                 target,
@@ -263,8 +264,14 @@ class TrainingUpdates:
                 return_ground=True,
                 return_wall=True,
                 return_plank_top=True,
-                return_peak=True,
+                return_peak=return_peak,
+                flat=self.is_flat,
             )
+            if return_peak:
+                next_state, logits, forces, ground, wall_prob, plank_top_prob, force_peaks = out
+            else:
+                next_state, logits, forces, ground, wall_prob, plank_top_prob = out
+                force_peaks = None
             return next_state, logits, forces, ground, wall_prob, plank_top_prob, force_peaks
         next_state, logits = self.wm.step(state, tf, target, previous_target, xi_n, self.dt, column_features=aux)
         return next_state, logits, None, torch.sigmoid(logits), None, None, None
@@ -539,22 +546,24 @@ class TrainingUpdates:
             cs_list.append(cmd)
             action_isaac = self.pi(obs.unsqueeze(1), extra)
             action_mj = self.mdp.jmap.to_mj(action_isaac)
+            need_peak = self.collect_plank_forces and not self.is_flat
             state, logits, _, ground, wall_prob, top_prob, force_peaks = self._wm_step(
                 state, tf, aux,
                 self.mdp.joint_target(action_mj),
                 self.mdp.joint_target(a_prev),
                 xi_n,
+                return_peak=need_peak,
             )
             ctx = self.mdp.context_pose(state)
             if self.pg_event:
                 unsupported_list.append(ctx["unsupported_sole"])
             if self.mdp.plank_rewards is not None:
                 rot_list.append(ctx["rot"])
-            if self.collect_plank_forces:
+            if need_peak:
                 force_list.append(force_peaks)
-            if self.collect_wall_prob:
+            if self.collect_wall_prob and not self.is_flat:
                 wall_list.append(wall_prob)
-            if self.collect_plank_top:
+            if self.collect_plank_top and not self.is_flat:
                 top_list.append(top_prob)
             if self.mdp.cfg.w_turn_progress:
                 # Pair the resulting foot poses with the command that produced this action.
@@ -768,14 +777,21 @@ class TrainingUpdates:
             pre_vz = torch.cat((self.foot_vel_fn(*state0)[..., 2], fv_all[:-batch_size, :, 2]))
             previous = torch.cat((g0, g_h[:-1].flatten(0, 1)))
             ctx_all["rot"] = torch.cat(rot_chunks).flatten(0, 1)
+            g_flat = g_h.flatten(0, 1)
             if force_chunks:
                 ctx_all["foot_force_peaks"] = torch.cat(force_chunks).flatten(0, 1)
+            elif self.collect_plank_forces:
+                ctx_all["foot_force_peaks"] = torch.zeros_like(g_flat)
             if wall_chunks:
                 ctx_all["wall_prob"] = torch.cat(wall_chunks).flatten(0, 1)
+            elif self.collect_wall_prob:
+                ctx_all["wall_prob"] = torch.zeros_like(g_flat)
             if top_chunks:
                 ctx_all["plank_top_prob"] = torch.cat(top_chunks).flatten(0, 1)
+            elif self.collect_plank_top:
+                ctx_all["plank_top_prob"] = torch.zeros_like(g_flat)
             terrain_r, terrain_gate, _, _ = self.mdp.plank_rewards.compute(
-                self.mdp, s_all, ctx_all, g_h.flatten(0, 1), previous, pre_vz, cmd_all, start["recovery"], self.dt
+                self.mdp, s_all, ctx_all, g_flat, previous, pre_vz, cmd_all, start["recovery"], self.dt
             )
             rewards = rewards + terrain_r.view(horizon, batch_size)
         if amp_ramp > 0.0 and lerp > 0.0:

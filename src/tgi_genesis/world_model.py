@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from . import common
 from .common import RunningNorm, mlp, run_mlp
 from .g1 import CONTROL_DT, NUM_FEET, NUM_JOINTS, SOLE_HALF, XI_NORM_DIM
 from .mdp import INV_DIM, invariant_features
@@ -217,11 +218,12 @@ class ImpulseWorldModel(_WorldModelBase):
         self.peak_dim = self.num_bodies
         self.wall_dim = 4 * self.num_bodies if column_dim else 0
         self.top_dim = self.num_bodies if column_dim else 0
-        self.inv_end = DYN_OUT_DIM + self.params_per_sole * self.num_bodies + DYN_OUT_DIM * self.num_gen
-        self.base_out = self.inv_end + self.peak_dim
+        self.base_out = DYN_OUT_DIM + self.params_per_sole * self.num_bodies + DYN_OUT_DIM * self.num_gen
         super().__init__(terrain_dim, hidden_dims, self.base_out + self.wall_dim + self.top_dim, column_dim=column_dim)
-        with torch.no_grad():
-            self.network[-1].bias[self.inv_end : self.base_out] = -2.0
+        # Separate 2-output linear head keeps network[-1].out_features == 2544 (16-aligned for BF16 Tensor Cores).
+        self.peak_head = nn.Linear(hidden_dims[-1], self.peak_dim)
+        nn.init.zeros_(self.peak_head.weight)
+        nn.init.constant_(self.peak_head.bias, -2.0)
         self.register_buffer("joint_mask", joint_mask.float())
         self.register_buffer("moment_arm", torch.tensor((sole_half[1], sole_half[0], self.MU_Z)))
 
@@ -300,6 +302,7 @@ class ImpulseWorldModel(_WorldModelBase):
         return_wall: bool = False,
         return_plank_top: bool = False,
         return_peak: bool = False,
+        flat: bool = False,
     ) -> tuple[torch.Tensor | tuple[torch.Tensor, ...], ...]:
         """Returns (next_state, foot_contact_logits, world_contact_forces, load_probabilities[, wall_prob[, plank_top_prob[, force_peaks]]]).
 
@@ -316,12 +319,23 @@ class ImpulseWorldModel(_WorldModelBase):
             # Already scaled to [-1, 1]. Keep legacy running statistics and critic inputs unchanged.
             normals = geo["column_n"].flatten(-3, -2) @ heading_rot
             inputs = torch.cat((inputs, geo["column_d"].flatten(-2), normals.flatten(-2)), -1)
-        raw = run_mlp(self.network, inputs)
+        if common.AMP_DTYPE is not None and inputs.device.type == "cuda":
+            with torch.autocast("cuda", dtype=common.AMP_DTYPE):
+                h = inputs
+                for i in range(len(self.network) - 1):
+                    h = self.network[i](h)
+                raw = self.network[-1](h).float()
+                y_peak = self.peak_head(h).float() if return_peak else None
+        else:
+            h = inputs
+            for i in range(len(self.network) - 1):
+                h = self.network[i](h)
+            raw = self.network[-1](h)
+            y_peak = self.peak_head(h) if return_peak else None
         y_free = raw[..., :DYN_OUT_DIM]
         c_end = DYN_OUT_DIM + self.params_per_sole * self.num_bodies
         yc = raw[..., DYN_OUT_DIM:c_end].unflatten(-1, (self.num_bodies, self.params_per_sole))
-        inv_inertia = raw[..., c_end : self.inv_end].unflatten(-1, (DYN_OUT_DIM, self.num_gen))
-        y_peak = raw[..., self.inv_end : self.base_out]
+        inv_inertia = raw[..., c_end : self.base_out].unflatten(-1, (DYN_OUT_DIM, self.num_gen))
 
         phi, normal, contact_pt = geo["phi"], geo["n"], geo["x"]
         gate = torch.sigmoid((self.GATE_EPS - phi) / self.GATE_TAU)
@@ -339,7 +353,7 @@ class ImpulseWorldModel(_WorldModelBase):
         p_load = p_ground
         wall_prob = torch.zeros_like(p_ground)
         plank_top_prob = torch.zeros_like(p_ground)
-        if self.column_dim:
+        if self.column_dim and not flat:
             wall_end = self.base_out + self.wall_dim
             wall_prob, wall_force = self._wall_force(raw[..., self.base_out:wall_end], geo)
             p_load = p_ground + (1 - p_ground) * wall_prob
@@ -380,13 +394,16 @@ class ImpulseWorldModel(_WorldModelBase):
         # Per-foot substep peak force excess above the 20 ms mean force norm.
         # Detach the mean-force and load-probability bases while training WM parameters so peak supervision
         # never perturbs 20 ms impulse dynamics; keep full gradients during frozen-WM policy BPTT.
-        if self.network[-1].weight.requires_grad:
-            f_base = torch.sqrt((forces_w.detach() ** 2).sum(-1) + 1e-12)
-            p_base = p_load.detach()
-        else:
-            f_base = torch.sqrt((forces_w**2).sum(-1) + 1e-12)
-            p_base = p_load
-        force_peaks = f_base + p_base * nn.functional.softplus(y_peak) * self.F0
+        force_peaks = None
+        if return_peak:
+            assert y_peak is not None
+            if self.peak_head.weight.requires_grad:
+                f_base = torch.sqrt((forces_w.detach() ** 2).sum(-1) + 1e-12)
+                p_base = p_load.detach()
+            else:
+                f_base = torch.sqrt((forces_w**2).sum(-1) + 1e-12)
+                p_base = p_load
+            force_peaks = f_base + p_base * nn.functional.softplus(y_peak) * self.F0
 
         p_clamped = p_load.clamp(1e-5, 1.0 - 1e-5)
         contact_logits = torch.log(p_clamped) - torch.log1p(-p_clamped)
