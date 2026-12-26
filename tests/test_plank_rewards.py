@@ -275,7 +275,7 @@ def test_adapter_speed_envelope_and_amp_transfer():
     mdp = make_mdp(False)
     pr = mdp.plank_rewards
     d_pre, d_full = pr.swing_envelope_distances(torch.tensor([[0.6], [1.5]]))
-    assert d_pre[1] > d_pre[0] > 0.22
+    assert d_pre[1] > d_pre[0] > 0.15
     assert d_full[1] > d_full[0] > 0.06
     assert (d_full < d_pre).all()
 
@@ -450,7 +450,7 @@ def test_grouped_base_matches_milestone_coefficients():
 
 def test_impulse_plank_cold_start_schedule():
     cfg = load_config(ROOT / "config_amp_plank.json")
-    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.51-peak-impact-v47-weights"
+    assert cfg.resume is None and Path(cfg.log_dir).name == "v0.5.4.52-vfwd-swing-gate"
     assert cfg.iterations == 40000
     assert (cfg.num_envs, cfg.utd, cfg.buffer_steps) == (8192, 0.8, 100)
     assert cfg.world_model["use_foot_column_contact"] and cfg.world_model["wm_gate"] == 0
@@ -469,6 +469,10 @@ def test_impulse_plank_cold_start_schedule():
     assert cfg.reward["land"]["impact"]["recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["motion"]["lin_z_recovery_seconds"] == 0.3
     assert cfg.reward["cross"]["motion"]["weights"]["lin_z"] == -0.5
+    assert cfg.reward["cross"]["swing"]["distance"] == 0.12
+    assert cfg.reward["cross"]["swing"]["distance_vel_gain"] == 0.08
+    assert cfg.reward["cross"]["swing"]["full_distance"] == 0.04
+    assert cfg.reward["cross"]["swing"]["full_distance_vel_gain"] == 0.04
     assert cfg.reward["cross"]["swing"]["weights"]["swing_clearance"] == -10.0
     assert cfg.reward["cross"]["swing"]["weights"]["wall_contact"] == -1.0
     assert cfg.reward["land"]["placement"]["weights"]["foothold"] == -3.0
@@ -480,7 +484,7 @@ def test_impulse_plank_cold_start_schedule():
 def test_flat_control_only_changes_physics_and_log_dir():
     plank = load_config(ROOT / "config_amp_plank.json")
     flat = load_config(ROOT / "config_amp_flat_plank.json")
-    assert Path(flat.log_dir).name == "v0.5.4.51-peak-impact-v47-weights_pure_gait"
+    assert Path(flat.log_dir).name == "v0.5.4.52-vfwd-swing-gate_pure_gait"
     assert vars(flat) == dict(
         vars(plank), log_dir=flat.log_dir, terrain=dict(plank.terrain, thin_plank_only=False)
     )
@@ -952,5 +956,41 @@ def test_wall_contact_penalty_unmasked_detach_ground_and_wm_identity():
     _, logits, _, p_g, w_p = wm.step_full(st, tf, tgt, tgt, xi_n, geo, return_ground=True, return_wall=True)
     p_load = torch.sigmoid(logits)
     torch.testing.assert_close(p_load, p_g + (1.0 - p_g) * w_p, atol=1e-4, rtol=1e-4)
+
+
+def test_swing_clearance_vfwd_gate_and_wall_blend():
+    mdp = make_mdp(False)
+    # Board front face at x=1.58 (h=0.06, margin=0.04 -> full h_req=0.10), foot half-len=0.10.
+    # At cmd=0.6: d_pre=0.168, d_full=0.064, v_ref=0.72.
+    # Frame 0: x=1.40 (d=0.08 > 0.04), v_fwd=-0.5 -> gated to 0 (no liftoff cliff).
+    # Frame 1: x=1.40 (d=0.08), v_fwd=+0.36 (0.5 * v_ref) -> partial front ramp.
+    # Frame 2: x=1.40 (d=0.08), v_fwd=+1.0 (> v_ref) -> full front ramp.
+    # Frame 3: x=1.465 (lead=1.565 -> d=0.02 < 0.04), v_fwd=-0.5 -> wall_blend=0.5 protects near wall.
+    # Frame 4: x=1.485 (lead=1.585 -> d=0.00), v_fwd=-0.5 -> wall_blend=1.0 full near-wall protection.
+    # Frame 5: x=1.575 (overlap), v_fwd=-0.5 -> h_req_over untouched (0.10 m).
+    state, ctx, c, command = trajectory(mdp, [1.40, 1.40, 1.40, 1.465, 1.485, 1.575])
+    with torch.no_grad():
+        ctx["fp"][:, 0, 2] = 0.01
+    fv = torch.zeros_like(ctx["fp"])
+    fv[:, 0, 0] = torch.tensor([-0.5, 0.36, 1.0, -0.5, -0.5, -0.5])
+    fv.requires_grad_()
+    ctx["fv"] = fv
+    _, _, _, m = mdp.plank_rewards.compute(
+        mdp, state, ctx, c, c, torch.zeros_like(c), command, torch.zeros(1, 2), 0.02
+    )
+    raw_sc = m["raw/swing_clearance"]
+    assert raw_sc[0].item() == pytest.approx(0.0, abs=1e-6)
+    assert 0.0 < raw_sc[1].item() < raw_sc[2].item()
+    assert raw_sc[3].item() == pytest.approx(0.5 * 0.10 - 0.01, abs=1e-4)
+    assert raw_sc[4].item() == pytest.approx(0.10 - 0.01, abs=1e-4)
+    assert raw_sc[5].item() == pytest.approx(0.10 - 0.01, abs=1e-4)
+    # Forward velocity must be detached so BPTT cannot game the gate by pulling the foot backward.
+    m["reward/swing_clearance"].sum().backward()
+    assert fv.grad is None
+    assert ctx["fp"].grad[0, 0, 2].item() == 0.0
+    assert ctx["fp"].grad[2, 0, 2].item() > 0.0
+    assert ctx["fp"].grad[4, 0, 2].item() > 0.0
+    assert ctx["fp"].grad[5, 0, 2].item() > 0.0
+
 
 

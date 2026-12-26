@@ -273,7 +273,7 @@ class PlankRewards:
         moving = cmd_speed > self.moving_cmd_threshold
         stance = contact.detach()
         with torch.no_grad():
-            pts, _, _ = mdp._corridor_points(state, ctx, None, command)
+            pts, _, u_dir = mdp._corridor_points(state, ctx, None, command)
             ahead = hm.query_nearest(pts).amax(-1)
             distance = torch.where(ahead > self.obstacle_height, self.dist, torch.inf).amin(-1)
             under = nodes.amax(-1)
@@ -303,7 +303,16 @@ class PlankRewards:
             in_window = (self.dist[None, None, :] <= d_pre.unsqueeze(-1) + 1e-6) & (ahead > self.obstacle_height)
             h_front = torch.where(in_window, ahead, torch.zeros_like(ahead)).amax(-1)
             ramp = ((d_pre - distance) / (d_pre - d_full).clamp_min(1e-4)).clamp(0.0, 1.0)
-            h_req_front = (h_front > self.obstacle_height).float() * ramp * (h_front + self.swing_margin)
+            v_fwd = (ctx["fv"][..., :2] * u_dir).sum(-1)
+            v_ref = (1.2 * cmd_speed).clamp_min(0.35)
+            fwd_gate = (v_fwd / v_ref).clamp(0.0, 1.0)
+            wall_blend = ((0.04 - distance) / 0.04).clamp(0.0, 1.0)
+            h_req_front = (
+                (h_front > self.obstacle_height).float()
+                * ramp
+                * torch.maximum(fwd_gate, wall_blend)
+                * (h_front + self.swing_margin)
+            )
             h_req_over = overlap.float() * (under + self.swing_margin)
             h_req = torch.maximum(h_req_front, h_req_over)
 
